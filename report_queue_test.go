@@ -291,3 +291,95 @@ func TestReportQueueHandlerAborts(t *testing.T) {
 		<-c.reportsDone
 	})
 }
+
+// The interceptor sees each report on the reader before the queue: a
+// report it consumes is never queued (so a full queue cannot drop it)
+// and never reaches the handler; the others go on to the handler.
+func TestReportInterceptorBeforeQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := newReportSink()
+		srv, c := queueClient(t, DialOptions{ReportQueue: ReportQueueOptions{Length: 1}}, sink)
+		defer func() { _ = c.Abort(context.Background()) }()
+
+		var mu sync.Mutex
+		var intercepted []int64
+		c.SetInformationReportInterceptor(func(ind *InformationReportIndication) bool {
+			v, _ := ind.Values[0].Int64()
+			mu.Lock()
+			intercepted = append(intercepted, v)
+			mu.Unlock()
+			return v >= 100
+		})
+
+		sendReports(t, srv, 1, 2)        // the handler holds 1, 2 fills the queue
+		sendReports(t, srv, 100, 101, 3) // 100 and 101 consumed; 3 dropped by the full queue
+		close(sink.gate)
+		synctest.Wait()
+
+		mu.Lock()
+		got := slices.Clone(intercepted)
+		mu.Unlock()
+		if want := []int64{1, 2, 100, 101, 3}; !slices.Equal(got, want) {
+			t.Fatalf("intercepted %v, want %v", got, want)
+		}
+		if got, want := sink.delivered(), []int64{1, 2}; !slices.Equal(got, want) {
+			t.Fatalf("delivered %v, want %v", got, want)
+		}
+	})
+}
+
+// A report read before a response reaches the interceptor before the
+// response reaches its caller, also with a queue whose handler is busy.
+func TestReportInterceptorBeforeResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := newReportSink()
+		srv, c := queueClient(t, DialOptions{ReportQueue: ReportQueueOptions{Length: 4}}, sink)
+		defer func() { _ = c.Abort(context.Background()) }()
+
+		var seen atomicFlag
+		c.SetInformationReportInterceptor(func(*InformationReportIndication) bool {
+			seen.set()
+			return true
+		})
+		sendReports(t, srv, 7)
+		if err := <-getDomains(c); err != nil {
+			t.Fatalf("GetNameList: %v", err)
+		}
+		if !seen.get() {
+			t.Fatal("response delivered before the interceptor saw the earlier report")
+		}
+		close(sink.gate)
+	})
+}
+
+// An interceptor that does not return normally consumes nothing: the
+// report goes on to the handler and the association stays up.
+func TestReportInterceptorPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := newReportSink()
+		close(sink.gate)
+		srv, c := queueClient(t, DialOptions{}, sink)
+		defer func() { _ = c.Abort(context.Background()) }()
+		c.SetInformationReportInterceptor(func(*InformationReportIndication) bool { panic("boom") })
+		sendReports(t, srv, 5)
+		if got := sink.delivered(); !slices.Equal(got, []int64{5}) {
+			t.Fatalf("delivered %v, want [5]", got)
+		}
+		if err := <-getDomains(c); err != nil {
+			t.Fatalf("GetNameList after the panic: %v", err)
+		}
+		c.SetInformationReportInterceptor(nil)
+	})
+}
+
+type atomicFlag struct {
+	mu sync.Mutex
+	v  bool
+}
+
+func (f *atomicFlag) set() { f.mu.Lock(); f.v = true; f.mu.Unlock() }
+func (f *atomicFlag) get() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.v
+}

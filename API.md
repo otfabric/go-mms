@@ -144,6 +144,20 @@ log it at Debug level and report it to a `Metrics` that implements `ReportDropOb
 `ReportWait` makes the reader wait for room. A callback that does not return normally is
 logged at Error level with its stack, and the next report is delivered as usual.
 
+```go
+func (c *Client) SetInformationReportInterceptor(interceptor InformationReportInterceptor)
+type InformationReportInterceptor func(report *InformationReportIndication) (consumed bool)
+```
+
+The interceptor sees every report first, on the reader goroutine, before the queue and
+the handler. A report it consumes (returns `true`) is neither queued nor passed to the
+handler, so a full queue never drops it, and a response read after it reaches its caller
+only after the interceptor has returned. Use it for reports whose order against responses
+matters, such as the IEC 61850 LastApplError sent before the negative response to a
+control write (IEC 61850-8-1 20.11). It must return quickly and must not call a confirmed
+service of the same `Client`; one that does not return normally is logged and the report
+goes on to the handler. `nil` removes it.
+
 ### File services
 
 ```go
@@ -924,6 +938,7 @@ type MMSOptions struct {
     MaxOutstandingCalled      int  // default 5 (negotiated only; the client serves no requests)
     DataStructureNestingLevel int  // default 10; the negotiated value bounds sent and received data
     FailFastOutstanding       bool // fail with ErrMaxOutstanding instead of waiting at the limit
+    AbandonedRequestTimeout   time.Duration // > 0: end the association when a request whose caller gave up stays unanswered this long
 }
 ```
 

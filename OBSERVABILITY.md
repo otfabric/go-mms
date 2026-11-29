@@ -260,6 +260,7 @@ server messages carry `role=server`, and per-association ones
 
 | Message | Fields | When |
 |---------|--------|------|
+| `mms: ending association: abandoned request unanswered` | `invoke_id`, `timeout` | A request whose caller gave up is unanswered after `MMSOptions.AbandonedRequestTimeout` |
 | `mms: association failed` | `error` | `NewClient` association failed |
 | `mms: server rejected conclude` | — | Server sent ConcludeError |
 | `mms: reader loop unexpected PDU` | `kind` | Unhandled PDU type in reader |

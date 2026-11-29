@@ -890,6 +890,40 @@ func TestClient_ReadJournalStartAfter(t *testing.T) {
 // Unconfirmed services
 // ---------------------------------------------------------------------------
 
+// The interceptor sees each report before the handler, and a report it
+// consumes does not reach the handler; with a report queue too.
+func TestClient_SetInformationReportInterceptor(t *testing.T) {
+	m := startModel(t)
+	c := dial(t, m.addr, mms.DialOptions{ReportQueue: mms.ReportQueueOptions{Length: 4}})
+	ctx := timeout(t)
+	intercepted := make(chan int64, 4)
+	handled := make(chan int64, 4)
+	c.SetInformationReportInterceptor(func(r *mms.InformationReportIndication) bool {
+		v, _ := r.Values[0].Int64()
+		intercepted <- v
+		return v == 1
+	})
+	c.OnInformationReport(func(r *mms.InformationReportIndication) {
+		v, _ := r.Values[0].Int64()
+		handled <- v
+	})
+	eventually(t, "server connection", func() bool { return len(m.srv.Connections()) == 1 })
+	sc := m.srv.Connections()[0]
+	for _, v := range []int64{1, 2} {
+		if err := sc.SendInformationReport(ctx, &mms.InformationReportRequest{
+			Variables: []mms.ObjectName{domName("NewInteger")}, Values: []*mms.Value{mms.NewInteger(v)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a, b := <-intercepted, <-intercepted; a != 1 || b != 2 {
+		t.Fatalf("intercepted %d, %d; want 1, 2", a, b)
+	}
+	if v := <-handled; v != 2 {
+		t.Fatalf("handled %d, want 2 (1 was consumed)", v)
+	}
+}
+
 func TestClient_OnInformationReport(t *testing.T) {
 	m := startModel(t)
 	c := dial(t, m.addr)

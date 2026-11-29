@@ -276,6 +276,15 @@ func (t *Tracker) Cancel(id codec.InvokeID, err error) bool {
 	return t.Complete(id, Response{Err: err})
 }
 
+// SentPending reports whether the request for id is pending and marked
+// sent.
+func (t *Tracker) SentPending(id codec.InvokeID) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.pending[id]
+	return ok && e.sent
+}
+
 // CancelAll cancels all pending requests with the given error. Queued
 // waiters then get the freed slots.
 func (t *Tracker) CancelAll(err error) {

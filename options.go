@@ -233,4 +233,18 @@ type MMSOptions struct {
 	// max-services-outstanding-calling requests are outstanding. Nothing
 	// is sent then.
 	FailFastOutstanding bool
+
+	// AbandonedRequestTimeout, when positive, ends the association when
+	// a confirmed request that was sent, and whose caller gave up (its
+	// context ended), is still unanswered this long afterwards. Such a
+	// request keeps its invoke ID and its max-services-outstanding-calling
+	// slot until the server answers it, so a server that never does would
+	// otherwise hold the slot until the association ends; with a small
+	// negotiated limit every later request waits for it. The association
+	// ends as when the connection is lost: [Client.Done] is closed, the
+	// pending requests fail with [ErrClosed], and [Client.Err] matches
+	// [ErrClosed] and [ErrInvokeTimeout]. Zero (the default) or a negative
+	// value keeps such a request outstanding until it is answered. The
+	// client sends no Cancel-RequestPDU.
+	AbandonedRequestTimeout time.Duration
 }

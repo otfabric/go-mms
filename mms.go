@@ -55,12 +55,13 @@ type Client struct {
 	readerErr    error         // why the reader loop exited; guarded by mu
 	concludeCh   chan error    // receives the Conclude outcome (nil: Conclude-Response)
 
-	reportMu      sync.RWMutex
-	reportHandler InformationReportHandler
-	// inReportHandler is set while the report handler runs: Close and
-	// Abort called then do not wait for the reader or the delivery
-	// goroutine.
-	inReportHandler atomic.Bool
+	reportMu          sync.RWMutex
+	reportHandler     InformationReportHandler
+	reportInterceptor InformationReportInterceptor
+	// inReportHandler counts the report callbacks running (the handler
+	// and the interceptor): Close and Abort called then do not wait for
+	// the reader or the delivery goroutine.
+	inReportHandler atomic.Int32
 	// reports is the report queue (DialOptions.ReportQueue), nil without
 	// one: the reader sends and closes it, deliverReports drains it and
 	// closes reportsDone when it stops.
@@ -387,7 +388,7 @@ func (c *Client) Abort(ctx context.Context) error {
 // handler runs on the reader, which exits when the handler returns; with
 // one, the delivery goroutine stops when it returns.
 func (c *Client) waitReader(ctx context.Context) {
-	if c.inReportHandler.Load() {
+	if c.inReportHandler.Load() > 0 {
 		return
 	}
 	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
@@ -657,6 +658,8 @@ func (c *Client) doConfirmed(ctx context.Context, invokeID codec.InvokeID, mmsPd
 		}
 		if !onWire {
 			c.tracker.Cancel(invokeID, err)
+		} else if ctx.Err() != nil {
+			c.watchAbandoned(invokeID)
 		}
 		if ctx.Err() != nil {
 			return nil, contextErr(invokeID, ctx.Err())
@@ -669,7 +672,9 @@ func (c *Client) doConfirmed(ctx context.Context, invokeID codec.InvokeID, mmsPd
 	case resp = <-ch:
 	case <-ctx.Done():
 		// The request stays outstanding at the server until it answers:
-		// its slot is freed when the (discarded) response arrives.
+		// its slot is freed when the (discarded) response arrives, or
+		// the association ends after AbandonedRequestTimeout.
+		c.watchAbandoned(invokeID)
 		return nil, contextErr(invokeID, ctx.Err())
 	case <-c.readerDone:
 		// The reader may have delivered this response just before exiting.
@@ -687,6 +692,32 @@ func (c *Client) doConfirmed(ctx context.Context, invokeID codec.InvokeID, mmsPd
 	}
 
 	return c.processConfirmedPDU(invokeID, pdu.PduKind(resp.Kind), resp.Data)
+}
+
+// watchAbandoned starts the AbandonedRequestTimeout of a request that
+// was sent and whose caller gave up. When the server has not answered it
+// by then, the association ends: its slot would otherwise stay taken
+// until the association ends anyway (ISO 9506-2 clause 6.3.1), and with
+// a small negotiated max-services-outstanding-calling every later
+// request would wait for it. A response that arrives in time removes the
+// entry, so the timer then finds nothing to do. The pending requests,
+// this one included, fail with the error through stopReader, which
+// records it before it frees any slot, so no waiting request is written
+// on the ending association.
+func (c *Client) watchAbandoned(invokeID codec.InvokeID) {
+	d := c.opts.MMS.AbandonedRequestTimeout
+	if d <= 0 {
+		return
+	}
+	time.AfterFunc(d, func() {
+		err := classify(fmt.Errorf("mms: invoke %d unanswered %s after its caller gave up: %w", invokeID, d, ErrInvokeTimeout), ErrClosed)
+		if !c.tracker.SentPending(invokeID) {
+			return
+		}
+		c.logger.Warn("mms: ending association: abandoned request unanswered", "invoke_id", invokeID, "timeout", d)
+		c.stopReader(err)
+		c.readerCancel() // a read that does not end when the transport closes
+	})
 }
 
 // reserve registers invokeID as outstanding. At the negotiated
@@ -930,6 +961,30 @@ func (c *Client) OnInformationReport(handler InformationReportHandler) {
 	c.reportMu.Unlock()
 }
 
+// SetInformationReportInterceptor registers an interceptor that sees
+// every InformationReport first, on the reader goroutine, before the
+// report queue of [DialOptions.ReportQueue] and before the
+// [InformationReportHandler]. A report it consumes (returns true) does
+// not reach the handler; any other report goes on as usual. A response
+// read after a report is delivered only after the interceptor has
+// returned for that report, with or without a queue, and the queue never
+// drops a report the interceptor consumed.
+//
+// Use it for reports whose order against confirmed responses matters,
+// such as the IEC 61850 LastApplError, which a server sends before the
+// negative response to a control write (IEC 61850-8-1 20.11).
+//
+// The interceptor must return quickly and must not call a confirmed
+// service of the same Client: no response is read while it runs. It may
+// call [Client.Abort]. One that does not return normally is logged at
+// Error level with its stack and the report goes on to the handler.
+// Subsequent calls replace the previous interceptor; nil removes it.
+func (c *Client) SetInformationReportInterceptor(interceptor InformationReportInterceptor) {
+	c.reportMu.Lock()
+	c.reportInterceptor = interceptor
+	c.reportMu.Unlock()
+}
+
 func (c *Client) nextInvokeID() codec.InvokeID {
 	return c.tracker.NextID()
 }
@@ -951,7 +1006,9 @@ func (c *Client) readerExitErr() error {
 // stopped reading would otherwise hold sendMu for good.
 func (c *Client) stopReader(err error) {
 	c.mu.Lock()
-	c.readerErr = err
+	if c.readerErr == nil {
+		c.readerErr = err // the first reason stands
+	}
 	c.mu.Unlock()
 	c.tracker.Close(err)
 	_ = c.conn.Close()
@@ -1184,6 +1241,9 @@ func (c *Client) dispatchUnconfirmed(ctx context.Context, content []byte) {
 		return
 	}
 
+	if c.intercept(indication) {
+		return
+	}
 	if c.handlerOf() == nil {
 		return
 	}
@@ -1209,9 +1269,27 @@ func (c *Client) deliverReport(indication *InformationReportIndication) {
 	if handler == nil {
 		return
 	}
-	c.inReportHandler.Store(true)
-	defer c.inReportHandler.Store(false)
+	c.inReportHandler.Add(1)
+	defer c.inReportHandler.Add(-1)
 	_ = guard(c.logger, "InformationReportHandler", func() { handler(indication) })
+}
+
+// intercept offers one report to the registered
+// InformationReportInterceptor on the reader goroutine. It reports
+// whether the interceptor consumed the report; an interceptor that does
+// not return normally is logged with its stack and consumes nothing.
+func (c *Client) intercept(indication *InformationReportIndication) bool {
+	c.reportMu.RLock()
+	interceptor := c.reportInterceptor
+	c.reportMu.RUnlock()
+	if interceptor == nil {
+		return false
+	}
+	c.inReportHandler.Add(1)
+	defer c.inReportHandler.Add(-1)
+	consumed := false
+	_ = guard(c.logger, "InformationReportInterceptor", func() { consumed = interceptor(indication) })
+	return consumed
 }
 
 // queueReport puts a report in the report queue; when the queue is full,
