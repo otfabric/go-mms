@@ -351,8 +351,11 @@ func encodeFileAttributes(size int64, lastModified time.Time) ([]byte, error) {
 		return nil, fmt.Errorf("pdu: file size %d exceeds MMS Unsigned32 range [0, %d]", size, uint32(math.MaxUint32))
 	}
 	out := berutil.EncodeTLV(0x80, berutil.EncodeUint32(uint32(size)))
-	if !lastModified.IsZero() {
-		out = append(out, berutil.EncodeTLV(0x81, []byte(lastModified.UTC().Format("20060102150405Z")))...)
+	// The encoding carries whole seconds; truncate before the zero check so
+	// a time within the first second of year 1 is omitted now rather than
+	// encoded as the zero time, which would decode as "unknown".
+	if lm := lastModified.UTC().Truncate(time.Second); !lm.IsZero() {
+		out = append(out, berutil.EncodeTLV(0x81, []byte(lm.Format("20060102150405Z")))...)
 	}
 	return out, nil
 }

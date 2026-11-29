@@ -28,15 +28,18 @@ func TestShutdownWaitsForAssociatingServe(t *testing.T) {
 				if err := srv.Shutdown(context.Background()); err != nil {
 					t.Fatalf("timeout %v: Shutdown = %v", timeout, err)
 				}
-				select {
-				case err := <-served:
-					if !errors.Is(err, ErrServerClosed) {
-						t.Errorf("timeout %v: Serve = %v, want ErrServerClosed", timeout, err)
-					}
-				default:
+				// Serve untracks itself in its last deferred call; the send
+				// on served happens after Serve returns, so check the
+				// server's own record rather than the channel.
+				srv.connsMu.RLock()
+				running := len(srv.serving)
+				srv.connsMu.RUnlock()
+				if running != 0 {
 					t.Errorf("timeout %v: Shutdown returned while Serve was still associating", timeout)
 					_ = cl.Close()
-					_ = waitServe(t, served)
+				}
+				if err := <-served; !errors.Is(err, ErrServerClosed) {
+					t.Errorf("timeout %v: Serve = %v, want ErrServerClosed", timeout, err)
 				}
 			})
 		})
