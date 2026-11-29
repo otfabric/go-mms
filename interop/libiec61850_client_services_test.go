@@ -671,7 +671,15 @@ func TestClient_InformationReport(t *testing.T) {
 
 	var mu sync.Mutex
 	var reports []*mms.InformationReportIndication
+	intercepted := 0
 	got := make(chan struct{}, 8)
+	// The interceptor sees each report first and passes it on.
+	c.SetInformationReportInterceptor(func(*mms.InformationReportIndication) bool {
+		mu.Lock()
+		intercepted++
+		mu.Unlock()
+		return false
+	})
 	c.OnInformationReport(func(r *mms.InformationReportIndication) {
 		mu.Lock()
 		reports = append(reports, r)
@@ -693,6 +701,9 @@ func TestClient_InformationReport(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
+	if intercepted < len(fix.InformationReports) {
+		t.Errorf("interceptor saw %d of %d InformationReports", intercepted, len(fix.InformationReports))
+	}
 	for i, want := range fix.InformationReports {
 		r := reports[i]
 		if len(r.Values) != len(want.Variables) {
