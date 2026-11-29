@@ -855,9 +855,9 @@ type Client struct {
 	// why the reader loop exited; guarded by mu
 	// receives the Conclude outcome (nil: Conclude-Response)
 
-	// inReportHandler is set while the report handler runs: Close and
-	// Abort called then do not wait for the reader or the delivery
-	// goroutine.
+	// inReportHandler counts the report callbacks running (the handler
+	// and the interceptor): Close and Abort called then do not wait for
+	// the reader or the delivery goroutine.
 
 	// reports is the report queue (DialOptions.ReportQueue), nil without
 	// one: the reader sends and closes it, deliverReports drains it and
@@ -1208,6 +1208,18 @@ func (c *Client) ReadVariables(ctx context.Context, variables []VariableSpec) ([
 ```
 
 ReadVariables sends an MMS Read request for multiple variables, each optionally qualified with alternate access selectors for component, array-element, or array-range addressing.
+
+#### func (Client) SetInformationReportInterceptor
+
+```go
+func (c *Client) SetInformationReportInterceptor(interceptor InformationReportInterceptor)
+```
+
+SetInformationReportInterceptor registers an interceptor that sees every InformationReport first, on the reader goroutine, before the report queue of [DialOptions.ReportQueue](#func-dialoptions-reportqueue) and before the [InformationReportHandler](#type-informationreporthandler). A report it consumes (returns true) does not reach the handler; any other report goes on as usual. A response read after a report is delivered only after the interceptor has returned for that report, with or without a queue, and the queue never drops a report the interceptor consumed.
+
+Use it for reports whose order against confirmed responses matters, such as the IEC 61850 LastApplError, which a server sends before the negative response to a control write (IEC 61850-8-1 20.11).
+
+The interceptor must return quickly and must not call a confirmed service of the same Client: no response is read while it runs. It may call [Client.Abort](#func-client-abort). One that does not return normally is logged at Error level with its stack and the report goes on to the handler. Subsequent calls replace the previous interceptor; nil removes it.
 
 #### func (Client) Status
 
@@ -1838,6 +1850,14 @@ type InformationReportIndication struct {
 
 InformationReportIndication is delivered to the client when the server sends an unsolicited InformationReport.
 
+### type InformationReportInterceptor
+
+```go
+type InformationReportInterceptor func(report *InformationReportIndication) (consumed bool)
+```
+
+InformationReportInterceptor sees each InformationReport on the reader goroutine before the report queue and the [InformationReportHandler](#type-informationreporthandler); it returns true when it consumed the report. See [Client.SetInformationReportInterceptor](#func-client-setinformationreportinterceptor).
+
 ### type InformationReportRequest
 
 ```go
@@ -2061,6 +2081,20 @@ type MMSOptions struct {
 	// max-services-outstanding-calling requests are outstanding. Nothing
 	// is sent then.
 	FailFastOutstanding bool
+
+	// AbandonedRequestTimeout, when positive, ends the association when
+	// a confirmed request that was sent, and whose caller gave up (its
+	// context ended), is still unanswered this long afterwards. Such a
+	// request keeps its invoke ID and its max-services-outstanding-calling
+	// slot until the server answers it, so a server that never does would
+	// otherwise hold the slot until the association ends; with a small
+	// negotiated limit every later request waits for it. The association
+	// ends as when the connection is lost: [Client.Done] is closed, the
+	// pending requests fail with [ErrClosed], and [Client.Err] matches
+	// [ErrClosed] and [ErrInvokeTimeout]. Zero (the default) or a negative
+	// value keeps such a request outstanding until it is answered. The
+	// client sends no Cancel-RequestPDU.
+	AbandonedRequestTimeout time.Duration
 }
 ```
 

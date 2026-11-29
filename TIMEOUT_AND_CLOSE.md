@@ -86,7 +86,7 @@ A request that was sent stays outstanding at the server until the server answers
 
 ### Late responses
 
-A response to a request whose caller gave up completes the kept invoke ID: the response is discarded and the slot frees for the next request. A server that never answers such a request keeps its slot until the association ends. A response for an invoke ID that is not outstanding is discarded with a log entry (debug during shutdown, warn otherwise).
+A response to a request whose caller gave up completes the kept invoke ID: the response is discarded and the slot frees for the next request. A server that never answers such a request keeps its slot until the association ends, or, with `MMSOptions.AbandonedRequestTimeout`, until that time has passed since the caller gave up: the association then ends as when the connection is lost (`Done` is closed, the pending requests fail with `ErrClosed`, and `Err` matches `ErrClosed` and `ErrInvokeTimeout`). The transport is closed without an ABRT. A response for an invoke ID that is not outstanding is discarded with a log entry (debug during shutdown, warn otherwise).
 
 ### Server-side sends
 

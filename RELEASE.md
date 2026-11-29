@@ -1,5 +1,31 @@
 # go-mms Releases
 
+## v1.12.0
+
+**Date:** 2026-11-29
+**Previous release:** v1.11.1
+
+An InformationReport interceptor that runs before the report queue, and an opt-in bound on requests whose caller gave up.
+
+### Added
+
+- `Client.SetInformationReportInterceptor` (`InformationReportInterceptor`): sees every InformationReport first, on the reader goroutine, before `DialOptions.ReportQueue` and the `InformationReportHandler`. A report it consumes is neither queued nor passed to the handler, so a full queue never drops it, and a response read after it reaches its caller only after the interceptor returned. go-iec61850 uses it for LastApplError and CommandTermination, whose order against the control write's response matters (IEC 61850-8-1 20.11).
+- `MMSOptions.AbandonedRequestTimeout`: when positive, a confirmed request that was sent and whose caller gave up ends the association when it is still unanswered after that time, logged at Warn level (`mms: ending association: abandoned request unanswered`, fields `invoke_id`, `timeout`). `Client.Err` then matches `ErrClosed` and `ErrInvokeTimeout`, and the requests waiting for its slot fail with `ErrClosed` instead of waiting until their context ends. Zero, the default, keeps such a request outstanding until it is answered, as before.
+
+### Changed
+
+- When the reader stops, the first reason recorded is the one `Client.Err` reports.
+
+### Documentation
+
+- API.md, LIMITS.md, KNOWN_LIMITATIONS.md, TIMEOUT_AND_CLOSE.md, OBSERVABILITY.md.
+
+### Testing
+
+- The interceptor before a full queue, before a response with a busy handler, and an interceptor that does not return normally; an abandoned request unanswered past the timeout, and one answered in time.
+
+---
+
 ## v1.11.1
 
 **Date:** 2026-11-16

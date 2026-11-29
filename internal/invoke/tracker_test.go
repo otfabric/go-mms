@@ -462,3 +462,25 @@ func TestLateResponseAfterCancel(t *testing.T) {
 		t.Error("Complete after Cancel should return false")
 	}
 }
+
+// SentPending is true only for a pending request marked sent.
+func TestSentPending(t *testing.T) {
+	tr := NewTracker(0)
+	id, _, err := tr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.SentPending(id) {
+		t.Fatal("SentPending before MarkSent")
+	}
+	if !tr.MarkSent(id) || !tr.SentPending(id) {
+		t.Fatal("SentPending after MarkSent = false")
+	}
+	tr.CompleteSent(id, Response{})
+	if tr.SentPending(id) {
+		t.Fatal("SentPending after the response")
+	}
+	if tr.SentPending(id + 1) {
+		t.Fatal("SentPending of an unknown ID")
+	}
+}
