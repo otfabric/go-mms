@@ -16,6 +16,10 @@ An InformationReport interceptor that runs before the report queue, and an opt-i
 
 - When the reader stops, the first reason recorded is the one `Client.Err` reports.
 
+### Fixed
+
+- A FileOpen or FileDirectory response whose lastModified falls within the first second of year 1 no longer re-encodes as the zero time on the next round trip: the time is truncated to whole seconds, which is what the encoding carries, before the "unknown" check. Found by the nightly fuzz run.
+
 ### Documentation
 
 - API.md, LIMITS.md, KNOWN_LIMITATIONS.md, TIMEOUT_AND_CLOSE.md, OBSERVABILITY.md.
@@ -23,6 +27,8 @@ An InformationReport interceptor that runs before the report queue, and an opt-i
 ### Testing
 
 - The interceptor before a full queue, before a response with a busy handler, and an interceptor that does not return normally; an abandoned request unanswered past the timeout, and one answered in time.
+- `TestShutdownWaitsForAssociatingServe` checks the server's record of running Serve calls when Shutdown returns, instead of the channel the test goroutine fills after Serve returns, which raced (failed the first v1.12.0 release run).
+- `TestStress_Concurrent` bounds each Broadcast with its own context; one 10-second context for the whole run cut a report write when it expired, which ends the association, so every nightly run longer than 10 seconds could fail.
 
 ---
 

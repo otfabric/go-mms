@@ -293,13 +293,18 @@ func TestStress_Concurrent(t *testing.T) {
 				})
 			}
 			// The server pushes reports while requests are in flight. The
-			// end of the run stops the loop, not a report being written.
-			reportCtx := timeout(t)
+			// end of the run stops the loop, not a report being written,
+			// and each report gets its own bound: a deadline that ends
+			// during a write ends the association (TIMEOUT_AND_CLOSE.md),
+			// so one context for a run longer than its timeout would cut a
+			// write when it expires.
 			for ctx.Err() == nil {
+				reportCtx, cancelReport := context.WithTimeout(context.Background(), 10*time.Second)
 				_ = cs.srv.Broadcast(reportCtx, &mms.InformationReportRequest{
 					Variables: []mms.ObjectName{domName("v0")},
 					Values:    []*mms.Value{mms.NewInteger(1)},
 				})
+				cancelReport()
 				time.Sleep(time.Millisecond)
 			}
 			wg.Wait()
