@@ -648,10 +648,10 @@ func TestSpec_8_1_Table111_GetDomainAttributes(t *testing.T) {
 	}
 	expectPDUs(t, serverExchange(t, srv, 10, confReq(t, 3, asn1util.TagNumGetDomainAttributes, false, []byte("LD1"))),
 		"a116020103bf2510a0008101028201008301ffa400850100")
-	if _, _, _, err := srv.handleGetDomainAttributes([]byte("nope")); !errors.Is(err, errObjectNonExistent) {
+	if _, _, _, err := srv.handleGetDomainAttributes(context.Background(), []byte("nope")); !errors.Is(err, errObjectNonExistent) {
 		t.Errorf("unknown domain: %v", err)
 	}
-	if _, _, _, err := srv.handleGetDomainAttributes(nil); !errors.Is(err, errInvalidRequest) {
+	if _, _, _, err := srv.handleGetDomainAttributes(context.Background(), nil); !errors.Is(err, errInvalidRequest) {
 		t.Errorf("empty name: %v", err)
 	}
 }

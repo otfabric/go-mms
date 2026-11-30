@@ -75,13 +75,16 @@ var apiCoverage = map[string][]string{
 	"Server.Shutdown":                  {"TestServer_Shutdown", "TestServer_Shutdown_InFlight"},
 
 	"ServerConn.Abort":                 {"TestServerConn_Abort"},
+	"ServerConn.AuthContext":           {"TestSecurity_AuthorizerAndEvents"},
 	"ServerConn.AuthToken":             {"TestServerConn_AuthToken"},
+	"ServerConn.ID":                    {"TestSecurity_AuthorizerAndEvents"},
 	"ServerConn.RegisterVariable":      {"TestServerConn_RegisterVariable"},
 	"ServerConn.SendInformationReport": {"TestServerConn_SendInformationReport", "TestClient_OnInformationReport"},
 	"ServerConn.SendUnsolicitedStatus": {"TestServerConn_SendUnsolicitedStatus"},
 
 	"DefaultRetryPolicy":    {"TestClient_Done_Err_Reconnect"},
 	"IsRetryable":           {"TestClient_Done_Err_Reconnect"},
+	"InvokeIDFromContext":   {"TestSecurity_AuthorizerAndEvents"},
 	"DecodePDU":             {"TestDecode_CapturedAssociation"},
 	"DecodeTSDU":            {"TestDecode_CapturedAssociation"},
 	"NewClient":             {"TestClient_NewClient"},

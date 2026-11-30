@@ -183,6 +183,12 @@ const (
 	ServiceObtainFile                     = Service(pdu.ServiceObtainFile)
 	ServiceReadJournal                    = Service(pdu.ServiceReadJournal)
 	ServiceUnknown                        = Service(pdu.ServiceUnknown)
+
+	// ServiceInitializeJournal and ServiceGetDomainAttributes are served
+	// by [Server]; the client does not send them. Before v1.13.0 the
+	// server reported them as ServiceUnknown.
+	ServiceInitializeJournal   = Service(pdu.ServiceInitializeJournal)
+	ServiceGetDomainAttributes = Service(pdu.ServiceGetDomainAttributes)
 )
 ```
 
@@ -302,11 +308,34 @@ var (
 	// ErrCallbackFailed is matched by the error the library reports for
 	// an application callback that did not return normally: a server
 	// handler, callback or provider, the [Authenticator], the
-	// [InformationReportHandler], a [Metrics] method or the RawHook. The
-	// library recovers such a callback where it calls it, logs the value
-	// and the stack at Error level, and keeps running (see
-	// [ServerOptions] and OBSERVABILITY.md).
+	// [Authorizer], the [InformationReportHandler], a [Metrics] method or
+	// the RawHook. The library recovers such a callback where it calls
+	// it, logs the value and the stack at Error level, and keeps running
+	// (see [ServerOptions] and OBSERVABILITY.md). A callback that called
+	// runtime.Goexit matches it too, with [ErrCallbackExited].
 	ErrCallbackFailed = errors.New("mms: callback did not return normally")
+
+	// ErrCallbackExited is matched, together with [ErrCallbackFailed], by
+	// the error the library reports for an application callback that
+	// called runtime.Goexit. Goexit ends the goroutine the library called
+	// the callback on, which nothing can prevent: the library then
+	// releases what that goroutine held and reports the outcome with this
+	// error. On a server the association of a callback called by
+	// [Server.Serve] ends (its transport is closed and [Server.Serve]
+	// does not return, since the goroutine that called it has ended); on
+	// a client a callback on the reader goroutine ends the association,
+	// and one on the report delivery goroutine loses the report in hand.
+	// See KNOWN_LIMITATIONS.md, "Callbacks the library does not recover".
+	// Since v1.13.0.
+	ErrCallbackExited = errors.New("mms: callback called runtime.Goexit")
+
+	// ErrDecisionEnded is the reason of a decision that allowed after the
+	// event that ends it: an [Authorizer] that returned nil after
+	// [Server.Shutdown] started, after the association it was asked for
+	// was aborted or after the context of [Server.Serve] ended, or an
+	// [Authenticator] that accepted after [ServerOptions.AssociationTimeout]
+	// or Shutdown. Such a decision refuses. Since v1.13.0.
+	ErrDecisionEnded = errors.New("mms: decision returned after the event that ended it")
 )
 ```
 
@@ -473,9 +502,16 @@ type AuthContext struct {
 	Password []byte
 
 	// CallingApplication is the calling AP-title and AE-qualifier
-	// from the AARQ. Nil when not present. This is the primary
-	// association identity for access control alongside the mechanism.
+	// from the AARQ. Nil when not present. It is claimed by the peer:
+	// any peer can send any AP-title, so it identifies an authenticated
+	// peer only together with a password or a verified certificate.
 	CallingApplication *ApplicationReference
+
+	// CalledApplication is the called AP-title and AE-qualifier from the
+	// AARQ: the application the peer asks for. Nil when the AARQ carries
+	// no called AP-title. Like CallingApplication it is claimed by the
+	// peer, not authenticated. Since v1.13.0.
+	CalledApplication *ApplicationReference
 
 	// PeerCertificate is the leaf TLS peer certificate, populated when
 	// the transport is TLS-secured and the peer presented a certificate.
@@ -631,7 +667,9 @@ Return an [AuthResult](#type-authresult) with Accept=true to accept, or Accept=f
 
 If not set on [ServerOptions](#type-serveroptions), all associations are accepted with a nil token.
 
-An Authenticator that does not return normally is logged with its stack and the association is refused as for an error; the error [Server.Serve](#func-server-serve) returns matches ErrAuthenticationFailed and ErrCallbackFailed.
+An Authenticator that does not return normally is logged with its stack and the association is refused as for an error; the error [Server.Serve](#func-server-serve) returns matches ErrAuthenticationFailed and ErrCallbackFailed. One that calls runtime.Goexit refuses too: the transport is closed without an AARE and Serve's goroutine ends (ErrCallbackExited).
+
+It is a delegated decision point: the server hands it the decision ISO 8650-1 leaves to the implementation, whether the authentication value belongs to a peer allowed to associate. An implementation compares a password in constant time (crypto/subtle), accepts a certificate only when [AuthContext.PeerCertificateVerified](#func-authcontext-peercertificateverified) or by pinning its exact bytes, and treats the AP-titles as claimed. It runs on the goroutine of [Server.Serve](#func-server-serve) after the AARQ and its Initiate-Request were decoded and the association took one of the MaxAssociations slots, which it holds while the Authenticator runs. ctx carries the AssociationTimeout deadline and ends when Serve's context ends. An accept returned after that deadline, after ctx ended or after [Server.Shutdown](#func-server-shutdown) started refuses (ErrDecisionEnded). A refusal is an AARE with result rejected-permanent and an authentication diagnostic of ISO 8650-1 (authentication-required without a mechanism, mechanism-name not recognized, authentication-failure otherwise). An accept grants the association for its life; [ServerConn.Abort](#func-serverconn-abort) ends it, and the [Authorizer](#type-authorizer) decides each request on it.
 
 Example authenticator for ACSE password policy:
 
@@ -671,6 +709,82 @@ Example authenticator for AP-title policy:
 	    }
 	    return mms.AuthResult{Accept: true}, nil
 	}
+
+### type AuthorizationRequest
+
+```go
+type AuthorizationRequest struct {
+	// Conn is the association the request arrived on. Its
+	// [ServerConn.AuthToken] is what the [Authenticator] returned,
+	// [ServerConn.AuthContext] what the Authenticator saw, with each
+	// field's kind of identity, and [ServerConn.ID] identifies it.
+	Conn *ServerConn
+	// Service is the confirmed service, for example [ServiceWrite].
+	Service Service
+	// InvokeID is the request's invokeID, chosen by the peer.
+	InvokeID InvokeID
+
+	// Variables are the variables the request names, in request order:
+	// the variables of a Read, a Write or a GetVariableAccessAttributes,
+	// and the members of a DefineNamedVariableList. For a Read or Write
+	// of a named variable list they are the list's members when the list
+	// exists, nil otherwise.
+	Variables []ObjectName
+	// ListName is the named variable list of a Read or Write that names
+	// one, of DefineNamedVariableList and of
+	// GetNamedVariableListAttributes; nil otherwise.
+	ListName *ObjectName
+	// Lists are the lists a DeleteNamedVariableList names (non-nil for
+	// its specific form, also when empty).
+	Lists []ObjectName
+
+	// ObjectClass, Scope and Domain are GetNameList's objectClass and
+	// objectScope. Scope and Domain are also the scope of a
+	// DeleteNamedVariableList that deletes all lists of an association
+	// ([ObjectScopeAssociation]), a domain or the VMD (Lists nil), and
+	// Domain the domain of GetDomainAttributes.
+	ObjectClass ObjectClass
+	Scope       ObjectScope
+	Domain      DomainID
+
+	// Files are the file names of a file service: FileOpen and FileDelete
+	// one, FileRename the current and the new name, ObtainFile the source
+	// and the destination, FileDirectory the file specification ("" when
+	// absent), FileRead and FileClose the name the FRSM was opened with
+	// (nil for an FRSM the association does not hold).
+	Files []string
+	// FRSM is the FRSM ID of FileRead and FileClose.
+	FRSM int32
+
+	// Journal is the journal of ReadJournal and InitializeJournal.
+	Journal *ObjectName
+}
+```
+
+AuthorizationRequest describes a confirmed request for an [Authorizer](#type-authorizer). It is a description: its slices are copies, and changing it changes nothing the server does. It holds the objects the request names, not the values a Write would write: a policy on values belongs in the [Variable](#type-variable)'s Write callback.
+
+### type Authorizer
+
+```go
+type Authorizer func(ctx context.Context, req AuthorizationRequest) error
+```
+
+Authorizer decides whether the server carries out a confirmed request of an established association. It is asked once per request, after the checks ISO 9506-2 and the server's own limits make (the request decodes, the service is served, MaxOpenFiles and the other limits of [ServerOptions](#type-serveroptions)) and before anything of the request is carried out: before a [Variable](#type-variable) callback, the [FileProvider](#type-fileprovider), the [JournalProvider](#type-journalprovider), the Identify and Status handlers, and before the server reads or changes the object model itself (GetNameList, GetVariableAccessAttributes, GetDomainAttributes, the named variable list services, the variables a Read or Write names). A nil error allows; any other error refuses, and nothing of the request is carried out. Set it with [ServerOptions.Authorize](#func-serveroptions-authorize); nil asks nothing.
+
+It is a supplemental decision point: the server's own checks come first, and it can only refuse what they allow. It grants one request: a FileOpen and the FileReads of its file are asked each, and a named variable list a peer defined is asked again with every Read or Write that names it.
+
+The refusal, ISO 9506-2 clause 7.4 and IEC 61850-8-1 clause 8.1.3.5:
+
+  - any error: the request is answered with a ServiceError of class access, code object-access-denied;
+  - an error that wraps a [\*ServiceError](#type-serviceerror): with its class, code and optional fields instead;
+  - for Read and Write, an error that wraps a [\*DataAccessError](#type-dataaccesserror) with a valid code: a Read-Response or Write-Response whose every result is that failure, for example DataAccessErrorObjectAccessDenied;
+  - a decision that panicked: a ServiceError vmd-state vmd-operational-problem, as for a handler that panicked.
+
+The association goes on after a refusal. The error text stays local: it is logged and reported in [SecurityEvent](#type-securityevent), and is not sent.
+
+It runs on the goroutine of the association's [Server.Serve](#func-server-serve): while it runs, that association's next request waits and the other associations go on; [Server.Shutdown](#func-server-shutdown) waits for it, since it waits for the request in progress. ctx is the context of Serve, carrying the association ([ServerConnFromContext](#func-serverconnfromcontext), [InvokeIDFromContext](#func-invokeidfromcontext)); it has no deadline of the library's and ends when Serve's context ends or the association is shut down. A decision that does not let the request start: an error; a panic; a call of runtime.Goexit, which ends the association (ErrCallbackExited); and a nil returned after Shutdown started, after the association was aborted ([ServerConn.Abort](#func-serverconn-abort)) or after ctx ended (ErrDecisionEnded). A decision that blocks grants nothing and holds the association, its MaxAssociations slot and the request until it returns or Shutdown's context ends. It must not call Shutdown itself except in a new goroutine: Shutdown waits for the request.
+
+It must be safe for concurrent use: the associations call it at the same time.
 
 ### type Captured
 
@@ -1306,6 +1420,10 @@ type ConnectionEvent struct {
 	// [RemoteAddrTransport], otherwise "".
 	RemoteAddr string
 	Err        error
+	// AssociationID identifies the server's association attempt
+	// ([ServerConn.ID]), as in [SecurityEvent], also for a rejected one;
+	// 0 on the client. It is a key, not a metric label. Since v1.13.0.
+	AssociationID uint64
 }
 ```
 
@@ -1885,6 +2003,14 @@ type InvokeID uint32
 
 InvokeID is a protocol-level request/response correlation identifier.
 
+#### func InvokeIDFromContext
+
+```go
+func InvokeIDFromContext(ctx context.Context) (InvokeID, bool)
+```
+
+InvokeIDFromContext returns the invokeID of the confirmed request a server handler, callback, provider or [Authorizer](#type-authorizer) was called for, from the ctx it was given. It reports false outside a request, also for a ctx kept after the call returned: a goroutine the callback starts copies the value first. Since v1.13.0.
+
 ### type ItemID
 
 ```go
@@ -2106,7 +2232,9 @@ MMSOptions configures the MMS protocol negotiation parameters.
 type Metrics interface {
 	// ObserveRequest is called once per confirmed service request: by the
 	// client when the response (or error) is delivered to the caller, and
-	// by the server when the response (or error PDU) has been sent.
+	// by the server after the response, ServiceError or Reject was written
+	// to the transport (or its write failed). A write is not an answer the
+	// peer received. Before v1.13.0 the server called it before the write.
 	ObserveRequest(RequestEvent)
 
 	// ObserveConnection is called when an association is established,
@@ -2567,6 +2695,10 @@ type RequestEvent struct {
 	// On the server it is the handler error that was turned into a
 	// ConfirmedErrorPDU, or the error that prevented sending the response.
 	Err error
+	// AssociationID identifies the server's association ([ServerConn.ID]),
+	// as in [SecurityEvent]; 0 on the client. It is a key, not a metric
+	// label. Since v1.13.0.
+	AssociationID uint64
 }
 ```
 
@@ -2654,6 +2786,91 @@ func (r Role) String() string
 ```
 
 String returns "client" or "server".
+
+### type SecurityEvent
+
+```go
+type SecurityEvent struct {
+	Kind SecurityEventKind
+	// AssociationID identifies the [Server.Serve] the event belongs to,
+	// as [ServerConn.ID]: from 1, unique in the process. It is a key to
+	// join events, not a metric label.
+	AssociationID uint64
+	// RemoteAddr is the peer's network address when the transport
+	// implements [RemoteAddrTransport], otherwise "". It is an address,
+	// not an authentication.
+	RemoteAddr string
+	// Service and InvokeID identify the request of a SecurityDecision, a
+	// SecurityRejected with an invokeID and a SecurityCallbackExited
+	// during a request; HasInvokeID says whether they are set.
+	Service     Service
+	InvokeID    InvokeID
+	HasInvokeID bool
+	// Err is the reason of a refusal, a rejection or a failure; nil for
+	// an acceptance or an allowed request.
+	Err error
+}
+```
+
+SecurityEvent is a security-relevant fact the server detected at the MMS layer. It names the stage its kind documents and no later one: a decision is not an answer written, and an accepted association is not a request served. Set the observer with [ServerOptions.SecurityEvents](#func-serveroptions-securityevents).
+
+### type SecurityEventKind
+
+```go
+type SecurityEventKind int
+```
+
+SecurityEventKind is the kind of a [SecurityEvent](#type-securityevent).
+
+```go
+const (
+	// SecurityAssociationAccepted: the AARE that accepts an association
+	// was written.
+	SecurityAssociationAccepted SecurityEventKind = iota + 1
+	// SecurityAssociationRefused: an association attempt ended without
+	// an association: a refusal was written to the peer (Err matches
+	// [ErrAuthenticationFailed], [ErrLimitReached], [ErrDecisionEnded] or
+	// [ErrAssociationFailed]), or the attempt failed or timed out.
+	SecurityAssociationRefused
+	// SecurityAssociationClosed: an established association ended and
+	// [Server.Serve] is returning; Err is nil after an orderly Conclude
+	// or Release and the cause otherwise.
+	SecurityAssociationClosed
+	// SecurityAuthentication: the [Authenticator] decided an association:
+	// Err nil accepts; otherwise it refuses (an [*AuthenticationError],
+	// [ErrDecisionEnded] for a late accept, [ErrCallbackFailed] for a
+	// panic). Reported after the decision and before the AARE is written.
+	SecurityAuthentication
+	// SecurityDecision: the [Authorizer] decided a request: Err nil
+	// allows, any other refuses ([ErrDecisionEnded] for a decision
+	// returned too late, [ErrCallbackFailed] for one that panicked).
+	// Reported after the decision and before the request is carried out
+	// or answered: it is not the answer, which [Metrics] reports when it
+	// is written.
+	SecurityDecision
+	// SecurityRejected: the server decided to answer a PDU with a Reject
+	// (ISO 9506-2 clause 8.6), for example one that does not decode, is
+	// larger than the negotiated size or names a service the server does
+	// not serve; Err is a [*RejectError]. Reported before the Reject is
+	// written.
+	SecurityRejected
+	// SecurityCallbackExited: an application callback called
+	// runtime.Goexit on the goroutine of Serve; the association ended and
+	// its transport was closed. Service and InvokeID name the request in
+	// progress, if any. Err matches [ErrCallbackExited].
+	SecurityCallbackExited
+)
+```
+
+The kinds of security events.
+
+#### func (SecurityEventKind) String
+
+```go
+func (k SecurityEventKind) String() string
+```
+
+String returns the kind's name, for example "decision".
 
 ### type Server
 
@@ -2777,7 +2994,7 @@ Serve handles a single MMS association over the provided transport. It performs 
 
 The corresponding [ServerConn](#type-serverconn) is registered for the duration of Serve and can be obtained via [Server.Connections](#func-server-connections).
 
-The caller owns the transport, with four exceptions in which Serve closes it to unblock a pending read or write: ctx is cancelled (Serve then returns an error matching ctx.Err()), the association is not established within [ServerOptions.AssociationTimeout](#func-serveroptions-associationtimeout), [Server.Shutdown](#func-server-shutdown) aborts the association, or a write fails or is cut by [ServerOptions.WriteTimeout](#func-serveroptions-writetimeout) (Serve then returns an error matching context.DeadlineExceeded). [Server.ListenAndServe](#func-server-listenandserve) closes every accepted transport when its Serve returns.
+The caller owns the transport, with five exceptions in which Serve closes it to unblock a pending read or write: ctx is cancelled (Serve then returns an error matching ctx.Err()), the association is not established within [ServerOptions.AssociationTimeout](#func-serveroptions-associationtimeout), [Server.Shutdown](#func-server-shutdown) aborts the association, a write fails or is cut by [ServerOptions.WriteTimeout](#func-serveroptions-writetimeout) (Serve then returns an error matching context.DeadlineExceeded), or an application callback Serve called ended its goroutine with runtime.Goexit (Serve then does not return: the event and the close are reported with ErrCallbackExited). [Server.ListenAndServe](#func-server-listenandserve) closes every accepted transport when its Serve returns.
 
 Serve blocks until the connection is complete. For serving multiple connections, call Serve in a goroutine per accepted transport.
 
@@ -2810,6 +3027,15 @@ type ServerConn struct {
 
 	// holds one of the MaxAssociations slots; owned by Serve
 
+	// ID(): the number of this Serve call
+	// what the Authenticator saw, without the password
+	// Abort was called
+	// established is set when the association was accepted; pending is
+	// the request in progress. Both are owned by Serve's goroutine.
+
+	// current is inRequest|invokeID while a request is handled, else 0
+	// (InvokeIDFromContext).
+
 }
 ```
 
@@ -2833,6 +3059,14 @@ func (sc *ServerConn) Abort(ctx context.Context) error
 
 Abort sends a protocol-level MMS Abort PDU (ACSE ABRT wrapped in a Session ABORT SPDU) to the connected client and closes the connection. The send is best-effort: the connection is closed even if it fails. Returns ErrServerConnClosed if the connection was already closed.
 
+#### func (ServerConn) AuthContext
+
+```go
+func (sc *ServerConn) AuthContext() *AuthContext
+```
+
+AuthContext returns a copy of what the [Authenticator](#type-authenticator) saw for this association, or what it would have seen when none is configured, without the password: Mechanism, MechanismOID, CallingApplication and CalledApplication are claimed by the peer, RemoteAddr is a network address, and PeerCertificate is verified cryptographically only when PeerCertificateVerified is true. Whether a password or a certificate was accepted is the Authenticator's decision, which [ServerConn.AuthToken](#func-serverconn-authtoken) carries. Since v1.13.0.
+
 #### func (ServerConn) AuthToken
 
 ```go
@@ -2842,6 +3076,14 @@ func (sc *ServerConn) AuthToken() any
 AuthToken returns the opaque security token stored by the [Authenticator](#type-authenticator) during association establishment. Returns nil if no authenticator was configured or the authenticator did not set a token.
 
 Upper layers (e.g. go-iec61850) use this to retrieve the principal or session context associated with the authenticated peer.
+
+#### func (ServerConn) ID
+
+```go
+func (sc *ServerConn) ID() uint64
+```
+
+ID identifies the association: the [Server.Serve](#func-server-serve) call that created it, from 1, unique in the process for its lifetime. [SecurityEvent](#type-securityevent), [ConnectionEvent](#type-connectionevent) and [RequestEvent](#type-requestevent) carry it as AssociationID. Since v1.13.0.
 
 #### func (ServerConn) RegisterVariable
 
@@ -2925,6 +3167,25 @@ type ServerOptions struct {
 	//
 	// See [Authenticator] for callback semantics and examples.
 	Authenticate Authenticator
+
+	// Authorize, when non-nil, is asked before the server carries out
+	// any confirmed request of an established association, and can
+	// refuse it. Nil allows every request the server serves. See
+	// [Authorizer] for where it runs, what it is given and how a refusal
+	// is answered. Since v1.13.0.
+	Authorize Authorizer
+
+	// SecurityEvents, when non-nil, receives the security-relevant facts
+	// the server detects: associations accepted, refused and closed, the
+	// decisions of the Authenticator and the Authorizer, the Rejects it
+	// sends, and callbacks that called runtime.Goexit (see
+	// [SecurityEventKind]). It is called synchronously on the goroutine
+	// of the association's [Server.Serve]: while it runs, that
+	// association waits, so it must return at once; an application that
+	// forwards the events owns the queue and counts what it drops. A
+	// panic in it is logged and changes nothing the server does; the
+	// event is a copy. Since v1.13.0.
+	SecurityEvents func(SecurityEvent)
 
 	// FileProvider, if set, enables MMS file services (FileOpen,
 	// FileRead, FileClose, FileDelete, FileDirectory). When nil,

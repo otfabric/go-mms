@@ -12,6 +12,7 @@ Error taxonomy: [ERRORS.md](ERRORS.md).
 
 - [Client](#client)
 - [Server](#server)
+- [Decision points and security events](#decision-points-and-security-events)
 - [Values and types](#values-and-types)
 - [Error types](#error-types)
 - [Metrics](#metrics)
@@ -274,8 +275,12 @@ return normally while a request is served is logged at Error level with its stac
 the request is answered with ServiceError vmd-state vmd-operational-problem (ISO 9506-2
 clause 7.4.1); the `Metrics` request event's error matches `ErrCallbackFailed`, and the
 association goes on. An `Authenticator` that does not return normally refuses the
-association as an error does; a `Metrics` method, or a `FileProvider.Close` when the
-association ends, is logged and the server goes on.
+association as an error does; a `Metrics` method, `SecurityEvents`, or a
+`FileProvider.Close` when the association ends, is logged and the server goes on. A
+callback on Serve's goroutine that calls `runtime.Goexit` ends its association: the
+transport is closed, the request in flight and the close are reported with an error
+matching `ErrCallbackExited`, and that `Serve` call does not return, since its
+goroutine has ended.
 
 ### Server file and journal providers
 
@@ -320,6 +325,13 @@ func ServerConnFromContext(ctx context.Context) *ServerConn
 Retrieves the active `*ServerConn` from a handler context. Returns nil when called
 outside a server handler.
 
+```go
+func InvokeIDFromContext(ctx context.Context) (InvokeID, bool) // since v1.13.0
+```
+
+The invoke ID of the confirmed request a handler, callback or `Authorizer` serves;
+false outside a request. The ID is chosen by the peer.
+
 ### ServerConn
 
 ```go
@@ -328,7 +340,64 @@ func (sc *ServerConn) SendUnsolicitedStatus(ctx context.Context, status ServerSt
 func (sc *ServerConn) RegisterVariable(v Variable) error // association-scope variable
 func (sc *ServerConn) Abort(ctx context.Context) error
 func (sc *ServerConn) AuthToken() any
+func (sc *ServerConn) ID() uint64                // since v1.13.0
+func (sc *ServerConn) AuthContext() *AuthContext // since v1.13.0
 ```
+
+`ID` identifies the `Serve` call: from 1, unique in the process, never reused. It is
+`AssociationID` of the events of that association. `AuthContext` is a copy of what
+the `Authenticator` saw, without the password (an empty `AuthContext` before the AARQ was decoded).
+
+## Decision points and security events
+
+Where they run, what they hold, and the identity kind of each field:
+[SECURITY.md](SECURITY.md#decision-points). The facts: [OBSERVABILITY.md](OBSERVABILITY.md#security-events).
+
+```go
+// Since v1.13.0.
+type Authorizer func(ctx context.Context, req AuthorizationRequest) error
+
+type AuthorizationRequest struct {
+    Conn        *ServerConn
+    Service     Service
+    InvokeID    InvokeID
+    Variables   []ObjectName // Read, Write, GetVariableAccessAttributes, DefineNVL members
+    ListName    *ObjectName  // Read/Write of a list, DefineNVL, GetNVLAttributes
+    Lists       []ObjectName // DeleteNamedVariableList, specific
+    ObjectClass ObjectClass  // GetNameList
+    Scope       ObjectScope  // GetNameList, DeleteNamedVariableList by scope
+    Domain      DomainID     // GetNameList, DeleteNamedVariableList, GetDomainAttributes
+    Files       []string     // file services; the FRSM's file for FileRead/FileClose
+    FRSM        int32        // FileRead, FileClose
+    Journal     *ObjectName  // ReadJournal, InitializeJournal
+}
+
+type SecurityEventKind int // SecurityAssociationAccepted, SecurityAssociationRefused,
+                           // SecurityAssociationClosed, SecurityAuthentication,
+                           // SecurityDecision, SecurityRejected, SecurityCallbackExited
+type SecurityEvent struct {
+    Kind          SecurityEventKind
+    AssociationID uint64 // ServerConn.ID
+    RemoteAddr    string
+    Service       Service  // SecurityDecision, SecurityRejected, SecurityCallbackExited
+    InvokeID      InvokeID
+    HasInvokeID   bool
+    Err           error
+}
+```
+
+`ServerOptions.Authorize` is asked once per confirmed request, after the server's own
+checks and limits and before anything of the request is carried out: a `Variable`
+callback, a provider, the Identify and Status handlers, and the server's own reads and
+changes of the object model. Nil allows; any error refuses with ServiceError access
+object-access-denied; a `*ServiceError` selects its class and code; for Read and Write a
+`*DataAccessError` with a valid code fails every variable with it; a panic answers
+vmd-state vmd-operational-problem. A nil returned after `Shutdown` started, after
+`ServerConn.Abort` or after Serve's context ended refuses (`ErrDecisionEnded`). It runs
+on the association's Serve goroutine; that association waits meanwhile.
+
+`ServerOptions.SecurityEvents` receives the facts synchronously on the same goroutine
+and must return at once.
 
 ---
 
@@ -642,6 +711,7 @@ type RequestEvent struct {
     InvokeID InvokeID
     Duration time.Duration
     Err      error
+    AssociationID uint64 // server: ServerConn.ID; since v1.13.0
 }
 
 type ConnectionEvent struct {
@@ -649,6 +719,7 @@ type ConnectionEvent struct {
     State      ConnectionState
     RemoteAddr string
     Err        error
+    AssociationID uint64 // server: ServerConn.ID; since v1.13.0
 }
 
 type Role int            // RoleClient, RoleServer; String() "client"/"server"
@@ -659,7 +730,8 @@ type Service int         // ServiceStatus, ServiceGetNameList, ServiceIdentify, 
                          // ServiceDeleteNamedVariableList, ServiceFileOpen, ServiceFileRead,
                          // ServiceFileClose, ServiceFileRename, ServiceFileDelete,
                          // ServiceFileDirectory, ServiceObtainFile, ServiceReadJournal,
-                         // ServiceUnknown; String() is the ISO 9506 service name
+                         // ServiceUnknown, ServiceInitializeJournal, ServiceGetDomainAttributes;
+                         // String() is the ISO 9506 service name
 ```
 
 Set via `DialOptions.Metrics` and `ServerOptions.Metrics`; nil means no metrics.
@@ -816,6 +888,24 @@ func WithLogger(l *slog.Logger) Option
 func WithRetry(p mms.RetryPolicy) Option
 func WithDialer(dial func(ctx context.Context, network, addr string) (net.Conn, error)) Option
 func WithHandshakeTimeout(d time.Duration) Option
+func WithConnectionAuthorizer(f func(ctx context.Context, req ConnectionRequest) error) Option // since v1.13.0
+func WithSecurityEvents(f func(SecurityEvent)) Option                                        // since v1.13.0
+
+type ConnectionRequest struct {
+    RemoteAddr       net.Addr
+    TLS              *tls.ConnectionState // nil without TLS
+    CallingTSelector []byte
+    CalledTSelector  []byte
+}
+
+type SecurityEventKind int // HandshakeFailed, ConnectionRefused, CallbackExited
+type SecurityEvent struct {
+    Kind       SecurityEventKind
+    RemoteAddr net.Addr
+    Err        error
+}
+
+var ErrDecisionEnded error
 ```
 
 - **CR parameters of a client.** Calling and called T-selector default to `00 01`
@@ -848,6 +938,15 @@ func WithHandshakeTimeout(d time.Duration) Option
   connection; 0 → 10s, negative disables. The `Listener` handshakes up to 64
   connections concurrently in the background, so a silent peer never blocks `Accept`.
   For clients, bound the handshake with the `ctx` of `Dial`/`DialTCP`.
+- `WithConnectionAuthorizer` asks `f` for each accepted connection after the TLS
+  handshake and the listener's class 0 and called-selector checks, before the CC is
+  written. Nil allows; an error, a panic, a `runtime.Goexit` or a nil returned after the
+  handshake deadline or `Listener.Close` refuses with DR reason 0 and closes the
+  connection. It runs on the connection's handshake goroutine with the handshake
+  deadline in `ctx`. `Dial` and `DialTCP` fail with `mms.ErrInvalidArgument` when it is
+  set.
+- `WithSecurityEvents` reports handshakes that failed, connections refused and
+  callbacks that called `runtime.Goexit`, synchronously on the handshake goroutine.
 
 ---
 
@@ -949,6 +1048,8 @@ type ServerOptions struct {
     MMS             ServerMMSOptions
     Logger          *slog.Logger // nil → silent discard; does not set iso.WithLogger
     Authenticate    Authenticator
+    Authorize       Authorizer              // since v1.13.0; nil asks nothing
+    SecurityEvents  func(SecurityEvent)     // since v1.13.0; nil reports nothing
     FileProvider    FileProvider
     JournalProvider JournalProvider
     Metrics         Metrics       // nil → no metrics
@@ -1006,7 +1107,8 @@ type AuthContext struct {
     Mechanism          AuthMechanism
     MechanismOID       asn1.ObjectIdentifier
     Password           []byte
-    CallingApplication *ApplicationReference
+    CallingApplication *ApplicationReference // claimed by the peer
+    CalledApplication  *ApplicationReference // claimed by the peer; since v1.13.0
     PeerCertificate    *x509.Certificate
     PeerCertificateVerified bool // crypto/tls verified PeerCertificate (VerifiedChains non-empty)
     RemoteAddr         net.Addr

@@ -777,7 +777,7 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 	)
 	var state atomic.Int32
 	done := make(chan error, 1)
-	go func() {
+	write := func() {
 		c.sendMu.Lock()
 		defer c.sendMu.Unlock()
 		// After Close or Abort started, or the reader stopped, nothing
@@ -819,6 +819,23 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 			err = classify(fmt.Errorf("mms: send request: %w", err), ErrClosed)
 		}
 		done <- err
+	}
+	go func() {
+		returned := false
+		defer func() {
+			if !returned {
+				// The RawHook called runtime.Goexit before the write:
+				// nothing of the request is on the wire, and its tracker
+				// entry may wait for a response that cannot come. The
+				// association ends.
+				err := classify(fmt.Errorf("mms: send request: %w", errCallbackExited), ErrClosed)
+				c.logger.Error("mms: a callback called runtime.Goexit on the writer; association ended", "error", err)
+				_ = c.conn.Close()
+				done <- err // buffered; write sent nothing
+			}
+		}()
+		write()
+		returned = true
 	}()
 	select {
 	case err := <-done:
@@ -1033,6 +1050,18 @@ func (c *Client) checkPDUSize(mmsPayload []byte) error {
 
 func (c *Client) readerLoop(ctx context.Context) {
 	defer func() {
+		c.mu.Lock()
+		exited := c.readerErr == nil && !c.closed
+		c.mu.Unlock()
+		if exited {
+			// Every return of the loop records why it stopped, or is a
+			// Close: the loop ended in a callback on this goroutine that
+			// called runtime.Goexit. The association cannot go on
+			// without a reader.
+			err := classify(fmt.Errorf("mms: reader: %w", errCallbackExited), ErrClosed)
+			c.logger.Error("mms: a callback called runtime.Goexit on the reader; association ended", "error", err)
+			c.stopReader(err)
+		}
 		c.mu.Lock()
 		err := c.readerErr
 		if c.closed {
@@ -1341,13 +1370,24 @@ func (c *Client) reportDropped(full ReportQueueFull) {
 // takes them out, so that a reader waiting for room (ReportWait) reads
 // the Conclude-Response.
 func (c *Client) deliverReports() {
-	defer close(c.reportsDone)
+	returned := false
+	defer func() {
+		if !returned {
+			// The handler called runtime.Goexit: the report in hand is
+			// lost, as after a panic, and delivery goes on.
+			c.logger.Error("mms: InformationReportHandler called runtime.Goexit; report lost", "error", errCallbackExited)
+			go c.deliverReports()
+			return
+		}
+		close(c.reportsDone)
+	}()
 	for indication := range c.reports {
 		if c.isClosed() {
 			continue
 		}
 		c.deliverReport(indication)
 	}
+	returned = true
 }
 
 // isClosed reports whether Close or Abort has started.

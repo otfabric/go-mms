@@ -25,6 +25,8 @@ type Options struct {
 	retry            mms.RetryPolicy
 	dialer           func(ctx context.Context, network, addr string) (net.Conn, error)
 	handshakeTimeout time.Duration
+	connAuthorizer   func(ctx context.Context, req ConnectionRequest) error
+	securityEvents   func(SecurityEvent)
 }
 
 // Option configures an ISO transport connection.

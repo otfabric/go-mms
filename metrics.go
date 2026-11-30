@@ -24,7 +24,9 @@ import (
 type Metrics interface {
 	// ObserveRequest is called once per confirmed service request: by the
 	// client when the response (or error) is delivered to the caller, and
-	// by the server when the response (or error PDU) has been sent.
+	// by the server after the response, ServiceError or Reject was written
+	// to the transport (or its write failed). A write is not an answer the
+	// peer received. Before v1.13.0 the server called it before the write.
 	ObserveRequest(RequestEvent)
 
 	// ObserveConnection is called when an association is established,
@@ -114,11 +116,17 @@ const (
 	ServiceObtainFile                     = Service(pdu.ServiceObtainFile)
 	ServiceReadJournal                    = Service(pdu.ServiceReadJournal)
 	ServiceUnknown                        = Service(pdu.ServiceUnknown)
+
+	// ServiceInitializeJournal and ServiceGetDomainAttributes are served
+	// by [Server]; the client does not send them. Before v1.13.0 the
+	// server reported them as ServiceUnknown.
+	ServiceInitializeJournal   = Service(pdu.ServiceInitializeJournal)
+	ServiceGetDomainAttributes = Service(pdu.ServiceGetDomainAttributes)
 )
 
 // String returns the ISO 9506 name of the service.
 func (s Service) String() string {
-	if s < 0 || s > ServiceUnknown {
+	if s < 0 || s > ServiceGetDomainAttributes {
 		return fmt.Sprintf("Service(%d)", int(s))
 	}
 	return pdu.ServiceKind(s).String()
@@ -143,6 +151,10 @@ type RequestEvent struct {
 	// On the server it is the handler error that was turned into a
 	// ConfirmedErrorPDU, or the error that prevented sending the response.
 	Err error
+	// AssociationID identifies the server's association ([ServerConn.ID]),
+	// as in [SecurityEvent]; 0 on the client. It is a key, not a metric
+	// label. Since v1.13.0.
+	AssociationID uint64
 }
 
 // ConnectionState is the association state reported in a
@@ -183,6 +195,10 @@ type ConnectionEvent struct {
 	// [RemoteAddrTransport], otherwise "".
 	RemoteAddr string
 	Err        error
+	// AssociationID identifies the server's association attempt
+	// ([ServerConn.ID]), as in [SecurityEvent], also for a rejected one;
+	// 0 on the client. It is a key, not a metric label. Since v1.13.0.
+	AssociationID uint64
 }
 
 func metricsOrNop(m Metrics) Metrics {

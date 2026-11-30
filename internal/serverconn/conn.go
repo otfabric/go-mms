@@ -131,6 +131,20 @@ type MMSOptions struct {
 	// when the AP-title is non-empty (ISO 8650-1).
 	RespondingAPTitle     []int
 	RespondingAEQualifier int
+
+	// Responded, when set, is called after the answer to a confirmed
+	// request (response, ServiceError or Reject) was written, with the
+	// error of the write (nil when it was written), or with the error
+	// that ended the request before an answer was written. It runs on the
+	// Serve goroutine.
+	Responded func(invokeID codec.InvokeID, err error)
+
+	// Rejected, when set, is called before the connection writes a
+	// Reject PDU it decided itself or that the handler returned, with the
+	// rejected PDU's invokeID (hasInvokeID false when the Reject carries
+	// none), the reject type and the reason. It runs on the Serve
+	// goroutine.
+	Rejected func(invokeID codec.InvokeID, hasInvokeID bool, rejectType, reason int)
 }
 
 // New creates a new server connection.
@@ -191,7 +205,7 @@ func (c *Conn) dispatchPDU(ctx context.Context, mmsPayload []byte) error {
 		if errors.Is(err, pdu.ErrUnknownPduType) {
 			reason = ReasonUnknownPDUType
 		}
-		return c.sendData(ctx, codec.MarshalRejectPDUNoInvokeID(RejectPDUError, reason))
+		return c.sendReject(ctx, 0, false, RejectPDUError, reason)
 	}
 
 	switch kind {
@@ -219,9 +233,9 @@ func (c *Conn) dispatchPDU(ctx context.Context, mmsPayload []byte) error {
 // rest of the PDU is not decoded.
 func (c *Conn) rejectOversized(ctx context.Context, mmsPayload []byte) error {
 	if invokeID, ok := pdu.RecoverRequestInvokeID(mmsPayload); ok {
-		return c.sendData(ctx, codec.MarshalRejectPDU(invokeID, RejectConfirmedRequest, ReasonValueOutOfRange))
+		return c.sendReject(ctx, invokeID, true, RejectConfirmedRequest, ReasonValueOutOfRange)
 	}
-	return c.sendData(ctx, codec.MarshalRejectPDUNoInvokeID(RejectPDUError, ReasonInvalidPDU))
+	return c.sendReject(ctx, 0, false, RejectPDUError, ReasonInvalidPDU)
 }
 
 func (c *Conn) handleConfirmedRequest(ctx context.Context, content []byte) error {
@@ -231,10 +245,20 @@ func (c *Conn) handleConfirmedRequest(ctx context.Context, content []byte) error
 		return c.rejectEnvelope(ctx, err)
 	}
 
+	err = c.answerConfirmed(ctx, invokeID, serviceRaw)
+	if c.mmsOpts.Responded != nil {
+		c.mmsOpts.Responded(invokeID, err)
+	}
+	return err
+}
+
+// answerConfirmed runs the handler for one confirmed request and writes
+// its answer.
+func (c *Conn) answerConfirmed(ctx context.Context, invokeID codec.InvokeID, serviceRaw asn1.RawValue) error {
 	respTag, constructed, respPayload, err := c.handler(ctx, invokeID, serviceRaw.Tag, serviceRaw.Bytes)
 	if err != nil {
 		if rejErr, ok := errors.AsType[*RejectError](err); ok {
-			return c.sendData(ctx, codec.MarshalRejectPDU(invokeID, rejErr.Type, rejErr.Reason))
+			return c.sendReject(ctx, invokeID, true, rejErr.Type, rejErr.Reason)
 		}
 		if svcErr, ok := errors.AsType[*ServiceError](err); ok {
 			return c.sendData(ctx, codec.MarshalConfirmedErrorFields(invokeID, svcErr.ErrorClass, svcErr.ErrorCode, svcErr.Fields))
@@ -259,6 +283,17 @@ func (c *Conn) handleConfirmedRequest(ctx context.Context, content []byte) error
 	return c.sendData(ctx, respPdu)
 }
 
+// sendReject reports a Reject PDU to MMSOptions.Rejected and writes it.
+func (c *Conn) sendReject(ctx context.Context, invokeID codec.InvokeID, hasInvokeID bool, rejectType, reason int) error {
+	if c.mmsOpts.Rejected != nil {
+		c.mmsOpts.Rejected(invokeID, hasInvokeID, rejectType, reason)
+	}
+	if hasInvokeID {
+		return c.sendData(ctx, codec.MarshalRejectPDU(invokeID, rejectType, reason))
+	}
+	return c.sendData(ctx, codec.MarshalRejectPDUNoInvokeID(rejectType, reason))
+}
+
 // rejectEnvelope answers a Confirmed-Request whose envelope could not be
 // decoded: with originalInvokeID when it was read (reason
 // invalid-argument), without it otherwise (reason invalid-invokeID when
@@ -268,11 +303,11 @@ func (c *Conn) rejectEnvelope(ctx context.Context, err error) error {
 	envErr, _ := errors.AsType[*codec.EnvelopeError](err)
 	switch {
 	case envErr != nil && envErr.HasInvokeID:
-		return c.sendData(ctx, codec.MarshalRejectPDU(envErr.InvokeID, RejectConfirmedRequest, ReasonInvalidArgument))
+		return c.sendReject(ctx, envErr.InvokeID, true, RejectConfirmedRequest, ReasonInvalidArgument)
 	case envErr != nil && envErr.InvalidInvokeID:
-		return c.sendData(ctx, codec.MarshalRejectPDUNoInvokeID(RejectConfirmedRequest, ReasonInvalidInvokeID))
+		return c.sendReject(ctx, 0, false, RejectConfirmedRequest, ReasonInvalidInvokeID)
 	default:
-		return c.sendData(ctx, codec.MarshalRejectPDUNoInvokeID(RejectPDUError, ReasonInvalidPDU))
+		return c.sendReject(ctx, 0, false, RejectPDUError, ReasonInvalidPDU)
 	}
 }
 
@@ -433,7 +468,7 @@ func (c *Conn) handleCancelRequest(ctx context.Context, content []byte) error {
 		if err == nil {
 			reason = ReasonCancelInvalidInvokeID
 		}
-		return c.sendData(ctx, codec.MarshalRejectPDUNoInvokeID(RejectCancelRequest, reason))
+		return c.sendReject(ctx, 0, false, RejectCancelRequest, reason)
 	}
 	cancelErr := codec.MarshalCancelError(codec.InvokeID(invokeID), 10, 1) // cancel: invoke-id-unknown
 	return c.sendData(ctx, cancelErr)

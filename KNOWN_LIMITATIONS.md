@@ -104,9 +104,27 @@ octets with Initiate-ErrorPDU max-segment-insufficient.
 | Client servicesSupportedCalling | The client still proposes libiec61850's servicesSupportedCalling bit string, which names services the client does not serve as a responder (MMS-PDU-26). Servers use it only informationally. |
 | Session protocol | Version 2 and version 1 are negotiated; only the kernel and duplex functional units are used. A CONNECT without duplex is refused (reason 134). Extended User Data (PGI 194) is sent for CONNECT user data above 512 octets (ISO 8327-1); libiec61850 does not parse it, but an MMS AARQ is far below 512 octets. |
 | Presentation contexts | Any context ids the client proposes for ACSE and MMS (BER transfer syntax) are accepted and used; other proposed contexts are rejected per context. Default-context and multiple PDV-list fully-encoded data are not supported. |
-| Callbacks the library does not recover | The library recovers the application code it calls on its own goroutines (server handlers, `Variable` callbacks, providers, the `Authenticator`, `Metrics`, the `InformationReportHandler`, the `RawHook`, the listener's `tls.Config` callbacks). It does not recover the `slog.Handler` of a `Logger` (it is how a failure is reported), a `Transport`, `TransportListener` or `net.Listener` implementation, or code that runs on the caller's goroutine (`RetryPolicy.OnRetry` and `Retryable`, the dialer of `iso.WithDialer`, the client's `tls.Config` callbacks): what those do reaches the caller. |
+| Callbacks the library does not recover | The library recovers the application code it calls on its own goroutines (server handlers, `Variable` callbacks, providers, the `Authenticator`, the `Authorizer`, `SecurityEvents`, `Metrics`, the `InformationReportHandler`, the `RawHook`, the listener's `tls.Config` callbacks and connection authorizer); one of them that calls `runtime.Goexit` ends its association or connection, which is closed and reported (`ErrCallbackExited`). It does not recover the `slog.Handler` of a `Logger` (it is how a failure is reported), a `Transport`, `TransportListener` or `net.Listener` implementation, or code that runs on the caller's goroutine (`RetryPolicy.OnRetry` and `Retryable`, the dialer of `iso.WithDialer`, the client's `tls.Config` callbacks): what those do reaches the caller. |
 | Report queue order | With `DialOptions.ReportQueue`, reports are delivered in the order they arrived, but a report and a response that arrive close together may reach the application in the other order. Without a queue the order is that of the wire. Reports consumed by `Client.SetInformationReportInterceptor` keep the wire order against responses with a queue too. |
 | RawHook availability | Raw wire hooks (`RawHook`) are only available on the client side via `DialOptions`. The server does not expose a raw hook for wire-level inspection. |
+
+## Access Control
+
+The decision points are in [SECURITY.md](SECURITY.md#decision-points):
+`iso.WithConnectionAuthorizer` (connections), `ServerOptions.Authenticate`
+(associations), `ServerOptions.Authorize` (every confirmed request the
+server serves) and `DialOptions.AllowedServices` (what the client sends).
+
+| Limitation | Details |
+|-----------|---------|
+| Answered before the Authorizer | A PDU that does not decode, is larger than the negotiated size, has an invalid invokeID or names a service the server does not serve is answered with the Reject ISO 9506-2 clause 8.6 requires whoever asks; a request beyond a limit of `ServerOptions` (`MaxOpenFiles`, `MaxPeerNVLs`, `MaxAssociationNVLs`, `MaxNVLMembers`), with a constraint GetNameList does not allow, or with more Write values than variables is answered with its ServiceError. None of them carries anything out. |
+| Not decided | Conclude and A-RELEASE (an orderly end the peer may always ask for), Cancel (answered with Cancel-Error invoke-id-unknown, since the server serves one request at a time) and unconfirmed PDUs from a client (logged and dropped) have no decision point: none of them reaches an object. |
+| Write values | `AuthorizationRequest` names the objects a request acts on, not the values a Write would write: a policy on values belongs in the `Variable`'s Write callback, which runs only after the Authorizer allowed the request. |
+| Controls | The Authorizer sees an IEC 61850 control (Select, Operate, Cancel) as the MMS Write it is. Deciding it as a control, with its originator and check conditions, belongs to go-iec61850, which knows the model. |
+| Re-evaluation | An association the Authenticator accepted is not asked again when the application's policy changes: the application ends it with `ServerConn.Abort` (`Server.Connections` lists them). Each request is asked anew. |
+| Client side | What a server sends a client unsolicited (InformationReport) runs nothing in the library: it is handed to the application's handler, which decides what to do with it. UnsolicitedStatus is dropped, and the client does not serve the file services a server could ask for (ObtainFile role reversal). `AllowedServices` covers confirmed requests: Conclude, Abort and Close are the application's own calls. |
+| Lower-layer capabilities | `iso.ConnectionRequest` carries the address, the TLS state and the transport selectors of the COTP Connection Request; go-cotp's other ConnectIndication fields (proposed class, maximum TPDU size, connect data) are checked by the library and not offered. The session and presentation selectors of the association are not given to the Authenticator. A server that needs them serves a `Transport` of its own. |
+| Custom transports | `iso.WithConnectionAuthorizer` belongs to `iso.Listener`. An application serving a `Transport` of its own decides its connections before it calls `Server.Serve`. A transport wrapper must implement and forward `TLSTransport` and `RemoteAddrTransport`, which the server finds by type assertion, or the Authenticator sees no certificate and the events no address. |
 
 ## Named Variable List Limitations
 
@@ -135,6 +153,8 @@ octets with Initiate-ErrorPDU max-segment-insufficient.
 | No built-in exporters | The `Metrics` interface reports request and connection events, but go-mms ships no Prometheus or OpenTelemetry adapter (see [OBSERVABILITY.md](OBSERVABILITY.md) for an example) and creates no tracing spans. |
 | Metrics coverage | Only confirmed requests and association state changes are reported, and the InformationReports a full `DialOptions.ReportQueue` drops (to a `Metrics` that implements `ReportDropObserver`); other unconfirmed PDUs (InformationReport, UnsolicitedStatus), Cancel and byte counts are not. |
 | Server raw hook | Not available. Only the client exposes a `RawHook` for wire-level inspection. |
+| Security events | `SecurityEvents` and `iso.WithSecurityEvents` report admissions, refusals, closes, the decisions and the Rejects the server sends. A request refused by a per-request limit has no kind of its own (its `RequestEvent.Err` is a ServiceError of class resource), and the client reports no security events. No fact says that the peer received an answer or that a device carried out a write: the server can establish only that the answer was written. |
+| Optional Metrics interfaces | `ReportDropObserver` is found by type assertion on `DialOptions.Metrics`; a wrapper that does not forward it hides report drops, and the client does not say which it found. |
 
 ## Testing Gaps
 

@@ -141,9 +141,11 @@ func isTemporary(err error) bool {
 // handshake runs the TLS and COTP handshakes for conn and hands the
 // transport to Accept. A callback of the TLS configuration that does not
 // return normally is logged at Error level with its stack, and conn is
-// closed; the listener goes on.
+// closed; the listener goes on. One that calls runtime.Goexit ends this
+// goroutine: conn is closed too, and the handshake place given back.
 func (l *Listener) handshake(conn net.Conn) {
 	defer func() { <-l.pending }()
+	returned := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = conn.Close()
@@ -151,8 +153,23 @@ func (l *Listener) handshake(conn net.Conn) {
 				l.opts.logger.Error("iso: handshake callback did not return normally, closing connection",
 					"remote_addr", conn.RemoteAddr().String(), "value", r, "stack", string(debug.Stack()))
 			}
+			l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: fmt.Errorf("iso: handshake callback did not return normally: %v", r)})
+			return
+		}
+		if !returned {
+			_ = conn.Close()
+			if l.opts.logger != nil {
+				l.opts.logger.Error("iso: handshake callback called runtime.Goexit, closing connection",
+					"remote_addr", conn.RemoteAddr().String())
+			}
+			l.observe(SecurityEvent{Kind: CallbackExited, RemoteAddr: conn.RemoteAddr(), Err: errCallbackExited})
 		}
 	}()
+	l.handshakeServe(conn)
+	returned = true
+}
+
+func (l *Listener) handshakeServe(conn net.Conn) {
 
 	timeout := l.opts.handshakeTimeout
 	if timeout == 0 {
@@ -178,13 +195,19 @@ func (l *Listener) handshake(conn net.Conn) {
 		}
 	})
 
-	tr, err := l.handshakeConn(ctx, conn)
+	tr, refused, err := l.handshakeConn(ctx, conn)
 	if err != nil {
+		if refused != nil {
+			l.observe(SecurityEvent{Kind: ConnectionRefused, RemoteAddr: conn.RemoteAddr(), Err: refused})
+		} else {
+			l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: err})
+		}
 		return
 	}
 	if !stop() {
 		// The deadline fired after the handshake completed.
 		_ = tr.Close()
+		l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: context.DeadlineExceeded})
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -196,13 +219,15 @@ func (l *Listener) handshake(conn net.Conn) {
 	}
 }
 
-func (l *Listener) handshakeConn(ctx context.Context, conn net.Conn) (mms.Transport, error) {
+// handshakeConn runs the handshakes of conn. refused is the connection
+// authorizer's reason when it refused.
+func (l *Listener) handshakeConn(ctx context.Context, conn net.Conn) (_ mms.Transport, refused, _ error) {
 	if l.opts.tlsConfig != nil {
 		tlsConn := tls.Server(conn, l.opts.tlsConfig)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			l.logWarn("iso: tls handshake failed, closing connection", conn, err)
 			_ = conn.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		conn = tlsConn
 	}
@@ -217,14 +242,17 @@ func (l *Listener) handshakeConn(ctx context.Context, conn net.Conn) (mms.Transp
 		MaxTPDULength: l.opts.maxTPDULength,
 		MaxTSDULength: maxTSDULength(0),
 		EchoSelectors: true,
+		OnConnect:     l.onConnect(conn, &refused),
 	}
 	cotpConn, err := cotp.Accept(ctx, conn, cfg)
 	if err != nil {
-		l.logWarn("iso: cotp handshake failed, closing connection", conn, err)
+		if refused == nil {
+			l.logWarn("iso: cotp handshake failed, closing connection", conn, err)
+		}
 		_ = conn.Close() // go-cotp normally closed it already
-		return nil, err
+		return nil, refused, err
 	}
-	return &cotpTransport{cotp: cotpConn, raw: conn, maxTSDU: cfg.MaxTSDULength}, nil
+	return &cotpTransport{cotp: cotpConn, raw: conn, maxTSDU: cfg.MaxTSDULength}, nil, nil
 }
 
 func (l *Listener) logWarn(msg string, conn net.Conn, err error) {

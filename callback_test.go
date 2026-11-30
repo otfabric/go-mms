@@ -238,6 +238,13 @@ func TestServerCallbackNotReturningNormally(t *testing.T) {
 			if !strings.Contains(logs.String(), "service="+tc.svc.String()) || !strings.Contains(logs.String(), "invoke_id=") {
 				t.Fatalf("log lacks the request: %q", logs.String())
 			}
+			// The association goes on.
+			if _, err := c.GetNameList(ctx, NameListRequest{ObjectClass: ObjectClassDomain, Scope: ObjectScopeVMD}); err != nil {
+				t.Fatalf("GetNameList after the failure: %v", err)
+			}
+			// The request event follows the write of the answer; the
+			// server reports it before it reads the next request, so it
+			// is there once GetNameList was answered.
 			failed := 0
 			ev.mu.Lock()
 			for _, r := range ev.requests {
@@ -248,10 +255,6 @@ func TestServerCallbackNotReturningNormally(t *testing.T) {
 			ev.mu.Unlock()
 			if failed != 1 {
 				t.Fatalf("%d request events match ErrCallbackFailed, want 1", failed)
-			}
-			// The association goes on.
-			if _, err := c.GetNameList(ctx, NameListRequest{ObjectClass: ObjectClassDomain, Scope: ObjectScopeVMD}); err != nil {
-				t.Fatalf("GetNameList after the failure: %v", err)
 			}
 			if err := c.Close(ctx); err != nil {
 				t.Fatalf("Close: %v", err)

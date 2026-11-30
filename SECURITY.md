@@ -92,6 +92,65 @@ session SPDU other than DATA); go-cotp refuses a longer one before it holds
 it. A request larger than the negotiated PDU size is answered from its
 invokeID, without decoding the rest of it. See [LIMITS.md](LIMITS.md).
 
+## Decision points
+
+An application enforces its own admission and access rules at four places
+the library gives it ([SEC-R02](https://github.com/otfabric/engineering/blob/main/standards/security.md#application-defined-enforcement)).
+Each refuses on an error, a panic, a call of `runtime.Goexit`, and an allow
+that returns after the event named below; while it has not returned,
+nothing is granted. The types and their documentation are in
+[API.md](API.md#decision-points-and-security-events).
+
+| Decision point | Decides | Kind | Runs on, holds | Context ends / late allow refused after | Refusal on the wire | Grants |
+|---|---|---|---|---|---|---|
+| `iso.WithConnectionAuthorizer` | a TCP or TLS connection, before the COTP Connection Confirm | supplemental (after TLS, class 0 and `WithCalledTSelector`) | the connection's handshake goroutine; one of 64 handshake places | handshake deadline (`WithHandshakeTimeout`), `Listener.Close` | COTP DR reason 0, connection closed | the connection, for its life |
+| `ServerOptions.Authenticate` (`Authenticator`) | an association, from the AARQ | delegated: what ISO 8650-1 leaves to the implementation | `Server.Serve`'s goroutine; a `MaxAssociations` slot | `AssociationTimeout`, Serve's context, `Server.Shutdown` | AARE rejected-permanent with an authentication diagnostic | the association, for its life |
+| `ServerOptions.Authorize` (`Authorizer`) | each confirmed request of an association | supplemental (after decoding, the service check and the limits) | `Server.Serve`'s goroutine; that association, its slot, the request | Serve's context, `Server.Shutdown`, `ServerConn.Abort` | ServiceError access/object-access-denied, or the `*ServiceError` / `*DataAccessError` returned | one request |
+| `DialOptions.AllowedServices` | each confirmed request the client would send | table, before anything is sent | the caller's goroutine | — | `ErrServiceNotAllowed`, nothing sent | — |
+
+What a delegated `Authenticator` must check: compare a password in
+constant time (`crypto/subtle`); accept a certificate only when
+`AuthContext.PeerCertificateVerified` is true or by pinning its exact
+bytes; treat AP-titles as claimed.
+
+The `Authorizer` is given a description: the service, the invoke ID, the
+objects the request names (variables, list, domain, files and the file of
+an FRSM, journal) and the association (`ServerConn.AuthToken`,
+`ServerConn.AuthContext`, `ServerConn.ID`). It is not given the values a
+Write would write: a policy on values belongs in the `Variable`'s Write
+callback. Changing the description changes nothing the server does. A
+named variable list a peer defined grants nothing of its own: every Read
+or Write of it is asked again with its members.
+
+A decision that blocks grants nothing and holds what the table names
+until it returns; the library does not end it earlier. A decision that
+calls `ServerConn.Abort` refuses the request it was asked about, also if
+it then returns nil; one that starts `Server.Shutdown` (in a new
+goroutine: Shutdown waits for the request in progress) refuses it once
+Shutdown has started. A connection authorizer is asked before any MMS
+state exists.
+
+### Identity
+
+| Field | Kind |
+|---|---|
+| `AuthContext.PeerCertificate` with `PeerCertificateVerified` true; `iso.ConnectionRequest.TLS` with `VerifiedChains` | verified cryptographically |
+| `AuthContext.Password` (to the Authenticator only), and `ServerConn.AuthToken` once the Authenticator accepted the association | a validated credential |
+| `AuthContext.PeerCertificate` with `PeerCertificateVerified` false, `CallingApplication`, `CalledApplication`, `MechanismOID`, the transport selectors, the invoke ID | claimed by the peer |
+| `AuthContext.RemoteAddr`, `iso.ConnectionRequest.RemoteAddr`, `SecurityEvent.RemoteAddr` | a network address |
+
+`ServerConn.AuthContext` is what the Authenticator saw, without the
+password.
+
+### Security-relevant facts
+
+`ServerOptions.SecurityEvents` and `iso.WithSecurityEvents` report
+associations and connections accepted, refused and closed, the decisions
+of the Authenticator and the Authorizer, the Rejects the server sends and
+callbacks that called `runtime.Goexit`, keyed by `ServerConn.ID`; see
+[OBSERVABILITY.md](OBSERVABILITY.md#security-events). What has no decision
+point is in [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#access-control).
+
 ## Disclosure policy
 
 We follow coordinated disclosure. We request that you allow a reasonable fix

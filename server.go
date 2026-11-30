@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-mms/internal/acse"
@@ -132,6 +133,8 @@ type Server struct {
 	registry        *servermodel.Registry
 	limits          serverLimits
 	authenticator   Authenticator
+	authorizer      Authorizer
+	securityEvents  func(SecurityEvent)
 	fileProvider    FileProvider
 	journalProvider JournalProvider
 
@@ -177,6 +180,17 @@ type ServerConn struct {
 	frsmTable *frsmTable
 	slot      bool // holds one of the MaxAssociations slots; owned by Serve
 
+	id      uint64       // ID(): the number of this Serve call
+	authCtx *AuthContext // what the Authenticator saw, without the password
+	aborted atomic.Bool  // Abort was called
+	// established is set when the association was accepted; pending is
+	// the request in progress. Both are owned by Serve's goroutine.
+	established bool
+	pending     pendingRequest
+	// current is inRequest|invokeID while a request is handled, else 0
+	// (InvokeIDFromContext).
+	current atomic.Uint64
+
 	assocNVLs     map[string]*servermodel.NVLEntry
 	assocNVLOrder []string
 
@@ -202,6 +216,8 @@ func NewServer(opts ServerOptions) *Server {
 		limits:          opts.limits(),
 		maxAssociations: limitOrDefault(opts.MaxAssociations, defaultMaxAssociations),
 		authenticator:   opts.Authenticate,
+		authorizer:      opts.Authorize,
+		securityEvents:  opts.SecurityEvents,
 		fileProvider:    opts.FileProvider,
 		journalProvider: opts.JournalProvider,
 		metrics:         guardMetrics(opts.Metrics, logger),
@@ -347,14 +363,17 @@ func (s *Server) RegisterNamedVariableList(nvl NamedVariableList) error {
 // The corresponding [ServerConn] is registered for the duration of
 // Serve and can be obtained via [Server.Connections].
 //
-// The caller owns the transport, with four exceptions in which Serve
+// The caller owns the transport, with five exceptions in which Serve
 // closes it to unblock a pending read or write: ctx is cancelled (Serve
 // then returns an error matching ctx.Err()), the association is not
 // established within [ServerOptions.AssociationTimeout],
-// [Server.Shutdown] aborts the association, or a write fails or is cut
+// [Server.Shutdown] aborts the association, a write fails or is cut
 // by [ServerOptions.WriteTimeout] (Serve then returns an error matching
-// context.DeadlineExceeded). [Server.ListenAndServe]
-// closes every accepted transport when its Serve returns.
+// context.DeadlineExceeded), or an application callback Serve called
+// ended its goroutine with runtime.Goexit (Serve then does not return:
+// the event and the close are reported with [ErrCallbackExited]).
+// [Server.ListenAndServe] closes every accepted transport when its
+// Serve returns.
 //
 // Serve blocks until the connection is complete. For serving multiple
 // connections, call Serve in a goroutine per accepted transport.
@@ -364,8 +383,25 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 	if remote != "" {
 		logger = logger.With("remote_addr", remote)
 	}
+	sc := &ServerConn{busy: make(chan struct{}, 1), remote: remote, frsmTable: newFRSMTable(), id: associationIDs.Add(1)}
 
-	sc := &ServerConn{busy: make(chan struct{}, 1), remote: remote, frsmTable: newFRSMTable()}
+	// A callback on this goroutine that calls runtime.Goexit ends it
+	// without Serve returning: the deferred functions of serve release
+	// the slot and the association, and callbackExited closes the
+	// transport and reports the end.
+	returned := false
+	defer func() {
+		if !returned {
+			s.callbackExited(sc, conn, logger)
+		}
+	}()
+	err := s.serve(ctx, conn, sc, logger)
+	returned = true
+	return err
+}
+
+func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logger *slog.Logger) error {
+	remote := sc.remote
 	// Shutdown cancels the context of a Serve that is not associated yet,
 	// with the cause ErrServerClosed, and waits for every Serve to return.
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -381,6 +417,8 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 	connOpts.MaxOutstandingCalling = s.mmsOpts.MaxOutstandingCalling
 	connOpts.MaxOutstandingCalled = s.mmsOpts.MaxOutstandingCalled
 	connOpts.DataStructureNestingLevel = s.mmsOpts.DataStructureNestingLevel
+	connOpts.Responded = s.responded(sc, logger)
+	connOpts.Rejected = s.rejected(sc)
 	c := serverconn.New(conn, logger, s.handler(sc, logger), connOpts)
 	sc.conn = c
 
@@ -396,17 +434,22 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 			err = errors.Join(ctx.Err(), err)
 		}
 		logger.Info("mms: association failed", "error", err)
-		s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionRejected, RemoteAddr: remote, Err: err})
+		s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionRejected, RemoteAddr: remote, Err: err, AssociationID: sc.id})
+		s.observeConn(sc, SecurityEvent{Kind: SecurityAssociationRefused, Err: err})
 		return err
 	}
 	sc.authToken = authToken
 
 	if err := s.registerConn(sc); err != nil {
 		_ = sc.Abort(ctx)
+		s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionRejected, RemoteAddr: remote, Err: err, AssociationID: sc.id})
+		s.observeConn(sc, SecurityEvent{Kind: SecurityAssociationRefused, Err: err})
 		return err
 	}
+	sc.established = true
 	logger.Info("mms: association established")
-	s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionEstablished, RemoteAddr: remote})
+	s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionEstablished, RemoteAddr: remote, AssociationID: sc.id})
+	s.observeConn(sc, SecurityEvent{Kind: SecurityAssociationAccepted})
 	defer func() {
 		if s.fileProvider != nil {
 			sc.frsmTable.closeAll(logger, s.fileProvider)
@@ -425,7 +468,8 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 	} else {
 		logger.Info("mms: association ended")
 	}
-	s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionClosed, RemoteAddr: remote, Err: err})
+	s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionClosed, RemoteAddr: remote, Err: err, AssociationID: sc.id})
+	s.observeConn(sc, SecurityEvent{Kind: SecurityAssociationClosed, Err: err})
 	return err
 }
 
@@ -462,27 +506,36 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 		return nil, classify(errors.Join(limErr, c.RejectAssociationLimit(actx)), ErrAssociationFailed, ErrLimitReached)
 	}
 
+	authCtx := s.buildAuthContext(conn, authInfo, calledApplication(c))
 	var authToken any
 	if s.authenticator != nil {
-		authCtx := s.buildAuthContext(conn, authInfo)
 		var result AuthResult
 		var authErr error
 		cbErr := guard(logger, "Authenticator", func() { result, authErr = s.authenticator(actx, authCtx) })
 		if cbErr != nil {
 			authErr = cbErr
 		}
-		if authErr != nil {
+		var reason error
+		switch {
+		case authErr != nil:
 			logger.Warn("mms: authenticator error", "error", authErr)
-			_ = c.RejectAssociation(actx, authRejectDiagnostic(authInfo))
-			return nil, classify(&AuthenticationError{Reason: authErr.Error()}, kindsOf(cbErr)...)
-		}
-		if !result.Accept {
+			reason = classify(&AuthenticationError{Reason: authErr.Error()}, kindsOf(cbErr)...)
+		case !result.Accept:
 			logger.Warn("mms: authentication rejected")
+			reason = &AuthenticationError{Reason: "authenticator rejected"}
+		case actx.Err() != nil || s.isShutdown():
+			// An accept after the association timeout or Shutdown refuses.
+			logger.Warn("mms: authenticator accepted after the association ended", "error", context.Cause(actx))
+			reason = classify(&AuthenticationError{Reason: ErrDecisionEnded.Error()}, ErrDecisionEnded)
+		}
+		s.observeConn(sc, SecurityEvent{Kind: SecurityAuthentication, Err: reason})
+		if reason != nil {
 			_ = c.RejectAssociation(actx, authRejectDiagnostic(authInfo))
-			return nil, &AuthenticationError{Reason: "authenticator rejected"}
+			return nil, reason
 		}
 		authToken = result.Token
 	}
+	sc.authCtx = authCtx.withoutPassword()
 
 	if err := c.AcceptAssociation(actx); err != nil {
 		return nil, classify(fmt.Errorf("mms: accept association: %w", err), ErrAssociationFailed)
@@ -502,24 +555,19 @@ func deadlinePassed(ctx context.Context) bool {
 }
 
 // handler returns the per-connection confirmed-request handler: it
-// dispatches the request, maps handler errors to service errors, and
-// reports the outcome to the logger and Metrics.
+// dispatches the request and maps handler errors to service errors. The
+// outcome is reported to the logger and Metrics by responded, after the
+// answer was written.
 func (s *Server) handler(sc *ServerConn, logger *slog.Logger) serverconn.ServiceHandler {
 	return func(ctx context.Context, invokeID codec.InvokeID, serviceTag int, body []byte) (int, bool, []byte, error) {
 		sc.busy <- struct{}{}
 		defer func() { <-sc.busy }()
 
-		start := time.Now()
 		svc := serviceFromTag(serviceTag)
+		sc.beginRequest(svc, invokeID)
 		respTag, constructed, payload, err := s.dispatchGuarded(ctx, logger, svc, invokeID, serviceTag, body)
 		err = toWireServiceError(err)
-		elapsed := time.Since(start)
-		if err != nil {
-			logger.Debug("mms: request failed", "service", svc.String(), "invoke_id", invokeID, "duration", elapsed, "error", err)
-		} else {
-			logger.Debug("mms: request", "service", svc.String(), "invoke_id", invokeID, "duration", elapsed)
-		}
-		s.metrics.ObserveRequest(RequestEvent{Role: RoleServer, Service: svc, InvokeID: InvokeID(invokeID), Duration: elapsed, Err: err})
+		sc.pending.err = err
 		return respTag, constructed, payload, err
 	}
 }
@@ -570,8 +618,8 @@ func toWireServiceError(err error) error {
 	return err
 }
 
-func (s *Server) buildAuthContext(conn Transport, authInfo acse.AuthInfo) *AuthContext {
-	ac := &AuthContext{}
+func (s *Server) buildAuthContext(conn Transport, authInfo acse.AuthInfo, called *ApplicationReference) *AuthContext {
+	ac := &AuthContext{CalledApplication: called}
 
 	// TLS peer certificate
 	if tt, ok := conn.(TLSTransport); ok {
@@ -620,6 +668,21 @@ func (s *Server) buildAuthContext(conn Transport, authInfo acse.AuthInfo) *AuthC
 	}
 
 	return ac
+}
+
+// calledApplication returns the called AP-title and AE-qualifier of the
+// AARQ c received, nil when it carries no called AP-title.
+func calledApplication(c *serverconn.Conn) *ApplicationReference {
+	title, aeq := c.CalledApplication()
+	if len(title) == 0 {
+		return nil
+	}
+	ref := &ApplicationReference{APTitle: copyOID(title)}
+	if aeq != nil {
+		v := *aeq
+		ref.AEQualifier = &v
+	}
+	return ref
 }
 
 func copyOID(oid asn1.ObjectIdentifier) asn1.ObjectIdentifier {
@@ -967,6 +1030,7 @@ func (sc *ServerConn) Abort(ctx context.Context) error {
 		return ErrServerConnClosed
 	}
 	sc.mu.RUnlock()
+	sc.aborted.Store(true)
 
 	// Close even if the send is stuck behind a slow peer.
 	stop := context.AfterFunc(ctx, func() { _ = sc.conn.Close() })
@@ -1225,7 +1289,7 @@ func (s *Server) dispatch(ctx context.Context, invokeID codec.InvokeID, serviceT
 	case asn1util.TagNumInitializeJournal:
 		return s.handleInitializeJournal(ctx, serviceBody)
 	case asn1util.TagNumGetDomainAttributes:
-		return s.handleGetDomainAttributes(serviceBody)
+		return s.handleGetDomainAttributes(ctx, serviceBody)
 	default:
 		// IEC 61850-8-1 clause 8.1.3.4.1: Reject unrecognized-service.
 		return 0, false, nil, errServiceUnsupported
@@ -1239,10 +1303,15 @@ func (s *Server) dispatch(ctx context.Context, invokeID codec.InvokeID, serviceT
 // a server with logical devices. A registered domain is reported as a
 // static one: no capabilities, state ready, not deletable, sharable, no
 // program invocations and no upload in progress (MMS-PDU-30).
-func (s *Server) handleGetDomainAttributes(body []byte) (int, bool, []byte, error) {
+func (s *Server) handleGetDomainAttributes(ctx context.Context, body []byte) (int, bool, []byte, error) {
 	name, err := pdu.UnmarshalGetDomainAttributesRequest(body)
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
+	}
+	if reason := s.authorize(ctx, ServiceGetDomainAttributes, func(r *AuthorizationRequest) {
+		r.Domain = DomainID(name)
+	}); reason != nil {
+		return 0, false, nil, refusal(reason)
 	}
 	if !s.registry.HasDomain(name) {
 		return 0, false, nil, errObjectNonExistent
@@ -1258,6 +1327,9 @@ func (s *Server) handleIdentify(ctx context.Context) (int, bool, []byte, error) 
 	s.mu.RUnlock()
 	if h == nil {
 		return 0, false, nil, errServiceUnsupported
+	}
+	if reason := s.authorize(ctx, ServiceIdentify, nil); reason != nil {
+		return 0, false, nil, refusal(reason)
 	}
 	result, err := h(ctx, IdentifyRequest{})
 	if err != nil {
@@ -1283,6 +1355,9 @@ func (s *Server) handleStatus(ctx context.Context, body []byte) (int, bool, []by
 	}
 	if len(body) != 1 {
 		return 0, false, nil, errInvalidRequest
+	}
+	if reason := s.authorize(ctx, ServiceStatus, nil); reason != nil {
+		return 0, false, nil, refusal(reason)
 	}
 	req := StatusRequest{ExtendedDerivation: body[0] != 0}
 	result, err := h(ctx, req)
@@ -1324,6 +1399,11 @@ func (s *Server) handleGetNameList(ctx context.Context, body []byte) (int, bool,
 	case req.ObjectClass == int(ObjectClassDomain) && req.Scope != pdu.ScopeVMD,
 		req.ObjectClass == int(ObjectClassJournal) && req.Scope == pdu.ScopeAssociation:
 		return 0, false, nil, errObjectConstraint
+	}
+	if reason := s.authorize(ctx, ServiceGetNameList, func(r *AuthorizationRequest) {
+		r.ObjectClass, r.Scope, r.Domain = ObjectClass(req.ObjectClass), ObjectScope(req.Scope), DomainID(req.DomainID)
+	}); reason != nil {
+		return 0, false, nil, refusal(reason)
 	}
 
 	// Journal names come from the JournalProvider, not the registry; the
@@ -1414,6 +1494,11 @@ func (s *Server) handleGetVarAccess(ctx context.Context, body []byte) (int, bool
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
 	}
+	if reason := s.authorize(ctx, ServiceGetVariableAccessAttributes, func(r *AuthorizationRequest) {
+		r.Variables = []ObjectName{objectNameOf(wireName)}
+	}); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
 
 	entry, ok := s.lookupVariable(ctx, wireName.Scope, wireName.DomainID, wireName.ItemID)
 	if !ok {
@@ -1447,15 +1532,20 @@ func (s *Server) handleRead(ctx context.Context, body []byte) (int, bool, []byte
 		return 0, false, nil, requestDecodeError(err)
 	}
 
-	var specs []pdu.VariableSpecWire
-	if req.ListName != nil {
-		resolved, err := s.resolveNVLMembers(ctx, req.ListName)
-		if err != nil {
-			return 0, false, nil, err
+	specs, resolveErr := s.requestSpecs(ctx, req.ListName, req.Variables)
+	if reason := s.authorizeAccess(ctx, ServiceRead, req.ListName, specs); reason != nil {
+		code, perVariable := accessRefusal(reason)
+		if !perVariable || resolveErr != nil {
+			return 0, false, nil, refusal(reason)
 		}
-		specs = append(specs, resolved...)
-	} else {
-		specs = req.Variables
+		results := make([]*pdu.AccessResult, len(specs))
+		for i := range results {
+			results[i] = &pdu.AccessResult{IsError: true, ErrorCode: code}
+		}
+		return s.readResponse(req, specs, results)
+	}
+	if resolveErr != nil {
+		return 0, false, nil, resolveErr
 	}
 
 	var accessResults []*pdu.AccessResult
@@ -1497,8 +1587,13 @@ func (s *Server) handleRead(ctx context.Context, body []byte) (int, bool, []byte
 		}
 		accessResults = append(accessResults, &pdu.AccessResult{IsError: false, Data: dv})
 	}
+	return s.readResponse(req, specs, accessResults)
+}
 
+// readResponse encodes the Read-Response of req.
+func (s *Server) readResponse(req *pdu.ReadRequestWire, specs []pdu.VariableSpecWire, accessResults []*pdu.AccessResult) (int, bool, []byte, error) {
 	var respBytes []byte
+	var err error
 	if req.SpecWithResult {
 		respBytes, err = pdu.MarshalReadResponseWithSpec(req.ListName, specs, accessResults)
 	} else {
@@ -1518,39 +1613,42 @@ func (s *Server) handleWrite(ctx context.Context, body []byte) (int, bool, []byt
 		return 0, false, nil, requestDecodeError(err)
 	}
 
-	var specs []pdu.VariableSpecWire
-	if req.ListName != nil {
-		resolved, err := s.resolveNVLMembers(ctx, req.ListName)
-		if err != nil {
-			return 0, false, nil, err
-		}
-		specs = append(specs, resolved...)
-	} else {
-		specs = req.Variables
-	}
-
-	wireData := req.Values
-
+	specs, resolveErr := s.requestSpecs(ctx, req.ListName, req.Variables)
 	// ISO 9506-2 clause 14.7: listOfData carries one Data per variable
 	// of variableAccessSpecification. With a named list the count is
-	// known only here; a mismatch makes the request invalid, Reject
-	// confirmed-requestPDU invalid-argument (clause 8.6, MMS-PDU-21).
-	// The listOfVariable form is checked by the decoder.
-	if len(wireData) != len(specs) {
+	// known only here; a mismatch makes the request invalid whoever asks,
+	// Reject confirmed-requestPDU invalid-argument (clause 8.6,
+	// MMS-PDU-21). The listOfVariable form is checked by the decoder.
+	if resolveErr == nil && len(req.Values) != len(specs) {
 		return 0, false, nil, errInvalidRequest
 	}
-
 	// ISO 9506-2 clause 8.2: the negotiated dataStructureNestingLevel
 	// bounds the nesting of structured data the server must accept; a
 	// deeper listOfData is rejected (clause 8.6 confirmed-requestPDU
-	// max-recursion-exceeded, MMS-PDU-27).
-	if limit := s.nestingBudget(ctx); limit > 0 {
-		for _, dv := range wireData {
+	// max-recursion-exceeded, MMS-PDU-27), whoever asks.
+	if limit := s.nestingBudget(ctx); resolveErr == nil && limit > 0 {
+		for _, dv := range req.Values {
 			if dataNesting(dv) > limit {
 				return 0, false, nil, errMaxRecursion
 			}
 		}
 	}
+	if reason := s.authorizeAccess(ctx, ServiceWrite, req.ListName, specs); reason != nil {
+		code, perVariable := accessRefusal(reason)
+		if !perVariable || resolveErr != nil {
+			return 0, false, nil, refusal(reason)
+		}
+		results := make([]pdu.WriteResult, len(specs))
+		for i := range results {
+			results[i] = pdu.WriteResult{Code: code}
+		}
+		return writeResponse(results)
+	}
+	if resolveErr != nil {
+		return 0, false, nil, resolveErr
+	}
+
+	wireData := req.Values
 
 	var results []pdu.WriteResult
 	for i, spec := range specs {
@@ -1598,7 +1696,11 @@ func (s *Server) handleWrite(ctx context.Context, body []byte) (int, bool, []byt
 		}
 		results = append(results, pdu.WriteResult{Success: true})
 	}
+	return writeResponse(results)
+}
 
+// writeResponse encodes a Write-Response.
+func writeResponse(results []pdu.WriteResult) (int, bool, []byte, error) {
 	respBytes, err := pdu.MarshalWriteResponse(results)
 	if err != nil {
 		return 0, false, nil, fmt.Errorf("marshal write response: %w", err)
@@ -1724,6 +1826,25 @@ func extractTypeSpec(ts any) *TypeSpec {
 }
 
 // resolveNVLMembers resolves a variableListName to the member variables.
+// requestSpecs returns the variables of a Read or Write: the members of
+// listName when it is set, vars otherwise. Resolving a list reads the
+// object model and changes nothing.
+func (s *Server) requestSpecs(ctx context.Context, listName *pdu.ObjectNameWire, vars []pdu.VariableSpecWire) ([]pdu.VariableSpecWire, error) {
+	if listName == nil {
+		return vars, nil
+	}
+	return s.resolveNVLMembers(ctx, listName)
+}
+
+// authorizeAccess asks the Authorizer about a Read or Write of specs, by
+// listName when it is set.
+func (s *Server) authorizeAccess(ctx context.Context, svc Service, listName *pdu.ObjectNameWire, specs []pdu.VariableSpecWire) error {
+	return s.authorize(ctx, svc, func(r *AuthorizationRequest) {
+		r.ListName = objectNamePtr(listName)
+		r.Variables = variableNames(specs)
+	})
+}
+
 func (s *Server) resolveNVLMembers(ctx context.Context, listName *pdu.ObjectNameWire) ([]pdu.VariableSpecWire, error) {
 	var entry *servermodel.NVLEntry
 	var ok bool
@@ -1826,6 +1947,12 @@ func (s *Server) handleDefineNVL(ctx context.Context, body []byte) (int, bool, [
 	if err := s.checkDefineNVL(req); err != nil {
 		return 0, false, nil, err
 	}
+	if reason := s.authorize(ctx, ServiceDefineNamedVariableList, func(r *AuthorizationRequest) {
+		r.ListName = objectNamePtr(&req.ListName)
+		r.Variables = variableNames(req.Variables)
+	}); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
 
 	vars := make([]servermodel.NVLVariable, len(req.Variables))
 	for i, v := range req.Variables {
@@ -1896,6 +2023,11 @@ func (s *Server) handleGetNVLAttrs(ctx context.Context, body []byte) (int, bool,
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
 	}
+	if reason := s.authorize(ctx, ServiceGetNamedVariableListAttributes, func(r *AuthorizationRequest) {
+		r.ListName = objectNamePtr(&req.ListName)
+	}); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
 
 	var entry *servermodel.NVLEntry
 	var ok bool
@@ -1949,6 +2081,23 @@ func (s *Server) handleDeleteNVL(ctx context.Context, body []byte) (int, bool, [
 	req, err := pdu.UnmarshalDeleteNVLRequest(body)
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
+	}
+	if reason := s.authorize(ctx, ServiceDeleteNamedVariableList, func(r *AuthorizationRequest) {
+		switch req.ScopeOfDelete {
+		case 0:
+			r.Lists = make([]ObjectName, len(req.ListNames))
+			for i, n := range req.ListNames {
+				r.Lists[i] = objectNameOf(n)
+			}
+		case 1:
+			r.Scope = ObjectScopeAssociation
+		case 2:
+			r.Scope, r.Domain = ObjectScopeDomain, DomainID(req.DomainName)
+		default:
+			r.Scope = ObjectScopeVMD
+		}
+	}); reason != nil {
+		return 0, false, nil, refusal(reason)
 	}
 
 	var matched, deleted int

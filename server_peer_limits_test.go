@@ -490,7 +490,7 @@ func TestAuthContextPeerCertificateVerified(t *testing.T) {
 				&tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: c.clientAuth, ClientCAs: ca.pool, MinVersion: tls.VersionTLS12},
 				&tls.Config{GetClientCertificate: sendCert(c.clientCert), RootCAs: ca.pool, ServerName: "server.test", MinVersion: tls.VersionTLS12},
 			)
-			ac := s.buildAuthContext(&stateTLSTransport{state: state}, acse.AuthInfo{})
+			ac := s.buildAuthContext(&stateTLSTransport{state: state}, acse.AuthInfo{}, nil)
 			if ac.PeerCertificate == nil || ac.PeerCertificate.Subject.CommonName != "operator" {
 				t.Fatalf("PeerCertificate = %v", ac.PeerCertificate)
 			}
@@ -509,7 +509,7 @@ func TestAuthContextPeerCertificateVerified(t *testing.T) {
 		&tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.VerifyClientCertIfGiven, ClientCAs: ca.pool, MinVersion: tls.VersionTLS12},
 		&tls.Config{RootCAs: ca.pool, ServerName: "server.test", MinVersion: tls.VersionTLS12},
 	)
-	ac := s.buildAuthContext(&stateTLSTransport{state: state}, acse.AuthInfo{})
+	ac := s.buildAuthContext(&stateTLSTransport{state: state}, acse.AuthInfo{}, nil)
 	if ac.PeerCertificate != nil || ac.PeerCertificateVerified || ac.Mechanism != AuthMechanismNone {
 		t.Fatalf("no client cert: %+v", ac)
 	}
