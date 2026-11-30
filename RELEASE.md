@@ -1,5 +1,32 @@
 # go-mms Releases
 
+## v1.14.0
+
+**Date:** 2026-11-30
+**Previous release:** v1.13.0
+
+An option that restores the `Unknown` metrics label of InitializeJournal and GetDomainAttributes.
+
+v1.13.0 gave InitializeJournal and GetDomainAttributes `Service` values of their own, listed under "Breaking" there without an option that restores the old behaviour. On a v1 module a behaviour change in a minor comes with such an option where it is safe (otfabric/engineering `standards/api-design.md`, compatibility). This release adds it; the default stays the behaviour of v1.13.0.
+
+### Added
+
+- `ServerOptions.LegacyServiceUnknown`: when true, the server reports InitializeJournal and GetDomainAttributes requests as `ServiceUnknown`, as before v1.13.0, in the `RequestEvent` passed to `Metrics.ObserveRequest` (on every path that reports a request: after its answer was written, and at the end of an association whose callback called `runtime.Goexit` during it) and in the `mms: request` and `mms: request failed` log lines, so a metrics label built from `Service.String()` stays `Unknown`. The `AuthorizationRequest` and the `SecurityEvent` of a request, both new in v1.13.0, always name the service itself, which a security decision needs. The client does not send these two services, so its request events are the same with or without it. False, the default, keeps the v1.13.0 behaviour.
+
+### Changed
+
+- The Release workflow calls the shared `go-package-release.yml` at v3.9.0 (was v3.8.0).
+
+### Documentation
+
+- OBSERVABILITY.md: the labels of the two services since v1.13.0 and how to keep `Unknown`. API.md, the `ServiceInitializeJournal` and `ServiceGetDomainAttributes` documentation, docs/api.
+
+### Testing
+
+- `TestLegacyServiceUnknown_Serve`: over a served association, with and without the option, InitializeJournal and GetDomainAttributes requests that succeed and fail: their request events and request log lines, the Authorizer's requests and the decision events; Identify unchanged. `TestLegacyServiceUnknown_CallbackExited`: the request event at the end of an association whose Authorizer called `runtime.Goexit`. `TestLegacyServiceUnknown_ReportedService`: only the two services change, and only with the option.
+
+---
+
 ## v1.13.0
 
 **Date:** 2026-11-30

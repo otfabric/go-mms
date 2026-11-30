@@ -119,7 +119,9 @@ const (
 
 	// ServiceInitializeJournal and ServiceGetDomainAttributes are served
 	// by [Server]; the client does not send them. Before v1.13.0 the
-	// server reported them as ServiceUnknown.
+	// server reported them as ServiceUnknown;
+	// [ServerOptions.LegacyServiceUnknown] restores that in its request
+	// events (since v1.14.0).
 	ServiceInitializeJournal   = Service(pdu.ServiceInitializeJournal)
 	ServiceGetDomainAttributes = Service(pdu.ServiceGetDomainAttributes)
 )

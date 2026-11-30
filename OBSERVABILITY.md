@@ -27,7 +27,7 @@ type Metrics interface {
 | `ReportDroppedEvent` | `RemoteAddr`, `Full` (`ReportDropNewest` or `ReportDropOldest`), `Dropped` (reports the client's queue has dropped so far) |
 | `Role` | `RoleClient` (`"client"`), `RoleServer` (`"server"`) |
 | `ConnectionState` | `ConnectionEstablished`, `ConnectionRejected`, `ConnectionClosed` (`"established"`, `"rejected"`, `"closed"`) |
-| `Service` | `ServiceStatus`, `ServiceGetNameList`, `ServiceIdentify`, `ServiceRead`, `ServiceWrite`, `ServiceGetVariableAccessAttributes`, `ServiceDefineNamedVariableList`, `ServiceGetNamedVariableListAttributes`, `ServiceDeleteNamedVariableList`, `ServiceFileOpen`, `ServiceFileRead`, `ServiceFileClose`, `ServiceFileRename`, `ServiceFileDelete`, `ServiceFileDirectory`, `ServiceObtainFile`, `ServiceReadJournal`, `ServiceUnknown`, `ServiceInitializeJournal`, `ServiceGetDomainAttributes` (the last two since v1.13.0; before, `ServiceUnknown`); `String()` returns the ISO 9506 name (`"Read"`, `"GetNameList"`, ...) |
+| `Service` | `ServiceStatus`, `ServiceGetNameList`, `ServiceIdentify`, `ServiceRead`, `ServiceWrite`, `ServiceGetVariableAccessAttributes`, `ServiceDefineNamedVariableList`, `ServiceGetNamedVariableListAttributes`, `ServiceDeleteNamedVariableList`, `ServiceFileOpen`, `ServiceFileRead`, `ServiceFileClose`, `ServiceFileRename`, `ServiceFileDelete`, `ServiceFileDirectory`, `ServiceObtainFile`, `ServiceReadJournal`, `ServiceUnknown`, `ServiceInitializeJournal`, `ServiceGetDomainAttributes` (the last two since v1.13.0; before, `ServiceUnknown`, which `ServerOptions.LegacyServiceUnknown` restores in request events, see below); `String()` returns the ISO 9506 name (`"Read"`, `"GetNameList"`, ...) |
 
 Semantics:
 
@@ -69,6 +69,17 @@ Use `Service.String()`, `Role.String()` and `ConnectionState.String()` as
 labels; they are low-cardinality. Do not use `RemoteAddr`, `InvokeID` or
 error messages as labels. For an error label, classify with `errors.Is`
 (see [ERRORS.md](ERRORS.md)).
+
+Since v1.13.0 the server reports InitializeJournal and GetDomainAttributes
+with `Service` values of their own, so their label is `InitializeJournal`
+and `GetDomainAttributes`; before, both were `Unknown`. A dashboard or
+alert that counts them under `Unknown` keeps working with
+`ServerOptions.LegacyServiceUnknown` set (since v1.14.0): the server's
+`RequestEvent` for these two services carries `ServiceUnknown`, and the
+`mms: request` and `mms: request failed` log lines say `Unknown`. It does
+not change the `AuthorizationRequest` or the `SecurityEvent` of a request,
+which always name its own service. The client does not send these
+services, so its request events are the same either way.
 
 ### Example: Prometheus adapter
 

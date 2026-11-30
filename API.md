@@ -1053,6 +1053,7 @@ type ServerOptions struct {
     FileProvider    FileProvider
     JournalProvider JournalProvider
     Metrics         Metrics       // nil → no metrics
+    LegacyServiceUnknown bool     // since v1.14.0; true: InitializeJournal and GetDomainAttributes request events report ServiceUnknown, as before v1.13.0
     AssociationTimeout time.Duration // AARQ → Authenticate → AARE; 0 → 30s, < 0 disables
     ReleaseTimeout     time.Duration // wait for FINISH after Conclude; 0 → 2s, < 0 does not wait
     WriteTimeout       time.Duration // every server write; 0 → 10s, < 0 disables

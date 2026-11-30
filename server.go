@@ -141,9 +141,10 @@ type Server struct {
 	identifyHandler func(context.Context, IdentifyRequest) (*ServerIdentity, error)
 	statusHandler   func(context.Context, StatusRequest) (*ServerStatus, error)
 
-	metrics      Metrics
-	assocTimeout time.Duration
-	assocOpts    serverconn.MMSOptions // association settings beyond mmsOpts
+	metrics       Metrics
+	legacyUnknown bool // request events name two services Unknown (ServerOptions.LegacyServiceUnknown)
+	assocTimeout  time.Duration
+	assocOpts     serverconn.MMSOptions // association settings beyond mmsOpts
 
 	connsMu   sync.RWMutex
 	conns     map[*ServerConn]struct{}
@@ -221,6 +222,7 @@ func NewServer(opts ServerOptions) *Server {
 		fileProvider:    opts.FileProvider,
 		journalProvider: opts.JournalProvider,
 		metrics:         guardMetrics(opts.Metrics, logger),
+		legacyUnknown:   opts.LegacyServiceUnknown,
 		assocTimeout:    assocTimeout,
 		assocOpts: serverconn.MMSOptions{
 			ServicesSupportedCalled: servicesSupportedCalled(opts.FileProvider != nil, opts.JournalProvider != nil),
