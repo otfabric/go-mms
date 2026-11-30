@@ -407,13 +407,25 @@ func (s *Server) responded(sc *ServerConn, logger *slog.Logger) func(codec.Invok
 			err = errors.Join(err, writeErr)
 		}
 		elapsed := time.Since(p.start)
+		svc := s.reportedService(p.svc)
 		if err != nil {
-			logger.Debug("mms: request failed", "service", p.svc.String(), "invoke_id", p.invokeID, "duration", elapsed, "error", err)
+			logger.Debug("mms: request failed", "service", svc.String(), "invoke_id", p.invokeID, "duration", elapsed, "error", err)
 		} else {
-			logger.Debug("mms: request", "service", p.svc.String(), "invoke_id", p.invokeID, "duration", elapsed)
+			logger.Debug("mms: request", "service", svc.String(), "invoke_id", p.invokeID, "duration", elapsed)
 		}
-		s.metrics.ObserveRequest(RequestEvent{Role: RoleServer, Service: p.svc, InvokeID: p.invokeID, Duration: elapsed, Err: err, AssociationID: sc.id})
+		s.metrics.ObserveRequest(RequestEvent{Role: RoleServer, Service: svc, InvokeID: p.invokeID, Duration: elapsed, Err: err, AssociationID: sc.id})
 	}
+}
+
+// reportedService returns the Service a request event and its log line
+// carry for svc: ServiceUnknown for the services v1.13.0 named when
+// ServerOptions.LegacyServiceUnknown is set, otherwise svc. Security
+// events and the Authorizer use svc itself.
+func (s *Server) reportedService(svc Service) Service {
+	if s.legacyUnknown && (svc == ServiceInitializeJournal || svc == ServiceGetDomainAttributes) {
+		return ServiceUnknown
+	}
+	return svc
 }
 
 // rejected is serverconn's MMSOptions.Rejected for sc.
@@ -445,7 +457,7 @@ func (s *Server) callbackExited(sc *ServerConn, conn Transport, logger *slog.Log
 	e := SecurityEvent{Kind: SecurityCallbackExited, Err: err}
 	if p.active {
 		e.Service, e.InvokeID, e.HasInvokeID = p.svc, p.invokeID, true
-		s.metrics.ObserveRequest(RequestEvent{Role: RoleServer, Service: p.svc, InvokeID: p.invokeID, Duration: time.Since(p.start), Err: err, AssociationID: sc.id})
+		s.metrics.ObserveRequest(RequestEvent{Role: RoleServer, Service: s.reportedService(p.svc), InvokeID: p.invokeID, Duration: time.Since(p.start), Err: err, AssociationID: sc.id})
 	}
 	s.observeConn(sc, e)
 	if sc.established {

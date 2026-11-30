@@ -186,7 +186,9 @@ const (
 
 	// ServiceInitializeJournal and ServiceGetDomainAttributes are served
 	// by [Server]; the client does not send them. Before v1.13.0 the
-	// server reported them as ServiceUnknown.
+	// server reported them as ServiceUnknown;
+	// [ServerOptions.LegacyServiceUnknown] restores that in its request
+	// events (since v1.14.0).
 	ServiceInitializeJournal   = Service(pdu.ServiceInitializeJournal)
 	ServiceGetDomainAttributes = Service(pdu.ServiceGetDomainAttributes)
 )
@@ -2880,6 +2882,8 @@ type Server struct {
 	// while a handler, callback or provider runs: they may call back
 	// into the Server.
 
+	// request events name two services Unknown (ServerOptions.LegacyServiceUnknown)
+
 	// association settings beyond mmsOpts
 
 	// serving holds every running Serve, from entry to return, with the
@@ -3200,6 +3204,19 @@ type ServerOptions struct {
 	// Metrics, when non-nil, receives request and connection events (see
 	// [Metrics]). Nil means no metrics.
 	Metrics Metrics
+
+	// LegacyServiceUnknown, when true, reports InitializeJournal and
+	// GetDomainAttributes requests as [ServiceUnknown], as before
+	// v1.13.0: in the [RequestEvent] passed to [Metrics.ObserveRequest]
+	// (a metrics label built from [Service.String] stays "Unknown") and
+	// in the "mms: request" and "mms: request failed" log lines. False,
+	// the default, reports [ServiceInitializeJournal] and
+	// [ServiceGetDomainAttributes]. It changes nothing else: the
+	// [AuthorizationRequest] and the [SecurityEvent] of a request always
+	// name its own service, which a security decision needs. The client
+	// does not send these services, so its events are not concerned.
+	// Since v1.14.0.
+	LegacyServiceUnknown bool
 
 	// AssociationTimeout bounds the time [Server.Serve] waits for a new
 	// connection to complete the association (AARQ received,
