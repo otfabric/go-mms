@@ -34,6 +34,10 @@ const (
 	ServiceObtainFile
 	ServiceReadJournal
 	ServiceUnknown
+	// Appended after ServiceUnknown, whose value is public API
+	// (mms.ServiceUnknown).
+	ServiceInitializeJournal
+	ServiceGetDomainAttributes
 )
 
 var serviceKindNames = [...]string{
@@ -55,6 +59,8 @@ var serviceKindNames = [...]string{
 	"ObtainFile",
 	"ReadJournal",
 	"Unknown",
+	"InitializeJournal",
+	"GetDomainAttributes",
 }
 
 func (s ServiceKind) String() string {
@@ -224,6 +230,10 @@ func classifyServiceByTagNum(tagNum int) ServiceKind {
 		return ServiceObtainFile
 	case asn1util.TagNumReadJournal:
 		return ServiceReadJournal
+	case asn1util.TagNumInitializeJournal:
+		return ServiceInitializeJournal
+	case asn1util.TagNumGetDomainAttributes:
+		return ServiceGetDomainAttributes
 	default:
 		return ServiceUnknown
 	}

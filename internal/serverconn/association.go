@@ -158,6 +158,15 @@ func (c *Conn) ReceiveAssociation(ctx context.Context) (acse.AuthInfo, error) {
 	return assocReq.Auth, nil
 }
 
+// CalledApplication returns the called AP-title and AE-qualifier of the
+// AARQ ReceiveAssociation returned, nil when it carries none.
+func (c *Conn) CalledApplication() (asn1.ObjectIdentifier, *int) {
+	if c.pendingReq == nil || c.pendingReq.AARQ == nil {
+		return nil, nil
+	}
+	return c.pendingReq.AARQ.CalledAPTitle, c.pendingReq.AARQ.CalledAEQualifier
+}
+
 // sendRefusal sends resp (when non-nil) and returns cause wrapped with
 // ErrRefused.
 func (c *Conn) sendRefusal(ctx context.Context, resp []byte, cause error) error {

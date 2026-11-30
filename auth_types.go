@@ -107,9 +107,16 @@ type AuthContext struct {
 	Password []byte
 
 	// CallingApplication is the calling AP-title and AE-qualifier
-	// from the AARQ. Nil when not present. This is the primary
-	// association identity for access control alongside the mechanism.
+	// from the AARQ. Nil when not present. It is claimed by the peer:
+	// any peer can send any AP-title, so it identifies an authenticated
+	// peer only together with a password or a verified certificate.
 	CallingApplication *ApplicationReference
+
+	// CalledApplication is the called AP-title and AE-qualifier from the
+	// AARQ: the application the peer asks for. Nil when the AARQ carries
+	// no called AP-title. Like CallingApplication it is claimed by the
+	// peer, not authenticated. Since v1.13.0.
+	CalledApplication *ApplicationReference
 
 	// PeerCertificate is the leaf TLS peer certificate, populated when
 	// the transport is TLS-secured and the peer presented a certificate.
@@ -176,7 +183,27 @@ type AuthResult struct {
 //
 // An Authenticator that does not return normally is logged with its stack
 // and the association is refused as for an error; the error [Server.Serve]
-// returns matches [ErrAuthenticationFailed] and [ErrCallbackFailed].
+// returns matches [ErrAuthenticationFailed] and [ErrCallbackFailed]. One
+// that calls runtime.Goexit refuses too: the transport is closed without
+// an AARE and Serve's goroutine ends ([ErrCallbackExited]).
+//
+// It is a delegated decision point: the server hands it the decision ISO
+// 8650-1 leaves to the implementation, whether the authentication value
+// belongs to a peer allowed to associate. An implementation compares a
+// password in constant time (crypto/subtle), accepts a certificate only
+// when [AuthContext.PeerCertificateVerified] or by pinning its exact
+// bytes, and treats the AP-titles as claimed. It runs on the goroutine of
+// [Server.Serve] after the AARQ and its Initiate-Request were decoded and
+// the association took one of the MaxAssociations slots, which it holds
+// while the Authenticator runs. ctx carries the AssociationTimeout
+// deadline and ends when Serve's context ends. An accept returned after
+// that deadline, after ctx ended or after [Server.Shutdown] started
+// refuses ([ErrDecisionEnded]). A refusal is an AARE with result
+// rejected-permanent and an authentication diagnostic of ISO 8650-1
+// (authentication-required without a mechanism, mechanism-name not
+// recognized, authentication-failure otherwise). An accept grants the
+// association for its life; [ServerConn.Abort] ends it, and the
+// [Authorizer] decides each request on it.
 //
 // Example authenticator for ACSE password policy:
 //

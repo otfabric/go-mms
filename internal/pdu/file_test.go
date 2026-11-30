@@ -376,6 +376,8 @@ func TestClassifyServiceTag(t *testing.T) {
 		{asn1util.TagNumFileClose, ServiceFileClose},
 		{asn1util.TagNumFileDelete, ServiceFileDelete},
 		{asn1util.TagNumFileDirectory, ServiceFileDirectory},
+		{asn1util.TagNumInitializeJournal, ServiceInitializeJournal},
+		{asn1util.TagNumGetDomainAttributes, ServiceGetDomainAttributes},
 		{999, ServiceUnknown},
 	}
 	for _, tt := range tests {

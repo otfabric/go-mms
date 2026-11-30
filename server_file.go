@@ -126,6 +126,9 @@ func (s *Server) handleFileOpen(ctx context.Context, body []byte) (int, bool, []
 	if limit := s.limits.openFiles; limit < 0 || sc.frsmTable.count() >= limit {
 		return 0, false, nil, errCapabilityUnavailable
 	}
+	if reason := s.authorizeFile(ctx, ServiceFileOpen, req.FileName); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
 
 	handle, attrs, err := s.fileProvider.Open(ctx, req.FileName)
 	if err != nil {
@@ -206,6 +209,9 @@ func (s *Server) handleFileRead(ctx context.Context, body []byte) (int, bool, []
 		return 0, false, nil, fmt.Errorf("no server connection in context")
 	}
 	f, ok := sc.frsmTable.get(frsmID)
+	if reason := s.authorizeFRSM(ctx, ServiceFileRead, frsmID, f, ok); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
 	if !ok {
 		return 0, false, nil, &serverconn.ServiceError{ErrorClass: fileErrClassFile, ErrorCode: fileErrOther}
 	}
@@ -245,7 +251,11 @@ func (s *Server) handleFileClose(ctx context.Context, body []byte) (int, bool, [
 	if sc == nil {
 		return 0, false, nil, fmt.Errorf("no server connection in context")
 	}
-	f, ok := sc.frsmTable.remove(frsmID)
+	f, ok := sc.frsmTable.get(frsmID)
+	if reason := s.authorizeFRSM(ctx, ServiceFileClose, frsmID, f, ok); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
+	f, ok = sc.frsmTable.remove(frsmID)
 	if !ok {
 		return 0, false, nil, &serverconn.ServiceError{ErrorClass: fileErrClassFile, ErrorCode: fileErrOther}
 	}
@@ -267,6 +277,9 @@ func (s *Server) handleFileDelete(ctx context.Context, body []byte) (int, bool, 
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
 	}
+	if reason := s.authorizeFile(ctx, ServiceFileDelete, fileName); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
 
 	if err := s.fileProvider.Delete(ctx, fileName); err != nil {
 		return 0, false, nil, fileError(err)
@@ -284,6 +297,9 @@ func (s *Server) handleFileRename(ctx context.Context, body []byte) (int, bool, 
 	req, err := pdu.UnmarshalFileRenameRequest(body)
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
+	}
+	if reason := s.authorizeFile(ctx, ServiceFileRename, req.CurrentFileName, req.NewFileName); reason != nil {
+		return 0, false, nil, refusal(reason)
 	}
 
 	if err := s.fileProvider.Rename(ctx, req.CurrentFileName, req.NewFileName); err != nil {
@@ -303,6 +319,9 @@ func (s *Server) handleObtainFile(ctx context.Context, body []byte) (int, bool, 
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
 	}
+	if reason := s.authorizeFile(ctx, ServiceObtainFile, req.SourceFile, req.DestinationFile); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
 
 	if err := s.fileProvider.ObtainFile(ctx, req.SourceFile, req.DestinationFile); err != nil {
 		return 0, false, nil, fileError(err)
@@ -319,6 +338,9 @@ func (s *Server) handleFileDirectory(ctx context.Context, body []byte) (int, boo
 	req, err := pdu.UnmarshalFileDirectoryRequest(body)
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
+	}
+	if reason := s.authorizeFile(ctx, ServiceFileDirectory, req.FileSpec); reason != nil {
+		return 0, false, nil, refusal(reason)
 	}
 
 	listResult, err := s.fileProvider.List(ctx, FileListRequest{
@@ -364,6 +386,25 @@ const (
 // to signal a permission error. The server maps it to MMS error class
 // "file", code "file-access-denied".
 var ErrFileAccessDenied = errors.New("mms: file access denied")
+
+// authorizeFile asks the Authorizer about a file service on files.
+func (s *Server) authorizeFile(ctx context.Context, svc Service, files ...string) error {
+	if s.authorizer == nil {
+		return nil
+	}
+	return s.authorize(ctx, svc, func(r *AuthorizationRequest) { r.Files = files })
+}
+
+// authorizeFRSM asks the Authorizer about a FileRead or FileClose of the
+// FRSM id, which is f when ok.
+func (s *Server) authorizeFRSM(ctx context.Context, svc Service, id int32, f *frsm, ok bool) error {
+	return s.authorize(ctx, svc, func(r *AuthorizationRequest) {
+		r.FRSM = id
+		if ok {
+			r.Files = []string{f.path}
+		}
+	})
+}
 
 func fileError(err error) error {
 	code := fileErrOther

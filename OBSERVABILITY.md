@@ -7,6 +7,9 @@ go-mms reports through two independent channels, both off by default:
 - **Metrics** via the `Metrics` interface (`DialOptions.Metrics`,
   `ServerOptions.Metrics`). go-mms has no metrics dependency; you adapt
   the interface to Prometheus, OpenTelemetry, expvar, etc.
+- **Security events** via `ServerOptions.SecurityEvents` and
+  `iso.WithSecurityEvents`: typed facts for audit and detection (see
+  [Security events](#security-events)).
 
 ## Metrics
 
@@ -19,22 +22,29 @@ type Metrics interface {
 
 | Type | Fields / values |
 |------|-----------------|
-| `RequestEvent` | `Role`, `Service`, `InvokeID`, `Duration`, `Err` |
-| `ConnectionEvent` | `Role`, `State`, `RemoteAddr`, `Err` |
+| `RequestEvent` | `Role`, `Service`, `InvokeID`, `Duration`, `Err`, `AssociationID` (server) |
+| `ConnectionEvent` | `Role`, `State`, `RemoteAddr`, `Err`, `AssociationID` (server) |
 | `ReportDroppedEvent` | `RemoteAddr`, `Full` (`ReportDropNewest` or `ReportDropOldest`), `Dropped` (reports the client's queue has dropped so far) |
 | `Role` | `RoleClient` (`"client"`), `RoleServer` (`"server"`) |
 | `ConnectionState` | `ConnectionEstablished`, `ConnectionRejected`, `ConnectionClosed` (`"established"`, `"rejected"`, `"closed"`) |
-| `Service` | `ServiceStatus`, `ServiceGetNameList`, `ServiceIdentify`, `ServiceRead`, `ServiceWrite`, `ServiceGetVariableAccessAttributes`, `ServiceDefineNamedVariableList`, `ServiceGetNamedVariableListAttributes`, `ServiceDeleteNamedVariableList`, `ServiceFileOpen`, `ServiceFileRead`, `ServiceFileClose`, `ServiceFileRename`, `ServiceFileDelete`, `ServiceFileDirectory`, `ServiceObtainFile`, `ServiceReadJournal`, `ServiceUnknown`; `String()` returns the ISO 9506 name (`"Read"`, `"GetNameList"`, ...) |
+| `Service` | `ServiceStatus`, `ServiceGetNameList`, `ServiceIdentify`, `ServiceRead`, `ServiceWrite`, `ServiceGetVariableAccessAttributes`, `ServiceDefineNamedVariableList`, `ServiceGetNamedVariableListAttributes`, `ServiceDeleteNamedVariableList`, `ServiceFileOpen`, `ServiceFileRead`, `ServiceFileClose`, `ServiceFileRename`, `ServiceFileDelete`, `ServiceFileDirectory`, `ServiceObtainFile`, `ServiceReadJournal`, `ServiceUnknown`, `ServiceInitializeJournal`, `ServiceGetDomainAttributes` (the last two since v1.13.0; before, `ServiceUnknown`); `String()` returns the ISO 9506 name (`"Read"`, `"GetNameList"`, ...) |
 
 Semantics:
 
 - `ObserveRequest` is called once per confirmed request: on the client when
   the response or error is delivered to the caller (`Duration` = send to
-  response), on the server when the response or error PDU has been sent
-  (`Duration` = request received to response sent). `Err` is nil on
-  success; on the client it is the error returned to the caller, on the
-  server the handler error turned into a ConfirmedErrorPDU or the error
-  that prevented sending the response.
+  response), on the server after the response, error or Reject PDU was
+  written to the transport (`Duration` = request received to answer
+  written; before v1.13.0 the server reported before the write). `Err` is
+  nil on success; on the client it is the error returned to the caller,
+  on the server the handler error turned into a ConfirmedErrorPDU, joined
+  with the error of the write when the write failed. A response written
+  is not a response the peer received, nor an effect a device carried out.
+- `AssociationID` (server) is `ServerConn.ID` of the association the
+  event belongs to: unique among the associations of the process, never
+  reused, zero for the client. It joins a request event, the
+  `SecurityEvent`s and the connection events of one association. Do not
+  use it as a metric label.
 - `ObserveConnection` is called when an association is established,
   rejected (`Err` holds the reason, e.g. an `Authenticator` rejection) or
   closed (`Err` nil after an orderly Conclude/Release, and on the
@@ -43,7 +53,10 @@ Semantics:
 - `ObserveReportDropped` is optional: a `Metrics` that also implements
   `ReportDropObserver` is called once per InformationReport that a full
   `DialOptions.ReportQueue` drops, on the reader goroutine. `NopMetrics`
-  implements it.
+  implements it. The client finds it by a type assertion on the
+  configured `Metrics` value: a wrapper around another `Metrics` must
+  implement and forward `ObserveReportDropped`, or drops go unreported
+  without a word. Assert it at compile time, as the example below does.
 - Methods run synchronously on the goroutine that completed the operation:
   implementations must be safe for concurrent use and return quickly. A
   method that does not return normally is logged at Error level
@@ -76,6 +89,9 @@ type promMetrics struct {
     duration    *prometheus.HistogramVec
     connections *prometheus.CounterVec
 }
+
+// The optional interface is found by type assertion: assert it.
+var _ mms.ReportDropObserver = (*promMetrics)(nil)
 
 func newPromMetrics(reg prometheus.Registerer) *promMetrics {
     m := &promMetrics{
@@ -136,6 +152,72 @@ requests and connection events and a `Float64Histogram` for
 does not create spans; `ObserveRequest` is called after the request
 completes, so it can record a span retroactively (start time =
 now − `Duration`) if per-request traces are needed.
+
+## Security events
+
+Since v1.13.0 the server and the ISO listener report the security-relevant
+facts they detect as typed values
+([OBS-R02](https://github.com/otfabric/engineering/blob/main/standards/observability.md#security-relevant-facts)).
+The library adds no severity or schema: what a fact means for a site is the
+application's to say.
+
+```go
+srv := mms.NewServer(mms.ServerOptions{
+    SecurityEvents: func(e mms.SecurityEvent) { /* return at once */ },
+})
+ln, err := iso.Listen(addr, iso.WithSecurityEvents(func(e iso.SecurityEvent) { /* ... */ }))
+```
+
+| `mms.SecurityEventKind` | Stage it names | `Err` |
+|---|---|---|
+| `SecurityAuthentication` | the `Authenticator` decided; before the AARE is written | nil accepts; the refusal otherwise (`ErrDecisionEnded` for a late accept) |
+| `SecurityAssociationAccepted` | the accepting AARE was written and the association registered | nil |
+| `SecurityAssociationRefused` | an attempt ended without an association (refused, failed, timed out, limit reached) | the reason (`ErrAuthenticationFailed`, `ErrLimitReached`, `ErrDecisionEnded`, `ErrAssociationFailed`, ...) |
+| `SecurityDecision` | the `Authorizer` decided a request; before it is carried out or answered | nil allows; the refusal otherwise |
+| `SecurityRejected` | the server decided to answer a PDU with a Reject; before the write | `*RejectError` |
+| `SecurityCallbackExited` | a callback called `runtime.Goexit` on Serve's goroutine; the transport was closed | matches `ErrCallbackExited` |
+| `SecurityAssociationClosed` | an established association ended; Serve is returning | nil after an orderly Conclude/Release, the cause otherwise |
+
+| `iso.SecurityEventKind` | Stage it names |
+|---|---|
+| `HandshakeFailed` | the TLS or COTP handshake failed or timed out, also one that completed after its deadline; the connection was closed |
+| `ConnectionRefused` | the connection authorizer refused; the DR was written (or its write failed) and the connection closed |
+| `CallbackExited` | a TLS callback or the connection authorizer called `runtime.Goexit`; the connection was closed |
+
+- **Keys.** Every `mms.SecurityEvent` carries `AssociationID`
+  (`ServerConn.ID`: unique in the process, from 1, never reused, assigned
+  when Serve starts, so also before an association exists) and
+  `RemoteAddr`; a request's event carries `Service`, `InvokeID` and
+  `HasInvokeID`. The same `AssociationID` is on `RequestEvent` and
+  `ConnectionEvent`, so a decision, the answer `Metrics` reports and the
+  close of its association can be joined. An `iso.SecurityEvent` is from
+  before an association exists and carries the address only.
+  `InvokeIDFromContext` gives a handler the invoke ID of the request it
+  serves.
+- **Stages.** A decision is not an answer: `SecurityDecision` is reported
+  before the request is carried out, `Metrics.ObserveRequest` after its
+  answer was written. Neither says that the peer received the answer or
+  that a device carried out a write.
+- **Cannot change an outcome.** Events are copies; a panic in the
+  observer is logged and changes nothing.
+- **Configured means active.** Both are explicit options, which a wrapper
+  cannot hide.
+- **Delivery.** Synchronous, on the goroutine of the association's
+  `Server.Serve` (the server) or the connection's handshake goroutine (the
+  listener): that association or connection waits while the observer
+  runs, the others go on. It must return at once. An application that
+  forwards events elsewhere owns the queue, its bound and its drop count.
+- **Cheap when unset.** Without `SecurityEvents`, `Authorize` and
+  `Metrics`, the server's Read path is pinned at 16 allocations
+  (`TestAllocs_RequestPathUnset`, measured with Go 1.26 and 1.27; v1.12.0
+  made 15 to 16).
+- **Not reported as its own kind:** a request refused by a per-request
+  limit (`MaxOpenFiles`, `MaxPeerNVLs`, `MaxAssociationNVLs`,
+  `MaxNVLMembers`) is a `RequestEvent` whose `Err` is a ServiceError of
+  class resource; input that breaks the session or presentation framing
+  ends the association and is reported by `SecurityAssociationClosed`
+  with the cause. See
+  [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#observability-limitations).
 
 ## Logging
 

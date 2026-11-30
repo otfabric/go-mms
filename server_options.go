@@ -24,6 +24,25 @@ type ServerOptions struct {
 	// See [Authenticator] for callback semantics and examples.
 	Authenticate Authenticator
 
+	// Authorize, when non-nil, is asked before the server carries out
+	// any confirmed request of an established association, and can
+	// refuse it. Nil allows every request the server serves. See
+	// [Authorizer] for where it runs, what it is given and how a refusal
+	// is answered. Since v1.13.0.
+	Authorize Authorizer
+
+	// SecurityEvents, when non-nil, receives the security-relevant facts
+	// the server detects: associations accepted, refused and closed, the
+	// decisions of the Authenticator and the Authorizer, the Rejects it
+	// sends, and callbacks that called runtime.Goexit (see
+	// [SecurityEventKind]). It is called synchronously on the goroutine
+	// of the association's [Server.Serve]: while it runs, that
+	// association waits, so it must return at once; an application that
+	// forwards the events owns the queue and counts what it drops. A
+	// panic in it is logged and changes nothing the server does; the
+	// event is a copy. Since v1.13.0.
+	SecurityEvents func(SecurityEvent)
+
 	// FileProvider, if set, enables MMS file services (FileOpen,
 	// FileRead, FileClose, FileDelete, FileDirectory). When nil,
 	// file service requests are rejected with service-unsupported.

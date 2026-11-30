@@ -42,6 +42,9 @@ original chain (transport errors, `context` errors, typed errors):
 | `Server.Serve` association refused beyond `ServerOptions.MaxAssociations` | `ErrLimitReached`, `ErrAssociationFailed`; the client gets a `*RejectionError` with `Transient` set and `InitiateError` resource capability-unavailable |
 | Server handler, callback or provider that does not return normally | `ErrCallbackFailed` in the server's `Metrics` request event; the client gets a `*ServiceError` of class vmd-state, code vmd-operational-problem (2) |
 | `Server.Serve` when the `Authenticator` does not return normally | `*AuthenticationError`, `ErrAuthenticationFailed`, `ErrCallbackFailed` |
+| A request the `Authorizer` refused | the client gets a `*ServiceError` access object-access-denied (3), or the `*ServiceError` or per-variable `*DataAccessError` the Authorizer returned; `SecurityDecision` carries the Authorizer's error |
+| A decision that allowed after the event that ended it (`Authorizer` after `Shutdown`, `Abort` or the end of Serve's context; `Authenticator` after `AssociationTimeout` or `Shutdown`) | `ErrDecisionEnded`; the request or association is refused |
+| An application callback that called `runtime.Goexit` | `ErrCallbackExited` and `ErrCallbackFailed` (with `ErrClosed` for the association it ended) in the `Metrics` connection event, `SecurityCallbackExited` and `Client.Err()` |
 | `Server.Serve` association ended abnormally | `ErrClosed` |
 | `Serve` / `ListenAndServe` after `Server.Shutdown` | `ErrServerClosed` |
 
@@ -72,6 +75,8 @@ original chain (transport errors, `context` errors, typed errors):
 | `ErrServiceNotAllowed` | A client request for a confirmed service that `DialOptions.AllowedServices` does not list; the request is not sent and the association stays usable | `errors.Is(err, mms.ErrServiceNotAllowed)` |
 | `ErrLimitReached` | `Server.Serve` for an association beyond `ServerOptions.MaxAssociations` | `errors.Is(err, mms.ErrLimitReached)` |
 | `ErrCallbackFailed` | An application callback did not return normally and the library recovered it: in the server's `Metrics` request event for a handler, callback or provider, and in the error of `Server.Serve` for the `Authenticator`. The value and the stack are logged at Error level (`mms: callback did not return normally`) | `errors.Is(err, mms.ErrCallbackFailed)` |
+| `ErrCallbackExited` | An application callback called `runtime.Goexit`, which the library cannot recover: the server ends the association of a callback on Serve's goroutine and closes its transport; the client ends the association of a callback on its reader or writer, and a report handler on the delivery goroutine loses the report in hand. Always together with `ErrCallbackFailed`. Since v1.13.0 | `errors.Is(err, mms.ErrCallbackExited)` |
+| `ErrDecisionEnded` | A decision point allowed after the event that ends it: an `Authorizer` after `Server.Shutdown` started, after `ServerConn.Abort` or after Serve's context ended; an `Authenticator` after `AssociationTimeout` or `Shutdown`. The decision refuses. `iso.ErrDecisionEnded` is the listener's for a connection authorizer. Since v1.13.0 | `errors.Is(err, mms.ErrDecisionEnded)` |
 | `ErrNotMMS` | `DecodeTSDU` was given a unit that is not a session SPDU (passive decoding of a capture) | `errors.Is(err, mms.ErrNotMMS)` |
 
 Timeouts and cancellation also match the standard `context.DeadlineExceeded`

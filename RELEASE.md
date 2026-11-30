@@ -1,5 +1,57 @@
 # go-mms Releases
 
+## v1.13.0
+
+**Date:** 2026-11-30
+**Previous release:** v1.12.0
+
+Decision points for connections and requests, typed security events keyed by the association, and policy 1.7 (SEC-R02, OBS-R02). Application callbacks that call `runtime.Goexit` now end their association or connection cleanly.
+
+### Breaking
+
+No exported identifier is removed or changed (gorelease: compatible, v1.13.0). Five behaviours change, each to what the documentation already said or to a refusal where nothing should be granted; none has an option that restores the old behaviour, because the old behaviour reported something that did not happen or left a connection open after its goroutine had ended.
+
+- **`Metrics.ObserveRequest` on the server is called after the answer was written.** The documentation said "when the response or error PDU has been sent"; the server reported before the write, so an answer whose write failed was reported with `Err` nil. The event now follows the write, its `Duration` includes it, and `Err` is joined with the write error when the write failed. A Reject the server answers a request with (a `*RejectError` from the dispatcher) is reported the same way.
+- **`runtime.Goexit` in a server callback** (a `Variable` callback, a handler, a provider, the `Authenticator`, the `Authorizer`, `SecurityEvents` or a `Metrics` method on Serve's goroutine): the transport is closed, the request in flight and the end of the association are reported (`Metrics.ObserveConnection`, `SecurityCallbackExited`) with an error matching the new `ErrCallbackExited` and `ErrCallbackFailed`. Before, only the caller of `Serve` closed the transport (`ListenAndServe` does) and no event reported the end; an `Authenticator` that called it neither refused with an AARE nor reported the refusal, contrary to its documentation. That `Serve` call still does not return, since its goroutine has ended.
+- **`runtime.Goexit` in a client callback:** on the reader goroutine (an `InformationReportHandler` without a queue, an interceptor, `RawHook` on receive) the association ends with `Client.Err` matching `ErrCallbackExited` and `ErrClosed`, the transport is closed and `ObserveConnection` reports it with that error; before, it reported an orderly close (`Err` nil) and left the transport open. On the writer (`RawHook` on send) the request fails and the association ends; before, the request waited until its context ended. On the report delivery goroutine of `DialOptions.ReportQueue` the report in hand is lost and delivery goes on; before, delivery stopped for the rest of the association.
+- **An `Authenticator` that accepts after `ServerOptions.AssociationTimeout`, after Serve's context ended or after `Server.Shutdown` started refuses**, with an AARE reject where it can still be written; the error matches the new `ErrDecisionEnded` and `ErrAuthenticationFailed`. Before, such an accept failed later on the closed transport or at registration, with another error.
+- **InitializeJournal and GetDomainAttributes have `Service` values of their own,** `ServiceInitializeJournal` and `ServiceGetDomainAttributes`, in `RequestEvent` and `SecurityEvent`; before, they were reported as `ServiceUnknown`. A metrics label for them changes from `Unknown` to `InitializeJournal` and `GetDomainAttributes`. The values of the existing constants are unchanged.
+
+### Added
+
+- `ServerOptions.Authorize` (`Authorizer`, `AuthorizationRequest`): a supplemental decision point asked once per confirmed request of every service the server serves, after its own checks and limits and before any effect: `Variable` callbacks, providers, the Identify and Status handlers, and the server's own reads and changes of the object model (GetNameList, GetVariableAccessAttributes, GetDomainAttributes, the named variable list services). The request names the service, the invoke ID, the association and the objects: variables (the members, for a named variable list), list, lists, object class and scope, domain, files (the file of an FRSM for FileRead and FileClose), journal. A nil error allows; any error refuses with ServiceError access object-access-denied; a `*ServiceError` selects its class and code; a `*DataAccessError` fails every variable of a Read or Write with its code; a panic answers vmd-state vmd-operational-problem; a nil returned after `Shutdown`, `ServerConn.Abort` or the end of Serve's context refuses (`ErrDecisionEnded`). Unset, nothing is asked and nothing changes.
+- `ServerOptions.SecurityEvents` (`SecurityEvent`, `SecurityEventKind`): associations accepted, refused and closed, the decisions of the Authenticator and the Authorizer, the Rejects the server sends and callbacks that called `runtime.Goexit`, each with `AssociationID` and `RemoteAddr`, and with `Service` and `InvokeID` for a request. Synchronous on the association's Serve goroutine; a panic in it changes nothing.
+- `ServerConn.ID` and `AssociationID` on `RequestEvent` and `ConnectionEvent`: one key per `Serve` call, unique in the process, to join a decision, its answer and the close of its association.
+- `ServerConn.AuthContext`: what the Authenticator saw, without the password. `AuthContext.CalledApplication`: the called AP-title and AE-qualifier of the AARQ, claimed by the peer.
+- `InvokeIDFromContext`: the invoke ID of the request a handler, callback or Authorizer serves.
+- `transport/iso`: `WithConnectionAuthorizer` (`ConnectionRequest`) decides an accepted connection after the TLS handshake and the class 0 and `WithCalledTSelector` checks, before the Connection Confirm; a refusal is a DR reason 0. `WithSecurityEvents` reports handshakes that failed or completed after their deadline, refused connections and callbacks that called `runtime.Goexit`. `ErrDecisionEnded` is the reason of a late allow. `Dial` and `DialTCP` fail with `mms.ErrInvalidArgument` when `WithConnectionAuthorizer` is set.
+- `ErrCallbackExited`, `ErrDecisionEnded`.
+
+### Changed
+
+- Policy 1.7 (`.otfabric/policy.yaml`, the otfabric-policy check of docs.yml v1.7.0).
+- The decisions of the Authorizer are logged at Info level (`mms: request refused by the authorizer`, fields `service`, `invoke_id`, `error`); a late Authenticator accept at Warn level (`mms: authenticator accepted after the association ended`).
+- A Write whose number of values differs from its variables, or whose values nest deeper than negotiated, is answered before the Authorizer is asked, with the same answer as before.
+
+### Fixed
+
+- `transport/iso`: a `tls.Config` callback of a `Listener` that called `runtime.Goexit` left the accepted connection open until the peer gave up; the connection is now closed and reported (`CallbackExited`).
+
+### Documentation
+
+- SECURITY.md: the decision points, where each runs and what it holds, its context, refusal and grant, and the identity kind of every field. KNOWN_LIMITATIONS.md: what has no decision point, the exemptions and the lower-layer capabilities not offered. OBSERVABILITY.md: security events, their stages and keys, and that a `Metrics` wrapper must forward `ReportDropObserver`. API.md, ERRORS.md, the `Authenticator` documentation (delegated: what an implementation must check), `Server.Serve` (a fifth case in which it closes its transport), docs/api.
+
+### Testing
+
+- `TestAuthorizer_RefuseAllSweep`: a refuse-all Authorizer over every confirmed service the server serves, including those it carries out itself, with no effect; `TestAuthorizer_EveryServiceTag` over every ConfirmedServiceRequest tag; the refusal forms; a late allow after Shutdown, Abort and the end of Serve's context; a blocking decision that holds the association and nothing else; the description of each decision (the file of an FRSM, the association scope of a delete).
+- `TestGoexit_ServerCallbacks` and `TestGoexit_ClientCallbacks`: `runtime.Goexit` in every server and client callback: no effect, the transport closed, the end reported.
+- `TestAllocs_RequestPathUnset`: the server's Read path with nothing configured, pinned at 16 allocations (measured with Go 1.26 and 1.27; v1.12.0 made 15 to 16).
+- `TestRequestEvent_AfterTheWrite`, security events of accepted, refused and closed associations, `MMSOptions.Responded` and `Rejected` of the internal connection, the called AP-title.
+- `transport/iso`: the connection authorizer (refusal, library checks first, panic, Goexit, late allow, TLS state, not for Dial), a TLS callback that calls Goexit, the handshake-failed event and a handshake that completes after its deadline.
+- `e2e`: `TestSecurity_AuthorizerAndEvents` on loopback TCP: the connection authorizer, the Authenticator, the Authorizer refusing a write that never reaches the variable, and the events keyed by the association.
+
+---
+
 ## v1.12.0
 
 **Date:** 2026-11-29

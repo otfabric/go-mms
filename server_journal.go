@@ -212,6 +212,11 @@ func (s *Server) handleReadJournal(ctx context.Context, body []byte) (int, bool,
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
 	}
+	if reason := s.authorize(ctx, ServiceReadJournal, func(r *AuthorizationRequest) {
+		r.Journal = &ObjectName{Scope: ObjectScopeDomain, Domain: DomainID(req.Domain), ItemID: ItemID(req.Journal)}
+	}); reason != nil {
+		return 0, false, nil, refusal(reason)
+	}
 
 	result, err := s.readJournal(ctx, JournalQuery{
 		Domain: req.Domain, Journal: req.Journal,
@@ -277,6 +282,11 @@ func (s *Server) handleInitializeJournal(ctx context.Context, body []byte) (int,
 	req, err := pdu.UnmarshalInitializeJournalRequest(body)
 	if err != nil {
 		return 0, false, nil, errInvalidRequest
+	}
+	if reason := s.authorize(ctx, ServiceInitializeJournal, func(r *AuthorizationRequest) {
+		r.Journal = &ObjectName{Scope: ObjectScope(req.Name.Scope), Domain: DomainID(req.Name.DomainID), ItemID: ItemID(req.Name.ItemID)}
+	}); reason != nil {
+		return 0, false, nil, refusal(reason)
 	}
 	var limit *JournalLimit
 	if req.HasLimit {

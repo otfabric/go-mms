@@ -82,6 +82,14 @@ const (
 
 Default client transport parameters, the values libiec61850 and most IEC 61850 clients send and IEDs expect (IEC 61850-8-1 mandates none; it limits a T-selector to 4 octets, §6.2.3.2.2).
 
+## Variables
+
+```go
+var ErrDecisionEnded = errors.New("iso: decision returned after the handshake ended")
+```
+
+ErrDecisionEnded is the reason of a connection whose authorizer accepted after the handshake deadline or after the listener was closed: the connection is refused.
+
 ## Functions
 
 ### func Dial
@@ -109,6 +117,29 @@ The COTP CR carries a calling and a called T-selector (default 00 01 each, see [
 With [WithRetry](#func-withretry), failed attempts are retried with backoff.
 
 ## Types
+
+### type ConnectionRequest
+
+```go
+type ConnectionRequest struct {
+	// RemoteAddr is the peer's network address: an address, not an
+	// authentication.
+	RemoteAddr net.Addr
+	// TLS is the state of the connection's TLS session ([WithTLSConfig]),
+	// nil without TLS. The peer's certificate is verified
+	// cryptographically only when VerifiedChains is not empty, which
+	// tls.RequireAndVerifyClientCert (or tls.VerifyClientCertIfGiven with
+	// a certificate) ensures; PeerCertificates alone are claimed.
+	TLS *tls.ConnectionState
+	// CallingTSelector and CalledTSelector are the transport selectors of
+	// the COTP connection request (X.224 parameters 0xC1 and 0xC2), nil
+	// when absent. They are claimed by the peer.
+	CallingTSelector []byte
+	CalledTSelector  []byte
+}
+```
+
+ConnectionRequest describes a connection a [Listener](#type-listener) has accepted, for a connection authorizer ([WithConnectionAuthorizer](#func-withconnectionauthorizer)). It is a description: its slices are copies, and changing it changes nothing.
 
 ### type Listener
 
@@ -214,6 +245,18 @@ func WithClientDialOptions(opts mms.DialOptions) Option
 
 WithClientDialOptions sets the MMS dial options used by the convenience [Dial](#func-dial) function. These options are passed to [mms.NewClient](https://pkg.go.dev/github.com/otfabric/go-mms#NewClient) after the transport is established. [DialTCP](#func-dialtcp) reads only MMS.MaxPDUSize from them, to bound the TSDUs of the connection to the PDU size the client proposes (65,000 octets when zero, as without this option); [Listen](#func-listen) ignores them.
 
+#### func WithConnectionAuthorizer
+
+```go
+func WithConnectionAuthorizer(f func(ctx context.Context, req ConnectionRequest) error) Option
+```
+
+WithConnectionAuthorizer makes a [Listener](#type-listener) ask f before it completes the COTP handshake of a connection it accepted: after the TLS handshake and the checks of X.224 class 0 and [WithCalledTSelector](#func-withcalledtselector), before the Connection Confirm is written and before the MMS association is attempted. A nil error accepts; any other error refuses: the listener answers the Connection Request with a Disconnect Request, reason 0 (reason not specified, X.224 clause 13.5.3), and closes the connection. The error text stays local. It is supplemental to the checks of the transport and TLS ([WithTLSConfig](#func-withtlsconfig)) and can only refuse what they allow; it grants the connection, for its life. To end a connection it granted, the application ends its association ([mms.ServerConn.Abort](https://pkg.go.dev/github.com/otfabric/go-mms#ServerConn.Abort)).
+
+It runs on the connection's handshake goroutine: no other connection waits for it, and the connection holds one of the listener's 64 handshake places while it runs. ctx carries the handshake deadline ([WithHandshakeTimeout](#func-withhandshaketimeout)) and ends when the listener is closed. A decision that does not let the connection through: an error; a panic (logged with its stack); a call of runtime.Goexit, after which the connection is closed; and a nil returned after ctx ended. A decision that blocks holds the connection and its handshake place until it returns; the deadline then refuses it.
+
+It is a [Listener](#type-listener) option: [Dial](#func-dial) and [DialTCP](#func-dialtcp) fail when it is set. A nil f leaves the listener without one. Since v1.13.0.
+
 #### func WithDialer
 
 ```go
@@ -256,6 +299,14 @@ func WithRetry(p mms.RetryPolicy) Option
 
 WithRetry makes [DialTCP](#func-dialtcp) and [Dial](#func-dial) retry failed attempts according to p (exponential backoff with jitter, honouring the context). For [Dial](#func-dial) one attempt covers TCP connect, TLS and COTP handshakes and the MMS association; errors that cannot succeed on retry, such as a rejected association, are returned at once (see [mms.IsRetryable](https://pkg.go.dev/github.com/otfabric/go-mms#IsRetryable)). The default is a single attempt. Ignored by [Listen](#func-listen).
 
+#### func WithSecurityEvents
+
+```go
+func WithSecurityEvents(f func(SecurityEvent)) Option
+```
+
+WithSecurityEvents makes a [Listener](#type-listener) report the facts of [SecurityEventKind](#type-securityeventkind) to f. f is called synchronously on the connection's handshake goroutine, after the connection was closed; it must return at once. A panic in f is logged (with [WithLogger](#func-withlogger)) and changes nothing; the event is a copy. Ignored by [Dial](#func-dial) and [DialTCP](#func-dialtcp). Since v1.13.0.
+
 #### func WithTLSConfig
 
 ```go
@@ -279,3 +330,52 @@ type Options struct {
 ```
 
 Options configures the ISO transport layer for both client and server.
+
+### type SecurityEvent
+
+```go
+type SecurityEvent struct {
+	Kind SecurityEventKind
+	// RemoteAddr is the peer's network address.
+	RemoteAddr net.Addr
+	// Err is the reason.
+	Err error
+}
+```
+
+SecurityEvent is a security-relevant fact a [Listener](#type-listener) detected before it handed a connection to Accept: no MMS association exists yet, so it carries the address only.
+
+### type SecurityEventKind
+
+```go
+type SecurityEventKind int
+```
+
+SecurityEventKind is the kind of a [SecurityEvent](#type-securityevent).
+
+```go
+const (
+	// HandshakeFailed: the TLS or COTP handshake of an accepted
+	// connection failed or timed out, and the connection was closed.
+	HandshakeFailed SecurityEventKind = iota + 1
+	// ConnectionRefused: the connection authorizer refused the
+	// connection; the Disconnect Request was written (or its write
+	// failed) and the connection closed. Err is the authorizer's error,
+	// or says it panicked or returned too late.
+	ConnectionRefused
+	// CallbackExited: a callback on the handshake goroutine (of the TLS
+	// configuration or the connection authorizer) called
+	// runtime.Goexit; the connection was closed.
+	CallbackExited
+)
+```
+
+The kinds of security events of a [Listener](#type-listener).
+
+#### func (SecurityEventKind) String
+
+```go
+func (k SecurityEventKind) String() string
+```
+
+String returns the kind's name, for example "connection-refused".

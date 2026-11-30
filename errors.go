@@ -55,11 +55,34 @@ var (
 	// ErrCallbackFailed is matched by the error the library reports for
 	// an application callback that did not return normally: a server
 	// handler, callback or provider, the [Authenticator], the
-	// [InformationReportHandler], a [Metrics] method or the RawHook. The
-	// library recovers such a callback where it calls it, logs the value
-	// and the stack at Error level, and keeps running (see
-	// [ServerOptions] and OBSERVABILITY.md).
+	// [Authorizer], the [InformationReportHandler], a [Metrics] method or
+	// the RawHook. The library recovers such a callback where it calls
+	// it, logs the value and the stack at Error level, and keeps running
+	// (see [ServerOptions] and OBSERVABILITY.md). A callback that called
+	// runtime.Goexit matches it too, with [ErrCallbackExited].
 	ErrCallbackFailed = errors.New("mms: callback did not return normally")
+
+	// ErrCallbackExited is matched, together with [ErrCallbackFailed], by
+	// the error the library reports for an application callback that
+	// called runtime.Goexit. Goexit ends the goroutine the library called
+	// the callback on, which nothing can prevent: the library then
+	// releases what that goroutine held and reports the outcome with this
+	// error. On a server the association of a callback called by
+	// [Server.Serve] ends (its transport is closed and [Server.Serve]
+	// does not return, since the goroutine that called it has ended); on
+	// a client a callback on the reader goroutine ends the association,
+	// and one on the report delivery goroutine loses the report in hand.
+	// See KNOWN_LIMITATIONS.md, "Callbacks the library does not recover".
+	// Since v1.13.0.
+	ErrCallbackExited = errors.New("mms: callback called runtime.Goexit")
+
+	// ErrDecisionEnded is the reason of a decision that allowed after the
+	// event that ends it: an [Authorizer] that returned nil after
+	// [Server.Shutdown] started, after the association it was asked for
+	// was aborted or after the context of [Server.Serve] ended, or an
+	// [Authenticator] that accepted after [ServerOptions.AssociationTimeout]
+	// or Shutdown. Such a decision refuses. Since v1.13.0.
+	ErrDecisionEnded = errors.New("mms: decision returned after the event that ended it")
 )
 
 // Phases reported in [ProtocolError.Phase].

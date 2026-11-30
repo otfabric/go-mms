@@ -87,7 +87,9 @@ var interopAPIExempt = map[string]string{
 	"Server.Connections":          "server-local accessor; no wire behaviour",
 	"Server.Serve":                "exercised on every connection through ListenAndServe",
 	"Server.SetVariableRead":      "swaps a local read handler; the wire path is RegisterVariable's",
+	"ServerConn.AuthContext":      "server-local accessor of what the Authenticator saw; no wire behaviour",
 	"ServerConn.AuthToken":        "server-local accessor; libiec61850 sends no authentication value",
+	"ServerConn.ID":               "server-local identifier of the association; no wire behaviour",
 	"ServerConn.RegisterVariable": "libiec61850 has no API to address association-specific variables",
 }
 
