@@ -301,6 +301,19 @@ func (p exitJournals) ListJournals(ctx context.Context, domain string) ([]string
 	return r, err
 }
 
+// establishedSignal sends on ch when the server has registered an
+// association (its ConnectionEstablished event follows the registration).
+type establishedSignal struct {
+	NopMetrics
+	ch chan struct{}
+}
+
+func (m *establishedSignal) ObserveConnection(ev ConnectionEvent) {
+	if ev.State == ConnectionEstablished {
+		m.ch <- struct{}{}
+	}
+}
+
 // TestGoexit_ClientCallbacks: a callback of the client that calls
 // runtime.Goexit on the reader or writer goroutine ends the association
 // with ErrCallbackExited instead of leaving it without a reader; one on
@@ -329,19 +342,33 @@ func TestGoexit_ClientCallbacks(t *testing.T) {
 			t.Fatalf("request after the end: %v", err)
 		}
 	}
-	newServer := func() *Server {
-		srv := NewServer(ServerOptions{})
+	// newServer returns a server and a channel that receives when the
+	// server has registered an association. The server writes the AARE,
+	// which ends NewClient, before it registers the association for
+	// Broadcast; a report broadcast in between reaches no one.
+	newServer := func() (*Server, <-chan struct{}) {
+		est := &establishedSignal{ch: make(chan struct{}, 1)}
+		srv := NewServer(ServerOptions{Metrics: est})
 		srv.HandleIdentify(func(context.Context, IdentifyRequest) (*ServerIdentity, error) { return &ServerIdentity{}, nil })
-		return srv
+		return srv, est.ch
+	}
+	associated := func(t *testing.T, est <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-est:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the server did not register the association")
+		}
 	}
 
 	t.Run("InformationReportHandler on the reader", func(t *testing.T) {
-		srv := newServer()
+		srv, est := newServer()
 		ev := &eventLog{}
 		c, _, err := dialServer(t, srv, DialOptions{Metrics: ev})
 		if err != nil {
 			t.Fatal(err)
 		}
+		associated(t, est)
 		c.OnInformationReport(func(*InformationReportIndication) { runtime.Goexit() })
 		report(t, srv)
 		ended(t, c)
@@ -352,17 +379,18 @@ func TestGoexit_ClientCallbacks(t *testing.T) {
 		}
 	})
 	t.Run("InformationReportInterceptor", func(t *testing.T) {
-		srv := newServer()
+		srv, est := newServer()
 		c, _, err := dialServer(t, srv, DialOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
+		associated(t, est)
 		c.SetInformationReportInterceptor(func(*InformationReportIndication) bool { runtime.Goexit(); return true })
 		report(t, srv)
 		ended(t, c)
 	})
 	t.Run("RawHook on the writer", func(t *testing.T) {
-		srv := newServer()
+		srv, _ := newServer()
 		var armed atomic.Bool
 		c, _, err := dialServer(t, srv, DialOptions{RawHook: func(dir string, _ []byte) {
 			if dir == RawHookSend && armed.Load() {
@@ -385,7 +413,7 @@ func TestGoexit_ClientCallbacks(t *testing.T) {
 		}
 	})
 	t.Run("RawHook on the reader", func(t *testing.T) {
-		srv := newServer()
+		srv, _ := newServer()
 		var armed atomic.Bool
 		c, _, err := dialServer(t, srv, DialOptions{RawHook: func(dir string, _ []byte) {
 			if dir == RawHookRecv && armed.Load() {
@@ -404,11 +432,12 @@ func TestGoexit_ClientCallbacks(t *testing.T) {
 		ended(t, c)
 	})
 	t.Run("InformationReportHandler on the delivery goroutine", func(t *testing.T) {
-		srv := newServer()
+		srv, est := newServer()
 		c, _, err := dialServer(t, srv, DialOptions{ReportQueue: ReportQueueOptions{Length: 4}})
 		if err != nil {
 			t.Fatal(err)
 		}
+		associated(t, est)
 		got := make(chan struct{}, 4)
 		g := &goexitOnce{}
 		c.OnInformationReport(func(*InformationReportIndication) {
