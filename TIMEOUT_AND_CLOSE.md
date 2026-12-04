@@ -115,7 +115,7 @@ An I/O error caused by the context always matches `context.Canceled` or `context
 
 ### Accepting connections (`iso.Listener`)
 
-`iso.Listener` runs TLS and COTP handshakes in the background, concurrently, up to 64 at a time (further connections wait in the kernel backlog). Each handshake is bounded by `iso.WithHandshakeTimeout` (zero → 10 s, negative disables). A peer that connects and stays silent is closed after the timeout and never blocks `Accept` for other peers. Failed handshakes are logged (with `iso.WithLogger`) and do not make `Accept` return. Temporary accept errors (e.g. `EMFILE`) are retried with backoff from 5 ms up to 1 s. Cancelling the `Accept` context does not close the listener; `Close` does, and also closes connections still handshaking or waiting for `Accept`.
+`iso.Listener` runs TLS and COTP handshakes in the background, concurrently, up to 64 at a time and up to 8 from one IP address. A connection beyond either bound is closed as soon as it is accepted and counted (`Listener.Stats`); the accept loop never waits for a handshake place. A handshaken connection gives its handshake place back and waits for `Accept` in one of 64 admitted places; one beyond them is closed and counted. Each handshake is bounded by `iso.WithHandshakeTimeout` (zero → 10 s, negative disables). A peer that connects and stays silent is closed after the timeout and never blocks `Accept` for other peers. Failed handshakes are logged (with `iso.WithLogger`) and do not make `Accept` return. Temporary accept errors (e.g. `EMFILE`) are retried with backoff from 5 ms up to 1 s. Cancelling the `Accept` context does not close the listener; `Close` does, and also closes connections still handshaking or waiting for `Accept`.
 
 ### Per-connection lifecycle (`Server.Serve`)
 
@@ -210,7 +210,9 @@ After `Shutdown`, `Serve` and `ListenAndServe` return `ErrServerClosed`. `Shutdo
 | `Shutdown` while a Read callback is held (C7) | `TestShutdown_HeldRead_NoReadAfterShutdown` | The second variable is not read |
 | `Shutdown` while the `Authorizer` is held (C7) | `TestShutdown_CancelsAuthorizerContext` | Its context ends; the request is not served |
 | `Shutdown` while a listener's `Close` is held (C11) | `TestShutdown_ListenerCloseHeld_ReturnsAtContext`, `TestServerShutdown_ConnectionAuthorizerHeld` (`transport/iso`) | `Shutdown` returns at its `ctx`; the wait is counted; `ListenAndServe` returns once the callback returned, and its late accept is refused |
-| Pending handshakes and `Listener.Close` | `TestListenerPendingHandshakeBound` (`transport/iso`) | At most 64 handshakes; `Close` returns after the handshake goroutines stopped |
+| Pending handshakes and `Listener.Close` | `TestListener_HandshakeCapacityRefusesAtOnce` (`transport/iso`) | At most 64 handshakes; a further connection is closed at once and counted, the next one after a freed place handshakes; `Close` returns after the handshake goroutines stopped |
+| Handshakes per peer | `TestListener_HandshakePerPeerLimit` (`transport/iso`) | At most 8 handshakes per IP address; another address still handshakes |
+| Admitted connections | `TestListener_AdmittedCountedApart` (`transport/iso`) | Handshaken connections waiting for `Accept` hold no handshake place; at most 64 |
 | Temporary accept errors | `TestListener_TemporaryAcceptErrors` | Retried with backoff |
 | Orderly release | `TestSpec_9506_A12_OrderlyRelease` | CONNECT, DATA, FINISH sent; ACCEPT, DATA, DISCONNECT received; `Serve` returns nil |
 | Release peer closes, silent, aborts, answers junk | `TestSpec_9506_A12_ReleaseTolerance` | `Close` returns nil within `ReleaseTimeout`; junk is aborted; `ctx` ending the release is an error |

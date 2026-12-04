@@ -148,6 +148,10 @@ type Listener struct {
 
 	// handshaken transports, handed to Accept
 	// semaphore of in-flight handshakes
+	// semaphore of handshaken transports waiting for Accept
+
+	// in-flight handshakes per peer IP address
+
 	// closed when the accept loop stops
 	// why the accept loop stopped; set before done is closed
 
@@ -159,7 +163,7 @@ type Listener struct {
 
 Listener accepts TCP connections, performs the TP0 handshake for each, and returns [mms.Transport](https://pkg.go.dev/github.com/otfabric/go-mms#Transport) instances ready for MMS server use.
 
-Handshakes run concurrently in the background, bounded by [WithHandshakeTimeout](#func-withhandshaketimeout), so a peer that connects and stays silent never blocks other connections.
+Handshakes run concurrently in the background, bounded by [WithHandshakeTimeout](#func-withhandshaketimeout), so a peer that connects and stays silent never blocks other connections. At most 64 connections handshake at a time, at most 8 of them from one IP address; a connection beyond either is closed as soon as it is accepted, and the listener goes on accepting. Handshaken connections wait for Accept outside these places, at most 64; one beyond is closed. [Listener.Stats](#func-listener-stats) counts both.
 
 Listener implements [mms.TransportListener](https://pkg.go.dev/github.com/otfabric/go-mms#TransportListener).
 
@@ -206,6 +210,38 @@ func (l *Listener) Close() error
 ```
 
 Close closes the underlying TCP listener and any connection still handshaking or waiting for Accept, and returns when the goroutines of the listener have stopped. A blocked [Listener.Accept](#func-listener-accept) returns an error. Close is idempotent.
+
+#### func (Listener) Stats
+
+```go
+func (l *Listener) Stats() ListenerStats
+```
+
+Stats returns the counters of the listener. Since v1.15.0.
+
+### type ListenerStats
+
+```go
+type ListenerStats struct {
+	// Handshaking is the number of connections in their TLS and COTP
+	// handshakes now, at most 64 (8 per peer IP address).
+	Handshaking int
+	// Admitted is the number of handshaken connections waiting for
+	// Accept now, at most 64.
+	Admitted int
+	// RefusedCapacity counts connections closed when they were accepted
+	// because 64 connections were handshaking.
+	RefusedCapacity uint64
+	// RefusedPeer counts connections closed when they were accepted
+	// because 8 connections from the same IP address were handshaking.
+	RefusedPeer uint64
+	// RefusedAdmitted counts handshaken connections closed because 64
+	// connections were waiting for Accept.
+	RefusedAdmitted uint64
+}
+```
+
+ListenerStats counts the connections of a [Listener](#type-listener). Since v1.15.0.
 
 ### type Option
 

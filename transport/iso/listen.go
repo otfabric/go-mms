@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-cotp"
@@ -20,30 +22,65 @@ import (
 // connections when WithHandshakeTimeout is not set.
 const defaultHandshakeTimeout = 10 * time.Second
 
-// maxPendingHandshakes limits connections that are handshaking or waiting
-// to be returned by Accept. Further connections wait in the kernel
-// backlog.
-const maxPendingHandshakes = 64
+// maxPendingHandshakes limits the connections in their TLS and COTP
+// handshakes; maxPendingPerPeer those of one peer IP address. A
+// connection beyond either is closed when it is accepted. Handshaken
+// connections waiting for Accept do not count: maxAdmitted limits them,
+// and one beyond it is closed after its handshake.
+const (
+	maxPendingHandshakes = 64
+	maxPendingPerPeer    = 8
+	maxAdmitted          = 64
+)
+
+// ListenerStats counts the connections of a [Listener]. Since v1.15.0.
+type ListenerStats struct {
+	// Handshaking is the number of connections in their TLS and COTP
+	// handshakes now, at most 64 (8 per peer IP address).
+	Handshaking int
+	// Admitted is the number of handshaken connections waiting for
+	// Accept now, at most 64.
+	Admitted int
+	// RefusedCapacity counts connections closed when they were accepted
+	// because 64 connections were handshaking.
+	RefusedCapacity uint64
+	// RefusedPeer counts connections closed when they were accepted
+	// because 8 connections from the same IP address were handshaking.
+	RefusedPeer uint64
+	// RefusedAdmitted counts handshaken connections closed because 64
+	// connections were waiting for Accept.
+	RefusedAdmitted uint64
+}
 
 // Listener accepts TCP connections, performs the TP0 handshake for each,
 // and returns [mms.Transport] instances ready for MMS server use.
 //
 // Handshakes run concurrently in the background, bounded by
 // [WithHandshakeTimeout], so a peer that connects and stays silent never
-// blocks other connections.
+// blocks other connections. At most 64 connections handshake at a time,
+// at most 8 of them from one IP address; a connection beyond either is
+// closed as soon as it is accepted, and the listener goes on accepting.
+// Handshaken connections wait for Accept outside these places, at most
+// 64; one beyond is closed. [Listener.Stats] counts both.
 //
 // Listener implements [mms.TransportListener].
 type Listener struct {
 	ln   net.Listener
 	opts Options
 
-	start     sync.Once
-	ready     chan mms.Transport // handshaken transports, handed to Accept
-	pending   chan struct{}      // semaphore of in-flight handshakes
-	done      chan struct{}      // closed when the accept loop stops
-	err       error              // why the accept loop stopped; set before done is closed
-	closeOnce sync.Once
-	closed    chan struct{}
+	start    sync.Once
+	ready    chan mms.Transport // handshaken transports, handed to Accept
+	pending  chan struct{}      // semaphore of in-flight handshakes
+	admitted chan struct{}      // semaphore of handshaken transports waiting for Accept
+
+	peerMu sync.Mutex
+	peers  map[netip.Addr]int // in-flight handshakes per peer IP address
+
+	refusedCapacity, refusedPeer, refusedAdmitted atomic.Uint64
+	done                                          chan struct{} // closed when the accept loop stops
+	err                                           error         // why the accept loop stopped; set before done is closed
+	closeOnce                                     sync.Once
+	closed                                        chan struct{}
 
 	mu         sync.Mutex
 	started    bool           // the accept loop was started
@@ -65,12 +102,14 @@ func Listen(addr string, opts ...Option) (*Listener, error) {
 // for testing, custom bind logic, or fault injection).
 func NewListener(ln net.Listener, opts ...Option) *Listener {
 	return &Listener{
-		ln:      ln,
-		opts:    applyOptions(opts),
-		ready:   make(chan mms.Transport),
-		pending: make(chan struct{}, maxPendingHandshakes),
-		done:    make(chan struct{}),
-		closed:  make(chan struct{}),
+		ln:       ln,
+		opts:     applyOptions(opts),
+		ready:    make(chan mms.Transport),
+		pending:  make(chan struct{}, maxPendingHandshakes),
+		admitted: make(chan struct{}, maxAdmitted),
+		peers:    make(map[netip.Addr]int),
+		done:     make(chan struct{}),
+		closed:   make(chan struct{}),
 	}
 }
 
@@ -120,15 +159,75 @@ func (l *Listener) acceptLoop() {
 			return
 		}
 		tempDelay = 0
-		select {
-		case l.pending <- struct{}{}:
-		case <-l.closed:
+		// At capacity the connection is closed at once: the loop never
+		// waits for a handshake to end.
+		release, ok := l.reserve(conn)
+		if !ok {
 			_ = conn.Close()
-			l.err = fmt.Errorf("iso: accept: %w", net.ErrClosed)
-			close(l.done)
-			return
+			continue
 		}
-		l.handshakes.Go(func() { l.handshake(conn) })
+		l.handshakes.Go(func() { l.handshake(conn, release) })
+	}
+}
+
+// reserve takes a handshake place for conn, and one of its peer IP
+// address when it has one. It reports false, counted, when either is
+// taken up; release gives them back once.
+func (l *Listener) reserve(conn net.Conn) (release func(), ok bool) {
+	peer, hasPeer := peerAddr(conn.RemoteAddr())
+	if hasPeer {
+		l.peerMu.Lock()
+		if l.peers[peer] >= maxPendingPerPeer {
+			l.peerMu.Unlock()
+			l.refusedPeer.Add(1)
+			return nil, false
+		}
+		l.peers[peer]++
+		l.peerMu.Unlock()
+	}
+	select {
+	case l.pending <- struct{}{}:
+	default:
+		if hasPeer {
+			l.unpeer(peer)
+		}
+		l.refusedCapacity.Add(1)
+		return nil, false
+	}
+	return sync.OnceFunc(func() {
+		<-l.pending
+		if hasPeer {
+			l.unpeer(peer)
+		}
+	}), true
+}
+
+func (l *Listener) unpeer(peer netip.Addr) {
+	l.peerMu.Lock()
+	defer l.peerMu.Unlock()
+	if l.peers[peer]--; l.peers[peer] == 0 {
+		delete(l.peers, peer)
+	}
+}
+
+// peerAddr is the IP address of a TCP peer; other addresses have none.
+func peerAddr(a net.Addr) (netip.Addr, bool) {
+	ta, ok := a.(*net.TCPAddr)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	ip, ok := netip.AddrFromSlice(ta.IP)
+	return ip.Unmap(), ok
+}
+
+// Stats returns the counters of the listener. Since v1.15.0.
+func (l *Listener) Stats() ListenerStats {
+	return ListenerStats{
+		Handshaking:     len(l.pending),
+		Admitted:        len(l.admitted),
+		RefusedCapacity: l.refusedCapacity.Load(),
+		RefusedPeer:     l.refusedPeer.Load(),
+		RefusedAdmitted: l.refusedAdmitted.Load(),
 	}
 }
 
@@ -143,8 +242,8 @@ func isTemporary(err error) bool {
 // return normally is logged at Error level with its stack, and conn is
 // closed; the listener goes on. One that calls runtime.Goexit ends this
 // goroutine: conn is closed too, and the handshake place given back.
-func (l *Listener) handshake(conn net.Conn) {
-	defer func() { <-l.pending }()
+func (l *Listener) handshake(conn net.Conn, release func()) {
+	defer release()
 	returned := false
 	defer func() {
 		if r := recover(); r != nil {
@@ -165,11 +264,13 @@ func (l *Listener) handshake(conn net.Conn) {
 			l.observe(SecurityEvent{Kind: CallbackExited, RemoteAddr: conn.RemoteAddr(), Err: errCallbackExited})
 		}
 	}()
-	l.handshakeServe(conn)
+	l.handshakeServe(conn, release)
 	returned = true
 }
 
-func (l *Listener) handshakeServe(conn net.Conn) {
+// handshakeServe hands conn to Accept once it is handshaken; it gives
+// back the handshake place (release) when the handshake has ended.
+func (l *Listener) handshakeServe(conn net.Conn, release func()) {
 
 	timeout := l.opts.handshakeTimeout
 	if timeout == 0 {
@@ -212,6 +313,16 @@ func (l *Listener) handshakeServe(conn net.Conn) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 
+	// Waiting for Accept holds an admitted place, not a handshake place.
+	release()
+	select {
+	case l.admitted <- struct{}{}:
+	default:
+		_ = tr.Close()
+		l.refusedAdmitted.Add(1)
+		return
+	}
+	defer func() { <-l.admitted }()
 	select {
 	case l.ready <- tr:
 	case <-l.closed:
