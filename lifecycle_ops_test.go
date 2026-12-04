@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -320,5 +321,17 @@ func TestRemoteAddr_LoggedAndReported(t *testing.T) {
 	}
 	if remoteAddrOf(addrTransport{}) != "192.0.2.1:102" {
 		t.Error("remoteAddrOf")
+	}
+}
+
+// A failed write of the association request fails NewClient with the
+// transport's error, through the write slot.
+func TestNewClient_AssociationSendFailure(t *testing.T) {
+	clientConn, serverConn := loopbackPair()
+	defer func() { _ = serverConn.Close() }()
+	ft := &failingSendTransport{Transport: clientConn, fail: true}
+	_, err := NewClient(context.Background(), ft, DialOptions{})
+	if err == nil || !strings.Contains(err.Error(), "send association request") || !strings.Contains(err.Error(), "broken pipe") {
+		t.Fatalf("NewClient = %v, want the failed association request write", err)
 	}
 }
