@@ -910,6 +910,9 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 	)
 	var state atomic.Int32
 	done := make(chan error, 1)
+	// reserved: the place of the send-side observation was taken before
+	// the write; hooked: it was given. Both belong to the write goroutine.
+	var reserved, hooked bool
 	// write writes the request with the write slot held and reports
 	// whether it was written (or its write attempted).
 	write := func() (error, bool) {
@@ -930,6 +933,7 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 		}
 		wctx, cancel := writeContext(ctx)
 		defer cancel()
+		reserved = c.reserveSendHook()
 		err := c.conn.Send(wctx, data)
 		if err != nil {
 			_ = c.conn.Close()
@@ -945,6 +949,9 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 				// request is on the wire, but this goroutine cannot
 				// report it. The association ends.
 				err := classify(fmt.Errorf("mms: send request: %w", errCallbackExited), ErrClosed)
+				if reserved && !hooked {
+					c.obs.fill(nil) // the transport's Send did not return
+				}
 				c.logger.Error("mms: a callback called runtime.Goexit on the writer; association ended", "error", err)
 				_ = c.conn.Close()
 				done <- err // buffered; nothing was sent on done yet
@@ -955,7 +962,8 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 			// The RawHook runs after the write slot is released: a hook
 			// that blocks holds only this request, and one that calls
 			// Abort or Close does not wait for itself.
-			c.sendHook(data)
+			hooked = true
+			c.sendHook(data, reserved)
 		}
 		returned = true
 		done <- err
@@ -1632,25 +1640,62 @@ func (c *Client) releaseSend() { <-c.sendSem }
 // taken within ctx, the PDU written and the slot released; then the
 // RawHook sees it.
 func (c *Client) sendControl(ctx context.Context, data []byte) error {
+	return c.writeControl(ctx, data, true)
+}
+
+// sendReleaseControl writes a PDU of the release that Close makes after
+// the Conclude, once the reader stopped reading: with an observation
+// queue, its send-side observation is dropped and counted, as the
+// observation of the RLRE that Close reads (receiveRaw), whether or not
+// the reader has yet ended the queue.
+func (c *Client) sendReleaseControl(ctx context.Context, data []byte) error {
+	return c.writeControl(ctx, data, false)
+}
+
+// writeControl implements sendControl; observe tells whether the
+// send-side observation may take a place in the observation queue.
+func (c *Client) writeControl(ctx context.Context, data []byte, observe bool) error {
 	if err := c.acquireSend(ctx); err != nil {
 		return err
 	}
+	reserved, hooked := observe && c.reserveSendHook(), false
+	defer func() {
+		if reserved && !hooked {
+			c.obs.fill(nil) // the transport's Send did not return
+		}
+	}()
 	err := c.conn.Send(ctx, data)
 	c.releaseSend()
-	c.sendHook(data)
+	hooked = true
+	c.sendHook(data, reserved)
 	return err
+}
+
+// reserveSendHook takes, with an observation queue and a RawHook, the
+// place of the send-side observation of a PDU whose write starts now, so
+// that the observation is delivered before the reader's last one also
+// when the reader ends before the writer queues it. It reports false
+// without a queue or a RawHook, and once the reader has ended.
+func (c *Client) reserveSendHook() bool {
+	return c.obs != nil && c.opts.RawHook != nil && c.obs.reserve()
 }
 
 // sendHook calls DialOptions.RawHook, if set, for a PDU whose write was
 // attempted, with a copy of it that the hook owns. No lock of the client
-// is held.
-func (c *Client) sendHook(data []byte) {
+// is held. With an observation queue it fills the place reserved before
+// the write; without one (the reader had ended) the observation is
+// dropped and counted.
+func (c *Client) sendHook(data []byte, reserved bool) {
 	if c.opts.RawHook == nil {
 		return
 	}
 	owned := bytes.Clone(data)
 	if c.obs != nil {
-		c.obs.put(func() { c.rawHook(RawHookSend, owned) })
+		if !reserved {
+			c.obs.dropped.Add(1)
+			return
+		}
+		c.obs.fill(func() { c.rawHook(RawHookSend, owned) })
 		return
 	}
 	c.rawHook(RawHookSend, owned)
@@ -1674,9 +1719,9 @@ func (c *Client) receiveRaw(ctx context.Context) ([]byte, error) {
 	}
 	if c.obs != nil && c.opts.RawHook != nil {
 		// With an observation queue the client reads here only after its
-		// reader ended (the release of Close): the queue has ended, so the
-		// observation is dropped and counted, as the send-side one of the
-		// release request is.
+		// reader stopped reading (the release of Close): the observation
+		// is dropped and counted, as the send-side one of the release
+		// request is (sendReleaseControl).
 		c.obs.dropped.Add(1)
 		return data, nil
 	}
