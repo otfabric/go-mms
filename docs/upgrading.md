@@ -6,6 +6,46 @@ page has the changes that can stop a working installation, and what to do about 
 The library stays on v1. Changes that contain what one peer or one callback can hold
 are in minor releases, and have no option to restore the behaviour before.
 
+## To v1.18.0
+
+The isolation of v1.17.0 is now the default, and no option, value or zero value
+turns it off (otfabric/engineering ADR-0021: a minor release may change a default
+that lets one callback hold a shared goroutine).
+
+| Change | Who notices | What to do |
+|---|---|---|
+| The `InformationReportHandler` always runs on the report delivery goroutine. `ReportQueue.Length` zero or negative means 1024; there is no inline delivery on the reader any more | A handler that relied on running before the response read after its report. A handler that blocks no longer holds responses, `Close` or `Done` | Where a report must be seen before the response that follows it, use `SetInformationReportInterceptor`, which still runs on the reader. `Close` called from the handler now completes |
+| A full report queue loses reports, and says so: `InformationReportIndication.LostBefore` on the next delivered report, `Client.ReportStats().Lost`, one `ReportDropObserver` event per report, a Warn record per overflow episode | Applications that receive reports faster than their handler returns | Check `LostBefore` and resynchronise (see the example below). Size `ReportQueue.Length` to the largest burst; LIMITS.md has the sizing |
+| `ReportWait` waits at most `ReportQueue.WaitTimeout` (1 s by default) for room, and after a wait that expired does not wait again until the handler has taken a report; then it loses the report as `ReportDropNewest` does. Before, it waited without a bound | Applications that chose `ReportWait` so that no report is ever lost | Handle `LostBefore` as for the other policies |
+| With a `RawHook`, `Metrics` or `Logger`, the observation queue is always on (`ObservationQueue.Length` zero or negative means 1024). The `RawHook`, the ConnectionClosed observation, the `ReportDropObserver` and the reader's log records are delivered on one goroutine of the client, in order, after the event; a full queue drops, counted | Capture tools that attribute a PDU to the operation that was running when the `RawHook` was called, or that read their capture right after a request returned. Applications that expect `ConnectionClosed` before `Close` returns | Call `Client.FlushObservations(ctx)` before reading what the hooks recorded. Wait for the ConnectionClosed observation itself, not for `Close` |
+| The reader's log records below `ObservationQueue.LogLevel` (Info by default) are not logged | Applications that logged the reader's Debug records through a Debug logger | Set `ObservationQueue.LogLevel` to `slog.LevelDebug` |
+| `ServerOptions.ServeJoinTimeout` zero or negative means 5 s: `ListenAndServe` returns at most 5 s after its accept loop stopped, and counts what is still inside a callback in `Server.Abandoned` | Servers whose handlers, `Variable`s or providers take longer than 5 s after `Shutdown` | Make callbacks follow their context; raise `ServeJoinTimeout` where they legitimately need longer. There is no unbounded value |
+
+Handling a loss in the report handler:
+
+```go
+c.OnInformationReport(func(ind *mms.InformationReportIndication) {
+	if ind.LostBefore > 0 {
+		// Reports were lost locally, before this one. An IEC 61850 client
+		// resynchronises: a GI for an unbuffered RCB; for a buffered RCB,
+		// write the EntryID of the last report it processed and enable it
+		// again (IEC 61850-7-2, 17.2 and 17.3).
+		resync(ind.LostBefore)
+	}
+	process(ind)
+})
+```
+
+A capture tool that reads its recording after an operation:
+
+```go
+v, err := c.Read(ctx, ref)
+if ferr := c.FlushObservations(ctx); ferr != nil {
+	return ferr // the hook is still blocked, or ctx ended
+}
+frames := recorder.Take() // every PDU of the Read is recorded now
+```
+
 ## To v1.17.0
 
 Nothing changes by default. Recommended where the application's callbacks may block:

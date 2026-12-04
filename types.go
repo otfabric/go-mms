@@ -707,21 +707,30 @@ type InformationReportIndication struct {
 
 	// Values holds one value per variable (or per list member).
 	Values []*Value
+
+	// LostBefore is the number of InformationReports that the client
+	// received after the report delivered before this one and did not
+	// deliver, because its report queue was full ([ReportQueueOptions]).
+	// Zero means no report was lost locally right before this one. It is
+	// a local delivery overflow, set by the client: it says nothing about
+	// the server's report buffer (IEC 61850 BufOvfl, carried inside the
+	// report).
+	LostBefore uint64
 }
 
 // InformationReportHandler is called when the client receives an
 // unsolicited InformationReport from the server.
 //
-// The handler is called on the client's internal reader goroutine.
-// Long-running work should be dispatched to a separate goroutine. While
-// the handler runs no response is read, so it must not call a confirmed
-// service of the same [Client]; such a call fails when its context ends.
-// It may call [Client.Abort]; [Client.Close] returns only when its
-// context is done. With [DialOptions.ReportQueue] the handler is called
-// on a delivery goroutine instead, and responses are read while it runs:
-// use it for a handler that may block. Calls never overlap. Close and
-// Abort do not wait for a handler that was running when they were called;
-// it is abandoned, and accounted until it returns.
+// Since v1.18.0 the handler is always called on the client's report
+// delivery goroutine, through the queue of [DialOptions.ReportQueue],
+// never on the reader: responses are read while it runs, so it may take
+// its time, block, and call any method of the [Client], confirmed
+// services included. Calls never overlap, and reports are delivered in
+// the order they arrived. While the handler holds the delivery goroutine
+// the queue fills, and a full queue loses reports; the next delivered
+// report says how many ([InformationReportIndication.LostBefore]). Close
+// and Abort do not wait for a handler that was running when they were
+// called; it is abandoned, and accounted until it returns.
 //
 // A handler that does not return normally is logged at Error level with
 // its stack; the next report is delivered as usual.

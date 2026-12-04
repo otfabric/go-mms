@@ -25,6 +25,7 @@ func unitClient(conn Transport) *Client {
 		tracker:    invoke.NewTracker(0),
 		concludeCh: make(chan error, 1),
 		readerDone: make(chan struct{}),
+		reports:    newReportQueue(ReportQueueOptions{}),
 		maxPDUSize: 64,
 	}
 }
@@ -146,7 +147,12 @@ func TestDispatchUnconfirmed_AndInfoReport(t *testing.T) {
 	}
 	c.dispatchUnconfirmed(context.Background(), badContent) // logs convert error, no panic
 
-	// Handler + panic recovery.
+	// Handler + panic recovery, on the delivery goroutine.
+	go c.deliverReports()
+	defer func() {
+		c.reports.close()
+		<-c.reports.done
+	}()
 	called := make(chan struct{}, 1)
 	c.OnInformationReport(func(*InformationReportIndication) {
 		called <- struct{}{}

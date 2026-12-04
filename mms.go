@@ -71,19 +71,21 @@ type Client struct {
 	// starts application code or any goroutine starts logging.
 	logs       logAccount
 	appStarted waker
-	// reports is the report queue (DialOptions.ReportQueue), nil without
-	// one: the reader sends and closes it, deliverReports drains it and
-	// closes reportsDone when it stops.
-	reports        chan *InformationReportIndication
-	reportsDone    chan struct{}
-	reportsDropped atomic.Uint64
+	// reports is the report queue (DialOptions.ReportQueue): the reader
+	// puts and closes it, deliverReports drains it and closes its done
+	// channel when it stops.
+	reports *reportQueue
 	// obs is the observation queue (DialOptions.ObservationQueue), nil
-	// without one. rlogger is the logger of the reader: the client's
+	// when the client has no observational callback (no RawHook, Metrics
+	// or Logger). rlogger is the logger of the reader: the client's
 	// logger, or with an observation queue and a Logger one that queues
 	// its records. anomalies counts the PDUs the reader could not use.
 	obs       *obsQueue
 	rlogger   *slog.Logger
 	anomalies atomic.Uint64
+	// releaseHeld is set while Close holds a place in the observation
+	// queue for the observations of its release (holdRelease).
+	releaseHeld atomic.Bool
 
 	// Negotiated parameters from MMS Initiate handshake.
 	maxPDUSize        int
@@ -147,12 +149,16 @@ func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 	// outstanding.
 	c.tracker = invoke.NewTracker(c.maxOutCalling)
 
-	if n := opts.ReportQueue.Length; n > 0 {
-		c.reports = make(chan *InformationReportIndication, n)
-		c.reportsDone = make(chan struct{})
-		go c.deliverReports()
-	}
-	if n := opts.ObservationQueue.Length; n > 0 {
+	// Application code never runs on the reader (CONC-R02): reports go
+	// through the report queue, observations through the observation
+	// queue, whatever the options say.
+	c.reports = newReportQueue(opts.ReportQueue)
+	go c.deliverReports()
+	if opts.RawHook != nil || opts.Metrics != nil || opts.Logger != nil {
+		n := opts.ObservationQueue.Length
+		if n <= 0 {
+			n = defaultObservationQueueLength
+		}
 		c.obs = newObsQueue(n, logger)
 		if opts.Logger != nil {
 			rl := slog.New(queuedHandler{h: opts.Logger.Handler(), q: c.obs, level: opts.ObservationQueue.LogLevel}).With("role", RoleClient.String())
@@ -352,11 +358,10 @@ func isoAPTitle(title APTitle, aeq int, def APTitle) (APTitle, int) {
 // closed association. Callbacks that start after Close was called, such
 // as the ConnectionClosed observation, are waited for within ctx.
 //
-// Called from an [InformationReportHandler] without
-// [DialOptions.ReportQueue], Close cannot receive the Conclude-Response
-// (the reader runs the handler): it returns when ctx is done, with that
-// error, after closing the transport. Use [Client.Abort] there, or call
-// Close on another goroutine.
+// Called from an [InformationReportInterceptor], Close cannot receive
+// the Conclude-Response (the reader runs the interceptor): it returns
+// when ctx is done, with that error, after closing the transport. Use
+// [Client.Abort] there.
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closed {
@@ -369,7 +374,9 @@ func (c *Client) Close(ctx context.Context) error {
 
 	c.tracker.Close(ErrClosed)
 
+	held := c.holdRelease()
 	err := c.conclude(ctx)
+	c.endRelease(held)
 
 	c.readerCancel()
 	abandoned := c.waitReader(ctx, running)
@@ -492,12 +499,10 @@ func (c *Client) waitReader(ctx context.Context, running runningMarks) (abandone
 			return "reader"
 		}
 	}
-	if c.reportsDone != nil {
-		if c.deliveryApp.abandon(running.delivery) {
-			return "report delivery"
-		}
-		waitDone(ctx, c.reportsDone)
+	if c.deliveryApp.abandon(running.delivery) {
+		return "report delivery"
 	}
+	waitDone(ctx, c.reports.done)
 	return c.waitObservations(ctx, running.obs)
 }
 
@@ -950,7 +955,7 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 				// report it. The association ends.
 				err := classify(fmt.Errorf("mms: send request: %w", errCallbackExited), ErrClosed)
 				if reserved && !hooked {
-					c.obs.fill(nil) // the transport's Send did not return
+					c.obs.fill(nil, 0) // the transport's Send did not return
 				}
 				c.logger.Error("mms: a callback called runtime.Goexit on the writer; association ended", "error", err)
 				_ = c.conn.Close()
@@ -1133,8 +1138,8 @@ func (c *Client) OnInformationReport(handler InformationReportHandler) {
 // [InformationReportHandler]. A report it consumes (returns true) does
 // not reach the handler; any other report goes on as usual. A response
 // read after a report is delivered only after the interceptor has
-// returned for that report, with or without a queue, and the queue never
-// drops a report the interceptor consumed.
+// returned for that report, and the report queue never loses a report
+// the interceptor consumed.
 //
 // Use it for reports whose order against confirmed responses matters,
 // such as the IEC 61850 LastApplError, which a server sends before the
@@ -1234,9 +1239,7 @@ func (c *Client) readerLoop(ctx context.Context) {
 		case closed != nil:
 			c.readerApp.run(closed)
 		}
-		if c.reports != nil {
-			close(c.reports)
-		}
+		c.reports.close()
 		close(c.readerDone)
 	}()
 
@@ -1455,11 +1458,7 @@ func (c *Client) dispatchUnconfirmed(ctx context.Context, content []byte) {
 	if c.handlerOf() == nil {
 		return
 	}
-	if c.reports != nil {
-		c.queueReport(ctx, indication)
-		return
-	}
-	c.deliverReport(&c.readerApp, indication)
+	c.queueReport(ctx, indication, len(content))
 }
 
 // handlerOf returns the registered InformationReportHandler, or nil.
@@ -1472,19 +1471,16 @@ func (c *Client) handlerOf() InformationReportHandler {
 // deliverReport calls the registered handler for one report, accounted
 // to the goroutine that runs it (acct). A handler that does not return
 // normally is logged with its stack; the next report is delivered as
-// usual.
-func (c *Client) deliverReport(acct *appAccount, indication *InformationReportIndication) {
+// usual. It reports false when no handler is registered.
+func (c *Client) deliverReport(acct *appAccount, indication *InformationReportIndication) bool {
 	handler := c.handlerOf()
 	if handler == nil {
-		return
-	}
-	logger := c.logger
-	if acct == &c.readerApp {
-		logger = c.rlog()
+		return false
 	}
 	acct.run(func() {
-		_ = guard(logger, "InformationReportHandler", func() { handler(indication) })
+		_ = guard(c.logger, "InformationReportHandler", func() { handler(indication) })
 	})
+	return true
 }
 
 // intercept offers one report to the registered
@@ -1505,80 +1501,16 @@ func (c *Client) intercept(indication *InformationReportIndication) bool {
 	return consumed
 }
 
-// queueReport puts a report in the report queue; when the queue is full,
-// DialOptions.ReportQueue.Full decides. ctx is the reader's: it ends
-// when Close or Abort stops the reader, which ends a ReportWait.
-func (c *Client) queueReport(ctx context.Context, indication *InformationReportIndication) {
-	switch c.opts.ReportQueue.Full {
-	case ReportWait:
-		select {
-		case c.reports <- indication:
-		case <-ctx.Done():
-		}
-	case ReportDropOldest:
-		// Only the reader sends, so after one report is taken out there
-		// is room; the delivery goroutine may take it first.
-		for {
-			select {
-			case c.reports <- indication:
-				return
-			default:
-			}
-			select {
-			case <-c.reports:
-				c.reportDropped(ReportDropOldest)
-			default:
-			}
-		}
-	default:
-		select {
-		case c.reports <- indication:
-		default:
-			c.reportDropped(ReportDropNewest)
-		}
-	}
-}
-
-// reportDropped counts and reports one report the full queue dropped.
-func (c *Client) reportDropped(full ReportQueueFull) {
-	n := c.reportsDropped.Add(1)
+// reportDropped reports the n-th report the full queue lost to a
+// ReportDropObserver, through the observation queue (with a Metrics there
+// always is one).
+func (c *Client) reportDropped(full ReportQueueFull, n uint64) {
 	c.rlog().Debug("mms: report queue full, report dropped", "dropped", n)
-	if o, ok := c.metricsSink().(ReportDropObserver); ok {
-		observe := func() {
+	if o, ok := c.metricsSink().(ReportDropObserver); ok && c.obs != nil {
+		c.obs.put(func() {
 			o.ObserveReportDropped(ReportDroppedEvent{RemoteAddr: c.remote, Full: full, Dropped: n})
-		}
-		if c.obs != nil {
-			c.obs.put(observe)
-			return
-		}
-		c.readerApp.run(observe)
+		}, 0)
 	}
-}
-
-// deliverReports is the delivery goroutine of the report queue. It
-// delivers the queued reports in order until the reader closes the
-// queue. After Close or Abort it delivers no further report but still
-// takes them out, so that a reader waiting for room (ReportWait) reads
-// the Conclude-Response.
-func (c *Client) deliverReports() {
-	returned := false
-	defer func() {
-		if !returned {
-			// The handler called runtime.Goexit: the report in hand is
-			// lost, as after a panic, and delivery goes on.
-			c.logger.Error("mms: InformationReportHandler called runtime.Goexit; report lost", "error", errCallbackExited)
-			go c.deliverReports()
-			return
-		}
-		close(c.reportsDone)
-	}()
-	for indication := range c.reports {
-		if c.isClosed() {
-			continue
-		}
-		c.deliverReport(&c.deliveryApp, indication)
-	}
-	returned = true
 }
 
 // isClosed reports whether Close or Abort has started.
@@ -1644,16 +1576,18 @@ func (c *Client) sendControl(ctx context.Context, data []byte) error {
 }
 
 // sendReleaseControl writes a PDU of the release that Close makes after
-// the Conclude, once the reader stopped reading: with an observation
-// queue, its send-side observation is dropped and counted, as the
-// observation of the RLRE that Close reads (receiveRaw), whether or not
-// the reader has yet ended the queue.
+// the Conclude, once the reader stopped reading (the RLRQ, or the ABRT
+// after a refused Conclude or an invalid release answer). Its send-side
+// observation goes into the place that Close holds in the observation
+// queue (holdRelease), before the ConnectionClosed observation; without
+// that place it is dropped and counted.
 func (c *Client) sendReleaseControl(ctx context.Context, data []byte) error {
 	return c.writeControl(ctx, data, false)
 }
 
 // writeControl implements sendControl; observe tells whether the
-// send-side observation may take a place in the observation queue.
+// send-side observation may take a place in the observation queue, and
+// is false for the PDUs of Close's release.
 func (c *Client) writeControl(ctx context.Context, data []byte, observe bool) error {
 	if err := c.acquireSend(ctx); err != nil {
 		return err
@@ -1661,14 +1595,53 @@ func (c *Client) writeControl(ctx context.Context, data []byte, observe bool) er
 	reserved, hooked := observe && c.reserveSendHook(), false
 	defer func() {
 		if reserved && !hooked {
-			c.obs.fill(nil) // the transport's Send did not return
+			c.obs.fill(nil, 0) // the transport's Send did not return
 		}
 	}()
 	err := c.conn.Send(ctx, data)
 	c.releaseSend()
 	hooked = true
+	if !observe && c.obs != nil {
+		c.releaseHook(RawHookSend, data)
+		return err
+	}
 	c.sendHook(data, reserved)
 	return err
+}
+
+// holdRelease takes, before Close sends the Conclude and while the reader
+// runs, a place in the observation queue for the RawHook observations of
+// the release that Close makes once the reader stopped reading, so that
+// they are delivered before the ConnectionClosed observation. It reports
+// whether it took one; endRelease gives it back.
+func (c *Client) holdRelease() bool {
+	if c.obs == nil || c.opts.RawHook == nil || !c.obs.reserve() {
+		return false
+	}
+	c.releaseHeld.Store(true)
+	return true
+}
+
+func (c *Client) endRelease(held bool) {
+	if held {
+		c.releaseHeld.Store(false)
+		c.obs.fill(nil, 0)
+	}
+}
+
+// releaseHook queues the RawHook observation of a PDU of Close's release
+// in the place Close holds; without it the observation is dropped and
+// counted.
+func (c *Client) releaseHook(direction string, data []byte) {
+	if c.opts.RawHook == nil {
+		return
+	}
+	if !c.releaseHeld.Load() {
+		c.obs.dropped.Add(1)
+		return
+	}
+	owned := bytes.Clone(data)
+	c.obs.putHeld(func() { c.rawHook(direction, owned) }, len(owned))
 }
 
 // reserveSendHook takes, with an observation queue and a RawHook, the
@@ -1695,7 +1668,7 @@ func (c *Client) sendHook(data []byte, reserved bool) {
 			c.obs.dropped.Add(1)
 			return
 		}
-		c.obs.fill(func() { c.rawHook(RawHookSend, owned) })
+		c.obs.fill(func() { c.rawHook(RawHookSend, owned) }, len(owned))
 		return
 	}
 	c.rawHook(RawHookSend, owned)
@@ -1706,7 +1679,7 @@ func (c *Client) sendHook(data []byte, reserved bool) {
 func (c *Client) recvHook(data []byte) {
 	if c.obs != nil {
 		owned := bytes.Clone(data)
-		c.obs.put(func() { c.rawHook(RawHookRecv, owned) })
+		c.obs.put(func() { c.rawHook(RawHookRecv, owned) }, len(owned))
 		return
 	}
 	c.readerApp.run(func() { c.rawHook(RawHookRecv, data) })
@@ -1717,14 +1690,16 @@ func (c *Client) receiveRaw(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.obs != nil && c.opts.RawHook != nil {
+	if c.obs != nil {
 		// With an observation queue the client reads here only after its
 		// reader stopped reading (the release of Close): the observation
-		// is dropped and counted, as the send-side one of the release
-		// request is (sendReleaseControl).
-		c.obs.dropped.Add(1)
+		// goes into the place Close holds, as the send-side one of the
+		// release request does (sendReleaseControl).
+		c.releaseHook(RawHookRecv, data)
 		return data, nil
 	}
+	// Before the reader runs (the association, on the goroutine of Dial
+	// or NewClient), the hook is called on the caller's goroutine.
 	c.rawHook(RawHookRecv, data)
 	return data, nil
 }

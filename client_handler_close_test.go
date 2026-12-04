@@ -26,9 +26,11 @@ func sendReport(t *testing.T, srv *Server) {
 	}
 }
 
-// A report handler may end the association (L10): Abort returns at once,
-// Close when its context is done; the reader stops when the handler
-// returns, and nothing is left behind.
+// C4, L10: a report handler may end the association. Since v1.18.0 the
+// handler runs on the report delivery goroutine, so the reader reads the
+// Conclude-Response and Close from the handler succeeds at once, as Abort
+// does; nothing is left behind. At v1.17.0, with the default options, the
+// handler ran on the reader and Close ended only at its context.
 func TestReportHandlerEndsAssociation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -36,7 +38,7 @@ func TestReportHandlerEndsAssociation(t *testing.T) {
 		wantErr error
 	}{
 		{"Abort", (*Client).Abort, nil},
-		{"Close", (*Client).Close, context.DeadlineExceeded},
+		{"Close", (*Client).Close, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

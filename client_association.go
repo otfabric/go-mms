@@ -258,7 +258,7 @@ func (c *Client) concludeError(content []byte) error {
 func (c *Client) abortAfterConclude(ctx context.Context) {
 	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
 	defer stop()
-	_ = c.sendControl(ctx, isostack.EncodeAbort())
+	_ = c.sendReleaseControl(ctx, isostack.EncodeAbort())
 }
 
 func cloneBits(b asn1.BitString) asn1.BitString {

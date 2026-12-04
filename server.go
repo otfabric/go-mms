@@ -236,7 +236,7 @@ func NewServer(opts ServerOptions) *Server {
 		journalProvider:  opts.JournalProvider,
 		metrics:          guardMetrics(opts.Metrics, logger),
 		legacyUnknown:    opts.LegacyServiceUnknown,
-		serveJoinTimeout: opts.ServeJoinTimeout,
+		serveJoinTimeout: serveJoinTimeout(opts.ServeJoinTimeout),
 		assocTimeout:     assocTimeout,
 		assocOpts: serverconn.MMSOptions{
 			ServicesSupportedCalled: servicesSupportedCalled(opts.FileProvider != nil, opts.JournalProvider != nil),
@@ -965,6 +965,16 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 	s.connsMu.Unlock()
 }
 
+// Abandoned returns how many waits for application code the server gave
+// up so far: a request handler that [Server.Shutdown] stopped waiting for
+// at its context, a listener Close that Shutdown stopped waiting for, and
+// a [Server.Serve] goroutine that [Server.ListenAndServe] left inside
+// application code after [ServerOptions.ServeJoinTimeout]. Each abandoned
+// handler keeps its association's MaxAssociations slot until it returns.
+func (s *Server) Abandoned() uint64 {
+	return s.abandoned.Load()
+}
+
 // Connections returns a snapshot of currently active server connections.
 // Each [ServerConn] can be used to send unsolicited PDUs.
 func (s *Server) Connections() []*ServerConn {
@@ -1325,10 +1335,10 @@ func infoReportRequestToWire(req *InformationReportRequest) (*pdu.InformationRep
 // cancelled ctx.
 //
 // ListenAndServe returns when every Serve goroutine it started has
-// returned; after a [Server.Shutdown], when Shutdown has ended them. A
+// returned; after a [Server.Shutdown], when Shutdown has ended them. It
+// waits at most [ServerOptions.ServeJoinTimeout] (5s by default) for a
 // Serve goroutine still inside application code (a handler, Variable or
-// provider that does not return) keeps ListenAndServe waiting, unless
-// [ServerOptions.ServeJoinTimeout] bounds the wait.
+// provider that does not return), and then returns without it.
 func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error {
 	s.connsMu.Lock()
 	if s.shutdown {
@@ -1463,18 +1473,25 @@ func (w *serveSet) stop() (<-chan struct{}, int) {
 	return w.done, w.running
 }
 
+// defaultServeJoinTimeout is ServerOptions.ServeJoinTimeout when it is
+// not positive: the handlers' context is done when the join starts, so a
+// callback that watches it returns long before.
+const defaultServeJoinTimeout = 5 * time.Second
+
+func serveJoinTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return defaultServeJoinTimeout
+	}
+	return d
+}
+
 // joinServes waits for the Serve goroutines of a ListenAndServe whose
-// accept loop has stopped: without ServerOptions.ServeJoinTimeout until
-// they have all returned; with it, at most that long, and then it counts
-// and logs the goroutines that still run (they are inside application
-// code: each keeps its association's MaxAssociations slot until it
-// returns).
+// accept loop has stopped, at most ServerOptions.ServeJoinTimeout, and
+// then it counts and logs the goroutines that still run (they are inside
+// application code: each keeps its association's MaxAssociations slot
+// until it returns).
 func (s *Server) joinServes(w *serveSet) {
 	done, _ := w.stop()
-	if s.serveJoinTimeout <= 0 {
-		<-done
-		return
-	}
 	t := time.NewTimer(s.serveJoinTimeout)
 	defer t.Stop()
 	select {

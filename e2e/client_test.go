@@ -954,7 +954,7 @@ func TestClient_OnInformationReport(t *testing.T) {
 	}
 }
 
-// With an observation queue, a RawHook that blocks holds neither the
+// With the default options, a RawHook that blocks holds neither the
 // reader nor the writer: requests complete while it is held, and the
 // observations are delivered and counted once it is released.
 func TestClient_ObservationQueue(t *testing.T) {
@@ -964,7 +964,6 @@ func TestClient_ObservationQueue(t *testing.T) {
 	var once sync.Once
 	var arm atomic.Bool // the association's own PDUs pass before
 	c := dial(t, m.addr, mms.DialOptions{
-		ObservationQueue: mms.ObservationQueueOptions{Length: 64},
 		RawHook: func(string, []byte) {
 			if !arm.Load() {
 				return
@@ -991,8 +990,63 @@ func TestClient_ObservationQueue(t *testing.T) {
 		}
 	}
 	close(gate)
-	eventually(t, "observations delivered", func() bool { return c.ObservationStats().Delivered >= 8 })
-	if st := c.ObservationStats(); st.Dropped != 0 || st.Exited != 0 || st.Anomalies != 0 {
-		t.Errorf("ObservationStats = %+v, want nothing dropped, exited or anomalous", st)
+	if err := c.FlushObservations(ctx); err != nil {
+		t.Fatalf("FlushObservations: %v", err)
+	}
+	if st := c.ObservationStats(); st.Delivered != 8 || st.Dropped != 0 || st.Exited != 0 || st.Anomalies != 0 {
+		t.Errorf("ObservationStats = %+v, want 8 delivered, nothing dropped, exited or anomalous", st)
+	}
+}
+
+// With the default options a report handler that blocks holds no
+// response; a full report queue loses reports, which ReportStats counts
+// while the handler blocks and the next delivered report announces.
+func TestClient_ReportQueueOverflow(t *testing.T) {
+	m := startModel(t)
+	c := dial(t, m.addr, mms.DialOptions{ReportQueue: mms.ReportQueueOptions{Length: 2}})
+	ctx := timeout(t)
+	gate := make(chan struct{})
+	reports := make(chan *mms.InformationReportIndication, 8)
+	entered := make(chan struct{})
+	var once sync.Once
+	c.OnInformationReport(func(r *mms.InformationReportIndication) {
+		once.Do(func() {
+			close(entered)
+			<-gate
+		})
+		reports <- r
+	})
+	eventually(t, "server connection", func() bool { return len(m.srv.Connections()) == 1 })
+	sc := m.srv.Connections()[0]
+	send := func(v int64) {
+		t.Helper()
+		if err := sc.SendInformationReport(ctx, &mms.InformationReportRequest{Variables: []mms.ObjectName{domName("NewInteger")}, Values: []*mms.Value{mms.NewInteger(v)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(0)
+	<-entered // the handler holds the first report
+	for v := range int64(4) {
+		send(v + 1) // 1 and 2 fill the queue, 3 and 4 are lost
+	}
+	// The responses are read in order with the reports: once the Identify
+	// is answered, the reader has queued or lost every report before it.
+	if _, err := c.Identify(ctx); err != nil {
+		t.Fatalf("Identify while the handler blocks: %v", err)
+	}
+	if st := c.ReportStats(); st.Lost != 2 || st.Queued != 2 || st.Delivered != 0 {
+		t.Errorf("ReportStats = %+v while the handler blocks, want 2 lost, 2 queued", st)
+	}
+	close(gate)
+	for i := range 3 {
+		select {
+		case <-reports:
+		case <-ctx.Done():
+			t.Fatalf("%d reports delivered, want 3; ReportStats = %+v", i, c.ReportStats())
+		}
+	}
+	send(5)
+	if r := <-reports; r.LostBefore != 2 {
+		t.Errorf("LostBefore = %d on the report after the loss, want 2", r.LostBefore)
 	}
 }

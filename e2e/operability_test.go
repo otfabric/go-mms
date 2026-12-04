@@ -248,6 +248,9 @@ func TestServer_Shutdown_InFlight(t *testing.T) {
 	if err := srv.Shutdown(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Shutdown with a stuck handler = %v, want DeadlineExceeded", err)
 	}
+	if n := srv.Abandoned(); n != 1 {
+		t.Errorf("Abandoned = %d, want 1 (the stuck handler)", n)
+	}
 	close(release)
 	if err := <-identified; !errors.Is(err, mms.ErrClosed) {
 		t.Errorf("Identify interrupted by Shutdown = %v, want ErrClosed", err)
