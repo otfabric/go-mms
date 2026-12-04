@@ -62,6 +62,8 @@ Deterministic with gates and `testing/synctest`. With the default options, each 
 
 New for the new behaviour: C5 `TestReportQueue_LossAnnounced`, `TestReportQueue_DropOldestCarriesTheAnnouncement`, `TestReportQueue_ByteBudget`, `TestObservationQueue_ByteBudget`, `TestReportQueue_OverflowLoggedOncePerEpisode`, `TestReportStats_Discarded`, `TestClient_ReportQueueOverflow` (`e2e`, overflow observed while the handler blocks); `TestReportWait_RoomWithinTheWait`; C6 `TestListenAndServe_RepeatedAbandonedBounded`, `TestRepeatedClose_HeldCallbacks_NoPileUp`, `TestRepeatedDialClose_NoGoroutineLeft`; C4 `TestFlushObservations_FromCallback`; `TestFlushObservations`, `TestDefault_NegativeLengthsMeanTheDefault`, `TestReportQueueFull_String`, `TestObservationQueue_ReleaseObservedBeforeClosed`. `TestReportInlineDefault` is removed: the default it pinned is gone.
 
+`TestObservationQueue_LogRecordsKeepClientAttributes` waits until the server has registered the association before it aborts it; it could find none (the release run of 2026-12-04 failed on it).
+
 ---
 
 ## v1.17.0

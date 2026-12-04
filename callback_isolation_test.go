@@ -578,6 +578,7 @@ func TestObservationQueue_LogRecordsKeepClientAttributes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait() // the association is registered
 		if err := srv.Connections()[0].Abort(context.Background()); err != nil {
 			t.Fatalf("server Abort: %v", err)
 		}
