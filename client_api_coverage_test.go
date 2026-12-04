@@ -21,6 +21,7 @@ func unitClient(conn Transport) *Client {
 	return &Client{
 		logger:     slog.New(discardHandler{}),
 		conn:       conn,
+		sendSem:    make(chan struct{}, 1),
 		tracker:    invoke.NewTracker(0),
 		concludeCh: make(chan error, 1),
 		readerDone: make(chan struct{}),
@@ -40,7 +41,7 @@ func TestSendReceiveRaw_AndHooks(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if err := c.sendRaw(ctx, []byte{1, 2, 3}); err != nil {
+	if err := c.sendControl(ctx, []byte{1, 2, 3}); err != nil {
 		t.Fatal(err)
 	}
 

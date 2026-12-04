@@ -258,14 +258,14 @@ func TestClient_SendFailureClosesAssociation(t *testing.T) {
 
 func TestClient_SendAbandonedBeforeWrite(t *testing.T) {
 	clientConn, _ := loopbackPair()
-	c := &Client{conn: clientConn}
-	c.sendMu.Lock()
+	c := &Client{conn: clientConn, sendSem: make(chan struct{}, 1)}
+	c.sendSem <- struct{}{} // another write holds the slot
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	if err := c.send(ctx, []byte{1}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("send = %v", err)
 	}
-	c.sendMu.Unlock()
+	<-c.sendSem
 	// The abandoned write must not reach the transport.
 	time.Sleep(10 * time.Millisecond)
 	select {

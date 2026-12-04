@@ -32,6 +32,18 @@ type DialOptions struct {
 	// This hook operates at the COTP user-data level, not at the MMS PDU
 	// level specifically. It is intended for packet capture and replay
 	// tooling.
+	//
+	// The hook runs synchronously, with no lock of the client held. A
+	// send is reported on the goroutine that wrote it, right after the
+	// write and with a copy of the payload that the hook owns; only PDUs
+	// whose write was attempted are reported. Concurrent requests may
+	// reach the hook in another order than the wire, and the response to
+	// a request may be reported before the request. A receive is reported
+	// on the reader goroutine, which reads nothing else while the hook
+	// runs. The hook may call [Client.Abort] and [Client.Close]; they do
+	// not wait for it. A hook that blocks holds its request (its caller
+	// returns when its context ends), the caller of Close or Abort for
+	// their own PDUs, or the reader and so every response.
 	RawHook func(direction string, raw []byte)
 
 	// Metrics, when non-nil, receives request and connection events (see
@@ -104,9 +116,9 @@ type DialOptions struct {
 // report is delivered: the delivery goroutine takes the queued reports out
 // without delivering them, so that a reader waiting for room reads the
 // Conclude-Response. Close and Abort wait for the delivery goroutine,
-// bounded by their context, except while the handler runs (as without a
-// queue, so that the handler can call them): it then stops after the
-// handler returns.
+// bounded by their context, except for a handler that was running when
+// they were called (as without a queue, so that the handler can call
+// them): the delivery goroutine then stops after the handler returns.
 type ReportQueueOptions struct {
 	// Length is the number of reports the queue holds. Zero or a negative
 	// value means no queue.

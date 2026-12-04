@@ -97,7 +97,7 @@
 // # Concurrency
 //
 // A [Client] is safe for concurrent use from multiple goroutines.
-// Transport writes are serialized (sendMu) so encoded PDUs cannot
+// Transport writes are serialized (a write slot) so encoded PDUs cannot
 // interleave. Concurrent callers may still have multiple confirmed
 // requests outstanding: after a send completes, the caller waits for
 // its response while other goroutines may send. A background reader

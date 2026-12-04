@@ -80,7 +80,7 @@ Or broadcast to all connected clients:
 
 #### Concurrency {#hdr-Concurrency}
 
-A [Client](#type-client) is safe for concurrent use from multiple goroutines. Transport writes are serialized (sendMu) so encoded PDUs cannot interleave. Concurrent callers may still have multiple confirmed requests outstanding: after a send completes, the caller waits for its response while other goroutines may send. A background reader correlates confirmed responses by invoke ID and independently dispatches unconfirmed PDUs (InformationReport) to the registered handler.
+A [Client](#type-client) is safe for concurrent use from multiple goroutines. Transport writes are serialized (a write slot) so encoded PDUs cannot interleave. Concurrent callers may still have multiple confirmed requests outstanding: after a send completes, the caller waits for its response while other goroutines may send. A background reader correlates confirmed responses by invoke ID and independently dispatches unconfirmed PDUs (InformationReport) to the registered handler.
 
 The client never has more confirmed requests outstanding than the negotiated max-services-outstanding-calling ([Client.Negotiated](#func-client-negotiated) MaxOutCalling, ISO 9506-2 clause 8.2). A request made at the limit waits for a response to free a slot, first come first served, bounded by its context; with [MMSOptions.FailFastOutstanding](#func-mmsoptions-failfastoutstanding) it fails with ErrMaxOutstanding instead. Details: LIMITS.md, TIMEOUT\_AND\_CLOSE.md, RACE\_NOTES.md.
 
@@ -784,7 +784,7 @@ The refusal, ISO 9506-2 clause 7.4 and IEC 61850-8-1 clause 8.1.3.5:
 
 The association goes on after a refusal. The error text stays local: it is logged and reported in [SecurityEvent](#type-securityevent), and is not sent.
 
-It runs on the goroutine of the association's [Server.Serve](#func-server-serve): while it runs, that association's next request waits and the other associations go on; [Server.Shutdown](#func-server-shutdown) waits for it, since it waits for the request in progress. ctx is the context of Serve, carrying the association ([ServerConnFromContext](#func-serverconnfromcontext), [InvokeIDFromContext](#func-invokeidfromcontext)); it has no deadline of the library's and ends when Serve's context ends or the association is shut down. A decision that does not let the request start: an error; a panic; a call of runtime.Goexit, which ends the association (ErrCallbackExited); and a nil returned after Shutdown started, after the association was aborted ([ServerConn.Abort](#func-serverconn-abort)) or after ctx ended (ErrDecisionEnded). A decision that blocks grants nothing and holds the association, its MaxAssociations slot and the request until it returns or Shutdown's context ends. It must not call Shutdown itself except in a new goroutine: Shutdown waits for the request.
+It runs on the goroutine of the association's [Server.Serve](#func-server-serve): while it runs, that association's next request waits and the other associations go on; [Server.Shutdown](#func-server-shutdown) waits for it, since it waits for the request in progress, within its context. ctx is the context of Serve, carrying the association ([ServerConnFromContext](#func-serverconnfromcontext), [InvokeIDFromContext](#func-invokeidfromcontext)); it has no deadline of the library's and ends when Serve's context ends, when [Server.Shutdown](#func-server-shutdown) stops waiting for the request (cause ErrServerClosed) and when the association is aborted ([ServerConn.Abort](#func-serverconn-abort), cause ErrServerConnClosed) or ends. A decision that does not let the request start: an error; a panic; a call of runtime.Goexit, which ends the association (ErrCallbackExited); and a nil returned after Shutdown started, after the association was aborted ([ServerConn.Abort](#func-serverconn-abort)) or after ctx ended (ErrDecisionEnded). A decision that blocks grants nothing and holds the association, its MaxAssociations slot and the request until it returns or Shutdown's context ends. It must not call Shutdown itself except in a new goroutine: Shutdown waits for the request.
 
 It must be safe for concurrent use: the associations call it at the same time.
 
@@ -965,15 +965,21 @@ CapturedVariable is a variable a PDU names, with its alternate access.
 ```go
 type Client struct {
 
-	// serializes writes to transport
+	// sendSem serialises writes to the transport (capacity 1). A channel
+	// instead of a mutex so that the wait for it observes a context; no
+	// application code runs while it is held.
 
 	// closed when reader loop exits
 	// why the reader loop exited; guarded by mu
 	// receives the Conclude outcome (nil: Conclude-Response)
 
-	// inReportHandler counts the report callbacks running (the handler
-	// and the interceptor): Close and Abort called then do not wait for
-	// the reader or the delivery goroutine.
+	// readerApp and deliveryApp account the application code that the
+	// reader and the report delivery goroutine run: Close and Abort do not
+	// wait for an operation that was running when they started.
+
+	// logs counts the calls into DialOptions.Logger in flight; appStarted
+	// wakes a Close or Abort that waits for the reader when the reader
+	// starts application code or any goroutine starts logging.
 
 	// reports is the report queue (DialOptions.ReportQueue), nil without
 	// one: the reader sends and closes it, deliverReports drains it and
@@ -1015,7 +1021,7 @@ Abort performs a hard, immediate association abort without the graceful Conclude
 
 After Abort returns, the Client is closed and all pending requests are cancelled with ErrClosed.
 
-The ABRT PDU is sent best-effort and bounded by ctx; the transport is closed even when the send fails or ctx expires. Abort may be called from an [InformationReportHandler](#type-informationreporthandler); it then does not wait for the reader goroutine, which stops when the handler returns.
+The ABRT PDU is sent best-effort and bounded by ctx; the transport is closed even when the send fails or ctx expires. Abort may be called from an [InformationReportHandler](#type-informationreporthandler), the [DialOptions.RawHook](#func-dialoptions-rawhook) or a [Metrics](#type-metrics) method: as [Client.Close](#func-client-close), it does not wait for application code that was running when it was called, and waits for the reader and the delivery goroutine only within ctx.
 
 #### func (Client) Close
 
@@ -1037,7 +1043,9 @@ A Conclude-ErrorPDU makes Close abort the association (ISO 9506-2 24.3) and retu
 
 This is NOT a graceful drain: pending requests are aborted immediately and their callers receive ErrClosed. Confirmed responses that arrive during the shutdown window (after CancelAll but before the reader exits) are discarded as unknown invoke IDs.
 
-Close is idempotent: the first call performs the conclude handshake; subsequent calls return nil. When ctx is done the transport is closed, which also ends the wait for the reader goroutine.
+Close is idempotent: the first call performs the conclude handshake; subsequent calls return nil. When ctx is done the transport is closed and Close stops waiting for the reader and the report delivery goroutine.
+
+Close does not wait for application code that the reader or the delivery goroutine was already running when Close was called (a report handler or interceptor, the receive-side [DialOptions.RawHook](#func-dialoptions-rawhook), a [Metrics](#type-metrics) method): that callback may be the one calling Close, directly or through a goroutine it waits for. Such a callback is abandoned: its goroutine ends when it returns, and nothing it returns changes the closed association. Callbacks that start after Close was called, such as the ConnectionClosed observation, are waited for within ctx.
 
 Called from an [InformationReportHandler](#type-informationreporthandler) without [DialOptions.ReportQueue](#func-dialoptions-reportqueue), Close cannot receive the Conclude-Response (the reader runs the handler): it returns when ctx is done, with that error, after closing the transport. Use [Client.Abort](#func-client-abort) there, or call Close on another goroutine.
 
@@ -1594,6 +1602,18 @@ type DialOptions struct {
 	// This hook operates at the COTP user-data level, not at the MMS PDU
 	// level specifically. It is intended for packet capture and replay
 	// tooling.
+	//
+	// The hook runs synchronously, with no lock of the client held. A
+	// send is reported on the goroutine that wrote it, right after the
+	// write and with a copy of the payload that the hook owns; only PDUs
+	// whose write was attempted are reported. Concurrent requests may
+	// reach the hook in another order than the wire, and the response to
+	// a request may be reported before the request. A receive is reported
+	// on the reader goroutine, which reads nothing else while the hook
+	// runs. The hook may call [Client.Abort] and [Client.Close]; they do
+	// not wait for it. A hook that blocks holds its request (its caller
+	// returns when its context ends), the caller of Close or Abort for
+	// their own PDUs, or the reader and so every response.
 	RawHook func(direction string, raw []byte)
 
 	// Metrics, when non-nil, receives request and connection events (see
@@ -2679,7 +2699,7 @@ type ReportQueueOptions struct {
 
 ReportQueueOptions configures the InformationReport queue of [DialOptions.ReportQueue](#func-dialoptions-reportqueue).
 
-With a queue, the reader goroutine queues each report and goes on reading; one delivery goroutine calls the handler for the queued reports in the order they arrived. A report and a response that arrive close together may then reach the application in the other order. When the peer ends the association, the reports already queued are still delivered. Once [Client.Close](#func-client-close) or [Client.Abort](#func-client-abort) has started, no further report is delivered: the delivery goroutine takes the queued reports out without delivering them, so that a reader waiting for room reads the Conclude-Response. Close and Abort wait for the delivery goroutine, bounded by their context, except while the handler runs (as without a queue, so that the handler can call them): it then stops after the handler returns.
+With a queue, the reader goroutine queues each report and goes on reading; one delivery goroutine calls the handler for the queued reports in the order they arrived. A report and a response that arrive close together may then reach the application in the other order. When the peer ends the association, the reports already queued are still delivered. Once [Client.Close](#func-client-close) or [Client.Abort](#func-client-abort) has started, no further report is delivered: the delivery goroutine takes the queued reports out without delivering them, so that a reader waiting for room reads the Conclude-Response. Close and Abort wait for the delivery goroutine, bounded by their context, except for a handler that was running when they were called (as without a queue, so that the handler can call them): the delivery goroutine then stops after the handler returns.
 
 ### type RequestEvent
 
@@ -2896,6 +2916,12 @@ type Server struct {
 	// maxAssociations is ServerOptions.MaxAssociations resolved (< 0
 	// refuses every association).
 
+	// abandoned counts the waits that Shutdown ended at its context while
+	// application code still ran: a request handler (its association keeps
+	// its MaxAssociations slot until it returns) or a listener Close
+	// waiting for a handshake callback (it keeps its place in the
+	// listener).
+
 }
 ```
 
@@ -3020,7 +3046,9 @@ func (s *Server) Shutdown(ctx context.Context) error
 
 Shutdown stops the server gracefully: it closes the listeners of every running [Server.ListenAndServe](#func-server-listenandserve) (which then return ErrServerClosed), ends every connection that is not associated yet (its Serve returns an error matching ErrServerClosed), lets each association finish the request it is handling, and then aborts it (ACSE ABRT and transport close). MMS has no server-initiated orderly release, so idle associations are aborted right away. Shutdown returns when every [Server.Serve](#func-server-serve) has returned.
 
-If ctx is done before all in-flight requests finish, the remaining associations are aborted immediately and Shutdown returns ctx.Err() without waiting further for Serve to return. After Shutdown, [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) return ErrServerClosed. Shutdown is safe to call more than once.
+If ctx is done before all in-flight requests finish, the remaining associations are aborted immediately and Shutdown returns ctx.Err() without waiting further for Serve to return. The context of a request still running then is cancelled with cause ErrServerClosed, and the server calls no further Variable, provider or Authorizer for it: a multi-variable Write stops before the next variable. Its goroutine returns when the application code returns, and the association keeps its MaxAssociations slot until then.
+
+The listeners are closed without waiting past ctx: a listener whose Close waits for a handshake callback (a connection authorizer or a TLS callback of transport/iso) is left to finish it, and Shutdown returns ctx.Err(). After Shutdown, [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) return ErrServerClosed. Shutdown is safe to call more than once.
 
 ### type ServerConn
 
@@ -3034,6 +3062,9 @@ type ServerConn struct {
 	// ID(): the number of this Serve call
 	// what the Authenticator saw, without the password
 	// Abort was called
+	// endService cancels the context of the association's handlers, with
+	// its cause; set before the association is registered.
+
 	// established is set when the association was accepted; pending is
 	// the request in progress. Both are owned by Serve's goroutine.
 
