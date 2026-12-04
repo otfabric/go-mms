@@ -42,9 +42,12 @@ import (
 //     then calls Enabled and Handle.
 //   - The ConnectionClosed observation is delivered after [Client.Done]
 //     is closed, possibly after Close or Abort returned. It is the last
-//     one: the RawHook observations of the release that Close makes once
-//     the reader has ended (the RLRQ and its RLRE) are dropped and counted
-//     in [ObservationStats.Dropped].
+//     one: the send-side RawHook observation of a PDU whose write started
+//     before the reader ended is delivered before it, also when the
+//     writer queues it after the reader ended; the RawHook observations of
+//     the release that Close makes after the Conclude, once the reader
+//     stopped reading (the RLRQ and its RLRE), are dropped and counted in
+//     [ObservationStats.Dropped].
 //   - A callback that panics is recovered (a panicking log handler is
 //     counted as dropped); one that calls runtime.Goexit ends only the
 //     delivery goroutine, which the client restarts, and is counted in
@@ -112,12 +115,18 @@ func (c *Client) ObservationStats() ObservationStats {
 // own their data; one delivery goroutine runs them in order. mu guards
 // only the queue itself: no application code runs while it is held.
 type obsQueue struct {
-	mu     sync.Mutex
-	items  []func()
-	limit  int
-	final  bool // the reader's last observation was queued; nothing more is
-	wake   chan struct{}
-	logger *slog.Logger // for a callback that panics or exits
+	mu    sync.Mutex
+	items []func()
+	limit int
+	final bool // the reader ended: nothing more is queued but reserved places
+	// writers counts the places reserved by writers before a write
+	// started while the reader ran, not yet filled. closed is the
+	// reader's last observation, delivered when the queue is empty and
+	// writers is zero.
+	writers int
+	closed  func()
+	wake    chan struct{}
+	logger  *slog.Logger // for a callback that panics or exits
 
 	stop      atomic.Bool // drop the rest: Close or Abort stopped waiting
 	delivered atomic.Uint64
@@ -147,14 +156,42 @@ func (q *obsQueue) put(fn func()) bool {
 	return true
 }
 
-// finish queues the reader's last observation, fn (nil for none), beyond
-// the limit, and ends the queue: the delivery goroutine ends when it has
-// delivered what is queued.
-func (q *obsQueue) finish(fn func()) {
+// reserve takes a place for the send-side observation of a PDU whose
+// write starts now; fill gives it. It reports false, taking nothing, when
+// the reader has ended.
+func (q *obsQueue) reserve() bool {
 	q.mu.Lock()
-	if fn != nil {
+	defer q.mu.Unlock()
+	if q.final {
+		return false
+	}
+	q.writers++
+	return true
+}
+
+// fill queues fn in a place taken by reserve, or gives the place up when
+// fn is nil. A full queue drops fn, counted.
+func (q *obsQueue) fill(fn func()) {
+	q.mu.Lock()
+	q.writers--
+	full := fn != nil && len(q.items) >= q.limit
+	if fn != nil && !full {
 		q.items = append(q.items, fn)
 	}
+	q.mu.Unlock()
+	if full {
+		q.dropped.Add(1)
+	}
+	q.signal()
+}
+
+// finish keeps the reader's last observation, fn (nil for none), in a
+// place of its own and ends the queue: the delivery goroutine delivers fn
+// and ends once what is queued is delivered and every reserved place is
+// filled.
+func (q *obsQueue) finish(fn func()) {
+	q.mu.Lock()
+	q.closed = fn
 	q.final = true
 	q.mu.Unlock()
 	q.signal()
@@ -167,8 +204,8 @@ func (q *obsQueue) signal() {
 	}
 }
 
-// next returns the next observation; false when the queue has ended and
-// is empty.
+// next returns the next observation; false when the queue has ended, is
+// empty and has no reserved place left.
 func (q *obsQueue) next() (func(), bool) {
 	for {
 		q.mu.Lock()
@@ -179,11 +216,13 @@ func (q *obsQueue) next() (func(), bool) {
 			q.mu.Unlock()
 			return fn, true
 		}
-		final := q.final
-		q.mu.Unlock()
-		if final {
-			return nil, false
+		if q.final && q.writers == 0 {
+			fn := q.closed
+			q.closed = nil
+			q.mu.Unlock()
+			return fn, fn != nil
 		}
+		q.mu.Unlock()
 		<-q.wake
 	}
 }

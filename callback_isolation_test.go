@@ -9,12 +9,15 @@ import (
 	"log/slog"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/otfabric/go-mms/internal/isostack"
 )
 
 // Callback isolation (otfabric/engineering standards/concurrency.md,
@@ -480,8 +483,14 @@ func TestObservationQueue_FullDropsCounted(t *testing.T) {
 			}
 		}
 		<-g.entered
-		if st := c.ObservationStats(); st.Dropped != 4 {
-			t.Errorf("ObservationStats = %+v, want 4 dropped (6 PDUs, 1 held, 1 queued)", st)
+		synctest.Wait() // every observation is held, queued or dropped
+		c.obs.mu.Lock()
+		queued := len(c.obs.items)
+		c.obs.mu.Unlock()
+		// How many are dropped depends on when the delivery goroutine
+		// took the first observation; the queue holds at most one.
+		if st := c.ObservationStats(); queued > 1 || st.Delivered != 0 || st.Dropped != uint64(5-queued) {
+			t.Errorf("ObservationStats = %+v with %d queued, want 1 held, at most 1 queued, the rest of the 6 PDUs dropped", st, queued)
 		}
 		if err := c.Close(context.Background()); err != nil {
 			t.Errorf("Close = %v", err)
@@ -617,14 +626,17 @@ func TestObservationQueue_ReleaseAfterReaderDropped(t *testing.T) {
 		if _, err := c.Identify(context.Background()); err != nil {
 			t.Fatal(err)
 		}
+		// Close does not wait for an observation it finds running, and
+		// then drops the rest: let the Identify's be delivered first.
+		synctest.Wait()
 		if err := c.Close(context.Background()); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
 		<-c.obs.done
 		_ = waitServe(t, served)
 		st := c.ObservationStats()
-		if st.Dropped != 2 {
-			t.Errorf("Dropped = %d, want 2 (the RLRQ and the RLRE)", st.Dropped)
+		if st.Dropped != 2 || st.Delivered != 4 {
+			t.Errorf("Dropped = %d, Delivered = %d, want 2 (the RLRQ and the RLRE) and 4 (the Identify and the Conclude, each way)", st.Dropped, st.Delivered)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -633,6 +645,165 @@ func TestObservationQueue_ReleaseAfterReaderDropped(t *testing.T) {
 			t.Errorf("RawHook saw %d PDUs, Delivered = %d, want Delivered + 2 (the association)", len(seen), st.Delivered)
 		}
 	})
+}
+
+// lateSendTransport returns from Send, once armed, only after the client's
+// reader has ended its observation queue: the writer is descheduled
+// between its write and its send-side RawHook observation while the peer
+// answers and the association ends.
+type lateSendTransport struct {
+	Transport
+	armed atomic.Bool
+	c     atomic.Pointer[Client]
+}
+
+func (tr *lateSendTransport) Send(ctx context.Context, data []byte) error {
+	err := tr.Transport.Send(ctx, data)
+	if tr.armed.CompareAndSwap(true, false) {
+		q := tr.c.Load().obs
+		for {
+			q.mu.Lock()
+			final := q.final
+			q.mu.Unlock()
+			if final {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return err
+}
+
+// The send-side RawHook observation of a PDU written while the
+// association is open is delivered also when the reader ends the
+// association before the writer queues it: here the Conclude-Response is
+// read and the reader ends before Close queues the observation of its
+// Conclude-Request. Only the release after the reader ended is dropped.
+func TestObservationQueue_SendObservedWhenReaderEndsFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []string
+		srv := identifyServer(t)
+		clientConn, serverConn := loopbackPair()
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(context.Background(), serverConn) }()
+		tr := &lateSendTransport{Transport: clientConn}
+		c, err := NewClient(context.Background(), tr, DialOptions{
+			ObservationQueue: ObservationQueueOptions{Length: 16},
+			RawHook: func(d string, _ []byte) {
+				mu.Lock()
+				seen = append(seen, d)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		tr.c.Store(c)
+		tr.armed.Store(true) // the next write is the Conclude-Request
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		<-c.obs.done
+		_ = waitServe(t, served)
+		st := c.ObservationStats()
+		if st.Dropped != 2 || st.Delivered != 2 {
+			t.Errorf("Dropped = %d, Delivered = %d, want 2 (the RLRQ and the RLRE) and 2 (the Conclude-Request and its response)", st.Dropped, st.Delivered)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		want := []string{RawHookSend, RawHookRecv, RawHookSend, RawHookRecv} // the association, then the Conclude
+		if !slices.Equal(seen, want) && !slices.Equal(seen, []string{RawHookSend, RawHookRecv, RawHookRecv, RawHookSend}) {
+			t.Errorf("RawHook saw %v, want the association and both PDUs of the Conclude", seen)
+		}
+	})
+}
+
+// A PDU of the release is not observed with a queue, also when the reader
+// has not yet ended the queue when it is written: Close makes the release
+// once the reader stopped reading, which may be before the reader's last
+// observation is queued.
+func TestObservationQueue_ReleaseWriteDroppedWhileQueueRuns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sends atomic.Int32
+		c, served := obsDial(t, identifyServer(t), 16, DialOptions{RawHook: func(d string, _ []byte) {
+			if d == RawHookSend {
+				sends.Add(1)
+			}
+		}})
+		synctest.Wait()
+		before, n := c.ObservationStats(), sends.Load()
+		if err := c.sendReleaseControl(context.Background(), isostack.EncodeAbort()); err != nil {
+			t.Fatalf("sendReleaseControl: %v", err)
+		}
+		synctest.Wait()
+		st := c.ObservationStats()
+		if st.Dropped != before.Dropped+1 || st.Delivered != before.Delivered || sends.Load() != n {
+			t.Errorf("ObservationStats = %+v after %+v, want the release write dropped, not delivered", st, before)
+		}
+		_ = c.Abort(context.Background())
+		<-c.obs.done
+		_ = waitServe(t, served)
+	})
+}
+
+// goexitSendTransport calls runtime.Goexit in Send once armed, after
+// writing nothing.
+type goexitSendTransport struct {
+	Transport
+	armed atomic.Bool
+}
+
+func (tr *goexitSendTransport) Send(ctx context.Context, data []byte) error {
+	if tr.armed.CompareAndSwap(true, false) {
+		runtime.Goexit()
+	}
+	return tr.Transport.Send(ctx, data)
+}
+
+// A transport whose Send does not return gives up the place reserved for
+// the send-side observation: the delivery goroutine ends once the reader
+// has ended, on the writer of a request and on the goroutine of Abort.
+func TestObservationQueue_SendGoexitGivesUpItsPlace(t *testing.T) {
+	for _, via := range []string{"request", "Abort"} {
+		t.Run(via, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := identifyServer(t)
+				clientConn, serverConn := loopbackPair()
+				served := make(chan error, 1)
+				go func() { served <- srv.Serve(context.Background(), serverConn) }()
+				tr := &goexitSendTransport{Transport: clientConn}
+				c, err := NewClient(context.Background(), tr, DialOptions{
+					ObservationQueue: ObservationQueueOptions{Length: 16},
+					RawHook:          func(string, []byte) {},
+				})
+				if err != nil {
+					t.Fatalf("NewClient: %v", err)
+				}
+				tr.armed.Store(true)
+				if via == "request" {
+					// The writer's Goexit ends the association.
+					if _, err := c.Identify(context.Background()); !errors.Is(err, ErrClosed) {
+						t.Fatalf("Identify = %v, want ErrClosed", err)
+					}
+				} else {
+					exited := make(chan struct{})
+					go func() {
+						defer close(exited)
+						_ = c.Abort(context.Background())
+					}()
+					<-exited
+					_ = clientConn.Close()
+				}
+				<-c.obs.done
+				if st := c.ObservationStats(); st.Delivered != 0 || st.Dropped != 0 {
+					t.Errorf("Delivered = %d, Dropped = %d, want 0 and 0", st.Delivered, st.Dropped)
+				}
+				_ = c.Abort(context.Background())
+				_ = waitServe(t, served)
+			})
+		})
+	}
 }
 
 // --- Server ---

@@ -217,7 +217,7 @@ func (c *Client) release(ctx context.Context) error {
 	stop := context.AfterFunc(rctx, func() { _ = c.conn.Close() })
 	defer stop()
 
-	err := c.sendControl(rctx, isostack.EncodeReleaseRequest())
+	err := c.sendReleaseControl(rctx, isostack.EncodeReleaseRequest())
 	if err == nil {
 		var data []byte
 		if data, err = c.receiveRaw(rctx); err == nil {
@@ -232,7 +232,7 @@ func (c *Client) release(ctx context.Context) error {
 				return nil
 			}
 			c.logger.Warn("mms: invalid release response; aborting", "error", err)
-			_ = c.sendControl(rctx, isostack.EncodeAbort())
+			_ = c.sendReleaseControl(rctx, isostack.EncodeAbort())
 			return nil
 		}
 	}
