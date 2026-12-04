@@ -23,20 +23,31 @@ import (
 const defaultHandshakeTimeout = 10 * time.Second
 
 // maxPendingHandshakes limits the connections in their TLS and COTP
-// handshakes; maxPendingPerPeer those of one peer IP address. A
-// connection beyond either is closed when it is accepted. Handshaken
-// connections waiting for Accept do not count: maxAdmitted limits them,
-// and one beyond it is closed after its handshake.
+// handshakes; maxPendingPerPeer those of one peer (an IPv4 address or an
+// IPv6 /64, see peerPrefix), lingering goroutines included. A connection
+// beyond either is closed when it is accepted. Handshaken connections
+// waiting for Accept do not count: maxAdmitted limits them, and one beyond
+// it is closed after its handshake. maxLingering limits the handshake
+// goroutines still running after their opening ended at its deadline or
+// at Close; while all are taken, an opening that reaches its deadline
+// keeps its handshake place until its goroutine returns.
 const (
 	maxPendingHandshakes = 64
 	maxPendingPerPeer    = 8
 	maxAdmitted          = 64
+	maxLingering         = 64
 )
+
+// ipv6PeerBits is the prefix length that groups IPv6 peers: unicast
+// interface identifiers are 64 bits long (RFC 4291 section 2.5.1), so a
+// host, and every address it can take, lies in one /64.
+const ipv6PeerBits = 64
 
 // ListenerStats counts the connections of a [Listener]. Since v1.15.0.
 type ListenerStats struct {
 	// Handshaking is the number of connections in their TLS and COTP
-	// handshakes now, at most 64 (8 per peer IP address).
+	// handshakes now, at most 64 (8 per peer: an IPv4 address or an IPv6
+	// /64).
 	Handshaking int
 	// Admitted is the number of handshaken connections waiting for
 	// Accept now, at most 64.
@@ -45,11 +56,24 @@ type ListenerStats struct {
 	// because 64 connections were handshaking.
 	RefusedCapacity uint64
 	// RefusedPeer counts connections closed when they were accepted
-	// because 8 connections from the same IP address were handshaking.
+	// because 8 connections from the same peer (an IPv4 address or an
+	// IPv6 /64) were handshaking or lingering.
 	RefusedPeer uint64
 	// RefusedAdmitted counts handshaken connections closed because 64
 	// connections were waiting for Accept.
 	RefusedAdmitted uint64
+	// TimedOut counts connections whose opening (TLS handshake, COTP
+	// handshake and connection authorizer) had not ended at the handshake
+	// deadline: the connection was closed and its handshake place given
+	// back then, whether or not a callback was still running. Since
+	// v1.16.0.
+	TimedOut uint64
+	// Lingering is the number of handshake goroutines still running now
+	// after their opening ended at its deadline or at [Listener.Close],
+	// for example inside a connection authorizer or a tls.Config callback
+	// that has not returned; at most 64. Each keeps its peer's share until
+	// it returns. Since v1.16.0.
+	Lingering int
 }
 
 // Listener accepts TCP connections, performs the TP0 handshake for each,
@@ -58,33 +82,46 @@ type ListenerStats struct {
 // Handshakes run concurrently in the background, bounded by
 // [WithHandshakeTimeout], so a peer that connects and stays silent never
 // blocks other connections. At most 64 connections handshake at a time,
-// at most 8 of them from one IP address; a connection beyond either is
+// at most 8 of them from one peer: an IPv4 address, or an IPv6 /64, which
+// holds every address one host can take. A connection beyond either is
 // closed as soon as it is accepted, and the listener goes on accepting.
 // Handshaken connections wait for Accept outside these places, at most
 // 64; one beyond is closed. [Listener.Stats] counts both.
+//
+// A connection holds its handshake place for at most the handshake
+// deadline, application code included: at the deadline the listener
+// closes a connection whose opening has not ended and gives its place
+// back, even while a connection authorizer or a tls.Config callback is
+// still running on it; what the callback returns later is discarded. Its
+// goroutine lingers until the callback returns, counted in
+// [ListenerStats.Lingering], and keeps its peer's share. At most 64
+// goroutines linger; while all are taken, a further opening that reaches
+// its deadline keeps its place until its goroutine returns, so goroutines
+// stay bounded.
 //
 // Listener implements [mms.TransportListener].
 type Listener struct {
 	ln   net.Listener
 	opts Options
 
-	start    sync.Once
-	ready    chan mms.Transport // handshaken transports, handed to Accept
-	pending  chan struct{}      // semaphore of in-flight handshakes
-	admitted chan struct{}      // semaphore of handshaken transports waiting for Accept
+	start     sync.Once
+	ready     chan mms.Transport // handshaken transports, handed to Accept
+	pending   chan struct{}      // semaphore of in-flight handshakes
+	admitted  chan struct{}      // semaphore of handshaken transports waiting for Accept
+	lingering chan struct{}      // semaphore of handshake goroutines running after their opening expired
 
-	peerMu sync.Mutex
-	peers  map[netip.Addr]int // in-flight handshakes per peer IP address
+	peerMu sync.Mutex           // taken after a slot's mu, never before
+	peers  map[netip.Prefix]int // handshaking and lingering connections per peer
 
-	refusedCapacity, refusedPeer, refusedAdmitted atomic.Uint64
-	done                                          chan struct{} // closed when the accept loop stops
-	err                                           error         // why the accept loop stopped; set before done is closed
-	closeOnce                                     sync.Once
-	closed                                        chan struct{}
+	refusedCapacity, refusedPeer, refusedAdmitted, timedOut atomic.Uint64
+	done                                                    chan struct{} // closed when the accept loop stops
+	err                                                     error         // why the accept loop stopped; set before done is closed
+	closeOnce                                               sync.Once
+	closed                                                  chan struct{}
 
 	mu         sync.Mutex
 	started    bool           // the accept loop was started
-	handshakes sync.WaitGroup // handshake goroutines; Add from the accept loop or a running handshake
+	handshakes sync.WaitGroup // what Close waits for: the accept loop's handshakes until they expire, their watchers; Add from the accept loop or a running handshake
 }
 
 // Listen creates a new [Listener] bound to the given TCP address.
@@ -102,14 +139,15 @@ func Listen(addr string, opts ...Option) (*Listener, error) {
 // for testing, custom bind logic, or fault injection).
 func NewListener(ln net.Listener, opts ...Option) *Listener {
 	return &Listener{
-		ln:       ln,
-		opts:     applyOptions(opts),
-		ready:    make(chan mms.Transport),
-		pending:  make(chan struct{}, maxPendingHandshakes),
-		admitted: make(chan struct{}, maxAdmitted),
-		peers:    make(map[netip.Addr]int),
-		done:     make(chan struct{}),
-		closed:   make(chan struct{}),
+		ln:        ln,
+		opts:      applyOptions(opts),
+		ready:     make(chan mms.Transport),
+		pending:   make(chan struct{}, maxPendingHandshakes),
+		admitted:  make(chan struct{}, maxAdmitted),
+		lingering: make(chan struct{}, maxLingering),
+		peers:     make(map[netip.Prefix]int),
+		done:      make(chan struct{}),
+		closed:    make(chan struct{}),
 	}
 }
 
@@ -161,48 +199,46 @@ func (l *Listener) acceptLoop() {
 		tempDelay = 0
 		// At capacity the connection is closed at once: the loop never
 		// waits for a handshake to end.
-		release, ok := l.reserve(conn)
+		s, ok := l.reserve(conn)
 		if !ok {
 			_ = conn.Close()
 			continue
 		}
-		l.handshakes.Go(func() { l.handshake(conn, release) })
+		go l.handshake(conn, s)
 	}
 }
 
-// reserve takes a handshake place for conn, and one of its peer IP
-// address when it has one. It reports false, counted, when either is
-// taken up; release gives them back once.
-func (l *Listener) reserve(conn net.Conn) (release func(), ok bool) {
-	peer, hasPeer := peerAddr(conn.RemoteAddr())
-	if hasPeer {
+// reserve takes a handshake place for conn, and a share of its peer when
+// it has one, and makes Close wait for its goroutine. It reports false,
+// counted, when either is taken up.
+func (l *Listener) reserve(conn net.Conn) (*slot, bool) {
+	s := &slot{l: l, done: make(chan struct{}), expired: make(chan struct{})}
+	s.peer, s.hasPeer = peerPrefix(conn.RemoteAddr())
+	if s.hasPeer {
 		l.peerMu.Lock()
-		if l.peers[peer] >= maxPendingPerPeer {
+		if l.peers[s.peer] >= maxPendingPerPeer {
 			l.peerMu.Unlock()
 			l.refusedPeer.Add(1)
 			return nil, false
 		}
-		l.peers[peer]++
+		l.peers[s.peer]++
 		l.peerMu.Unlock()
 	}
 	select {
 	case l.pending <- struct{}{}:
 	default:
-		if hasPeer {
-			l.unpeer(peer)
+		if s.hasPeer {
+			l.unpeer(s.peer)
 		}
 		l.refusedCapacity.Add(1)
 		return nil, false
 	}
-	return sync.OnceFunc(func() {
-		<-l.pending
-		if hasPeer {
-			l.unpeer(peer)
-		}
-	}), true
+	s.place, s.share, s.waited = true, s.hasPeer, true
+	l.handshakes.Add(1)
+	return s, true
 }
 
-func (l *Listener) unpeer(peer netip.Addr) {
+func (l *Listener) unpeer(peer netip.Prefix) {
 	l.peerMu.Lock()
 	defer l.peerMu.Unlock()
 	if l.peers[peer]--; l.peers[peer] == 0 {
@@ -210,14 +246,150 @@ func (l *Listener) unpeer(peer netip.Addr) {
 	}
 }
 
-// peerAddr is the IP address of a TCP peer; other addresses have none.
-func peerAddr(a net.Addr) (netip.Addr, bool) {
+// peerPrefix is the peer of a TCP address whose share of the handshake
+// places it takes: an IPv4 address (IPv4-mapped IPv6 included) on its
+// own, an IPv6 address by its /64. Other addresses have none.
+func peerPrefix(a net.Addr) (netip.Prefix, bool) {
 	ta, ok := a.(*net.TCPAddr)
 	if !ok {
-		return netip.Addr{}, false
+		return netip.Prefix{}, false
 	}
 	ip, ok := netip.AddrFromSlice(ta.IP)
-	return ip.Unmap(), ok
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	ip = ip.Unmap()
+	bits := ip.BitLen()
+	if ip.Is6() {
+		bits = ipv6PeerBits
+	}
+	p, _ := ip.Prefix(bits) // bits is never above ip.BitLen()
+	return p, true
+}
+
+// A slot is what one accepted connection holds of the listener: a
+// handshake place while it opens, its peer's share until its goroutine
+// returns, and Close's wait for that goroutine until its opening expires.
+// Its methods take mu, then the listener's peerMu; they run no
+// application code.
+type slot struct {
+	l       *Listener
+	peer    netip.Prefix
+	hasPeer bool
+	done    chan struct{} // closed when the goroutine has returned
+	expired chan struct{} // closed when the opening has expired
+
+	mu        sync.Mutex // guards the fields below
+	state     slotState
+	place     bool // holds a handshake place
+	share     bool // holds a share of its peer
+	lingering bool // holds a lingering place
+	waited    bool // counted in the listener's handshakes
+}
+
+type slotState int
+
+const (
+	slotOpening slotState = iota // TLS, COTP and the connection authorizer
+	slotOpened                   // the goroutine ended the opening
+	slotExpired                  // the deadline or Close ended the opening
+)
+
+// end ends the opening on the connection's goroutine. False: it has
+// expired, or its deadline or Close has come (ctx is done) and end waits
+// until the watcher, which runs no application code, has expired it.
+func (s *slot) end(ctx context.Context) bool {
+	s.mu.Lock()
+	if s.state == slotOpening && ctx.Err() == nil {
+		s.state = slotOpened
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
+	<-s.expired
+	return false
+}
+
+// expire ends the opening at its deadline or at Close if it has not
+// ended. It reports whether it did, and whether the slot keeps its
+// handshake place because no lingering place was free; at Close the
+// place is always given back.
+func (s *slot) expire(timedOut bool) (expired, held bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != slotOpening {
+		return false, false
+	}
+	s.state = slotExpired
+	close(s.expired)
+	if timedOut {
+		s.l.timedOut.Add(1)
+	}
+	select {
+	case s.l.lingering <- struct{}{}:
+		s.lingering = true
+	default:
+		if !s.l.isClosed() {
+			return true, true
+		}
+	}
+	s.abandonLocked()
+	return true, false
+}
+
+// openingDone gives the handshake place and the peer's share back once
+// the opening has ended.
+func (s *slot) openingDone() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.releasePlaceLocked()
+	s.releaseShareLocked()
+}
+
+// abandon gives back the handshake place of an expired slot whose
+// goroutine still runs, and ends Close's wait for it.
+func (s *slot) abandon() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.abandonLocked()
+}
+
+func (s *slot) abandonLocked() {
+	s.releasePlaceLocked()
+	if s.waited {
+		s.waited = false
+		s.l.handshakes.Done()
+	}
+}
+
+func (s *slot) releasePlaceLocked() {
+	if s.place {
+		s.place = false
+		<-s.l.pending
+	}
+}
+
+func (s *slot) releaseShareLocked() {
+	if s.share {
+		s.share = false
+		s.l.unpeer(s.peer)
+	}
+}
+
+// exit gives back what the slot still holds when its goroutine returns.
+func (s *slot) exit() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == slotOpening {
+		s.state = slotOpened // a panic or runtime.Goexit ended the opening
+	}
+	if s.lingering {
+		s.lingering = false
+		<-s.l.lingering
+	}
+	s.releaseShareLocked()
+	close(s.done)
+	s.abandonLocked()
 }
 
 // Stats returns the counters of the listener. Since v1.15.0.
@@ -228,6 +400,8 @@ func (l *Listener) Stats() ListenerStats {
 		RefusedCapacity: l.refusedCapacity.Load(),
 		RefusedPeer:     l.refusedPeer.Load(),
 		RefusedAdmitted: l.refusedAdmitted.Load(),
+		TimedOut:        l.timedOut.Load(),
+		Lingering:       len(l.lingering),
 	}
 }
 
@@ -242,8 +416,8 @@ func isTemporary(err error) bool {
 // return normally is logged at Error level with its stack, and conn is
 // closed; the listener goes on. One that calls runtime.Goexit ends this
 // goroutine: conn is closed too, and the handshake place given back.
-func (l *Listener) handshake(conn net.Conn, release func()) {
-	defer release()
+func (l *Listener) handshake(conn net.Conn, s *slot) {
+	defer s.exit()
 	returned := false
 	defer func() {
 		if r := recover(); r != nil {
@@ -264,14 +438,13 @@ func (l *Listener) handshake(conn net.Conn, release func()) {
 			l.observe(SecurityEvent{Kind: CallbackExited, RemoteAddr: conn.RemoteAddr(), Err: errCallbackExited})
 		}
 	}()
-	l.handshakeServe(conn, release)
+	l.handshakeServe(conn, s)
 	returned = true
 }
 
 // handshakeServe hands conn to Accept once it is handshaken; it gives
-// back the handshake place (release) when the handshake has ended.
-func (l *Listener) handshakeServe(conn net.Conn, release func()) {
-
+// back the handshake place when the opening has ended.
+func (l *Listener) handshakeServe(conn net.Conn, s *slot) {
 	timeout := l.opts.handshakeTimeout
 	if timeout == 0 {
 		timeout = defaultHandshakeTimeout
@@ -288,33 +461,25 @@ func (l *Listener) handshakeServe(conn net.Conn, release func()) {
 		_ = conn.SetDeadline(time.Unix(1, 0))
 	})
 	defer stop()
-	l.handshakes.Go(func() {
-		select {
-		case <-l.closed:
-			cancel()
-		case <-ctx.Done():
-		}
-	})
+	l.handshakes.Go(func() { l.watch(ctx, cancel, conn, s) })
 
 	tr, refused, err := l.handshakeConn(ctx, conn)
-	if err != nil {
-		if refused != nil {
-			l.observe(SecurityEvent{Kind: ConnectionRefused, RemoteAddr: conn.RemoteAddr(), Err: refused})
-		} else {
-			l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: err})
-		}
-		return
-	}
-	if !stop() {
-		// The deadline fired after the handshake completed.
+	if err == nil && (!stop() || !s.end(ctx)) {
+		// The deadline or Close came after the handshake completed.
 		_ = tr.Close()
-		l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: context.DeadlineExceeded})
+		err = ctx.Err()
+	}
+	if err != nil {
+		// The report is part of the opening: the deadline bounds a
+		// WithSecurityEvents that does not return.
+		l.observeFailure(conn, refused, err)
+		s.end(ctx)
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
 
 	// Waiting for Accept holds an admitted place, not a handshake place.
-	release()
+	s.openingDone()
 	select {
 	case l.admitted <- struct{}{}:
 	default:
@@ -328,6 +493,41 @@ func (l *Listener) handshakeServe(conn net.Conn, release func()) {
 	case <-l.closed:
 		_ = tr.Close()
 	}
+}
+
+// watch ends the opening of s at its deadline or at Close if it has not
+// ended: it closes conn, so the peer learns at once, and gives the
+// handshake place back even while application code still runs on the
+// connection's goroutine. Without a free lingering place it keeps the
+// handshake place until that goroutine returns or the listener is closed.
+func (l *Listener) watch(ctx context.Context, cancel context.CancelFunc, conn net.Conn, s *slot) {
+	select {
+	case <-l.closed:
+		cancel()
+	case <-ctx.Done():
+	}
+	expired, held := s.expire(errors.Is(ctx.Err(), context.DeadlineExceeded))
+	if !expired {
+		return
+	}
+	_ = conn.Close()
+	if !held {
+		return
+	}
+	select {
+	case <-s.done:
+	case <-l.closed:
+		s.abandon()
+	}
+}
+
+// observeFailure reports an opening that did not hand conn to Accept.
+func (l *Listener) observeFailure(conn net.Conn, refused, err error) {
+	if refused != nil {
+		l.observe(SecurityEvent{Kind: ConnectionRefused, RemoteAddr: conn.RemoteAddr(), Err: refused})
+		return
+	}
+	l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: err})
 }
 
 // handshakeConn runs the handshakes of conn. refused is the connection
@@ -374,8 +574,12 @@ func (l *Listener) logWarn(msg string, conn net.Conn, err error) {
 
 // Close closes the underlying TCP listener and any connection still
 // handshaking or waiting for Accept, and returns when the goroutines of
-// the listener have stopped. A blocked [Listener.Accept] returns an
-// error. Close is idempotent.
+// the listener have stopped, except handshake goroutines whose opening
+// had not ended: Close ends their opening as the deadline does and does
+// not wait for application code still running on them (a connection
+// authorizer, a tls.Config callback); [ListenerStats.Lingering] counts
+// them until they return. A blocked [Listener.Accept] returns an error.
+// Close is idempotent.
 func (l *Listener) Close() error {
 	err := net.ErrClosed
 	l.closeOnce.Do(func() {
@@ -386,7 +590,7 @@ func (l *Listener) Close() error {
 		l.mu.Unlock()
 		if started {
 			// The accept loop stops on the closed listener; after it,
-			// no handshake starts.
+			// no handshake starts. Each running opening expires.
 			<-l.done
 		}
 		l.handshakes.Wait()

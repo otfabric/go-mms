@@ -201,11 +201,15 @@ func WithDialer(dial func(ctx context.Context, network, addr string) (net.Conn, 
 }
 
 // WithHandshakeTimeout bounds the TLS and COTP handshakes of each
-// connection accepted by a [Listener]; a peer that does not complete them
-// in time is disconnected. Zero means 10s; a negative value disables the
-// limit. Handshakes run concurrently, so a slow peer never delays other
-// connections. For clients, bound the handshake with the context passed
-// to [DialTCP] or [Dial].
+// connection accepted by a [Listener], the connection authorizer and the
+// tls.Config callbacks included; a peer that does not complete them in
+// time is disconnected, and the connection's handshake place is given
+// back at the deadline even while a callback still runs (see [Listener]).
+// Zero means 10s; a negative value disables the limit, and with it the
+// bound on how long a connection holds its place. Handshakes run
+// concurrently, so a slow peer never delays other connections. For
+// clients, bound the handshake with the context passed to [DialTCP] or
+// [Dial].
 func WithHandshakeTimeout(d time.Duration) Option {
 	return func(o *Options) {
 		o.handshakeTimeout = d

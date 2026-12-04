@@ -13,10 +13,12 @@ import (
 	"github.com/otfabric/go-mms/transport/iso"
 )
 
-// C11 (go-mms MMS-2, policy 1.8): Server.Shutdown returns at its context
-// while a connection authorizer of the listener is held, although the
-// listener's Close waits for its handshake goroutine. When the authorizer
-// returns, its late accept is refused, ListenAndServe returns and no
+// C11 (go-mms MMS-2, policy 1.8): Server.Shutdown returns while a
+// connection authorizer of the listener is held: since v1.16.0 the
+// listener's Close does not wait for a handshake goroutine whose opening
+// had not ended, so Shutdown returns nil before its context ends,
+// ListenAndServe returns and the connection is closed, all before the
+// authorizer returns. When it returns, its late accept is discarded and no
 // goroutine remains (goleak in TestMain).
 func TestServerShutdown_ConnectionAuthorizerHeld(t *testing.T) {
 	entered := make(chan struct{})
@@ -46,24 +48,26 @@ func TestServerShutdown_ConnectionAuthorizerHeld(t *testing.T) {
 	}()
 	<-entered
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	returned := make(chan error, 1)
 	go func() { returned <- srv.Shutdown(ctx) }()
 	select {
 	case err := <-returned:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Shutdown = %v, want DeadlineExceeded", err)
+		if err != nil {
+			t.Errorf("Shutdown = %v, want nil", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("Shutdown did not return after its context ended while the connection authorizer was held")
+		t.Fatal("Shutdown did not return while the connection authorizer was held")
 	}
-
-	close(release)
 	if err := <-served; !errors.Is(err, mms.ErrServerClosed) {
 		t.Errorf("ListenAndServe = %v, want ErrServerClosed", err)
 	}
 	if err := <-dialed; err == nil {
-		t.Error("the late accept of the authorizer was not refused")
+		t.Error("the connection opened although its authorizer had not returned")
 	}
+	if n := ln.Stats().Lingering; n != 1 {
+		t.Errorf("Lingering = %d, want the held authorizer's goroutine", n)
+	}
+	close(release)
 }

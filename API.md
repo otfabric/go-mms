@@ -935,8 +935,12 @@ var ErrDecisionEnded error
 - `WithDialer` replaces the TCP dial function (default: zero `net.Dialer`'s
   `DialContext`) for proxies, socket options or fault injection. Ignored by `Listen`.
 - `WithHandshakeTimeout` bounds the TLS and COTP handshakes of each accepted
-  connection; 0 → 10s, negative disables. The `Listener` handshakes up to 64
-  connections concurrently in the background, so a silent peer never blocks `Accept`.
+  connection, application code included; 0 → 10s, negative disables. The `Listener`
+  handshakes up to 64 connections concurrently in the background, 8 per peer (an IPv4
+  address or an IPv6 /64), so a silent peer never blocks `Accept`. At the deadline a
+  connection is closed and its handshake place given back even while a connection
+  authorizer or `tls.Config` callback still runs (`ListenerStats.TimedOut`,
+  `ListenerStats.Lingering`).
   For clients, bound the handshake with the `ctx` of `Dial`/`DialTCP`.
 - `WithConnectionAuthorizer` asks `f` for each accepted connection after the TLS
   handshake and the listener's class 0 and called-selector checks, before the CC is

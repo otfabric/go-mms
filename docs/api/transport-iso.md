@@ -149,21 +149,25 @@ type Listener struct {
 	// handshaken transports, handed to Accept
 	// semaphore of in-flight handshakes
 	// semaphore of handshaken transports waiting for Accept
+	// semaphore of handshake goroutines running after their opening expired
 
-	// in-flight handshakes per peer IP address
+	// taken after a slot's mu, never before
+	// handshaking and lingering connections per peer
 
 	// closed when the accept loop stops
 	// why the accept loop stopped; set before done is closed
 
 	// the accept loop was started
-	// handshake goroutines; Add from the accept loop or a running handshake
+	// what Close waits for: the accept loop's handshakes until they expire, their watchers; Add from the accept loop or a running handshake
 
 }
 ```
 
 Listener accepts TCP connections, performs the TP0 handshake for each, and returns [mms.Transport](https://pkg.go.dev/github.com/otfabric/go-mms#Transport) instances ready for MMS server use.
 
-Handshakes run concurrently in the background, bounded by [WithHandshakeTimeout](#func-withhandshaketimeout), so a peer that connects and stays silent never blocks other connections. At most 64 connections handshake at a time, at most 8 of them from one IP address; a connection beyond either is closed as soon as it is accepted, and the listener goes on accepting. Handshaken connections wait for Accept outside these places, at most 64; one beyond is closed. [Listener.Stats](#func-listener-stats) counts both.
+Handshakes run concurrently in the background, bounded by [WithHandshakeTimeout](#func-withhandshaketimeout), so a peer that connects and stays silent never blocks other connections. At most 64 connections handshake at a time, at most 8 of them from one peer: an IPv4 address, or an IPv6 /64, which holds every address one host can take. A connection beyond either is closed as soon as it is accepted, and the listener goes on accepting. Handshaken connections wait for Accept outside these places, at most 64; one beyond is closed. [Listener.Stats](#func-listener-stats) counts both.
+
+A connection holds its handshake place for at most the handshake deadline, application code included: at the deadline the listener closes a connection whose opening has not ended and gives its place back, even while a connection authorizer or a tls.Config callback is still running on it; what the callback returns later is discarded. Its goroutine lingers until the callback returns, counted in [ListenerStats.Lingering](#func-listenerstats-lingering), and keeps its peer's share. At most 64 goroutines linger; while all are taken, a further opening that reaches its deadline keeps its place until its goroutine returns, so goroutines stay bounded.
 
 Listener implements [mms.TransportListener](https://pkg.go.dev/github.com/otfabric/go-mms#TransportListener).
 
@@ -209,7 +213,7 @@ Addr returns the listener's network address.
 func (l *Listener) Close() error
 ```
 
-Close closes the underlying TCP listener and any connection still handshaking or waiting for Accept, and returns when the goroutines of the listener have stopped. A blocked [Listener.Accept](#func-listener-accept) returns an error. Close is idempotent.
+Close closes the underlying TCP listener and any connection still handshaking or waiting for Accept, and returns when the goroutines of the listener have stopped, except handshake goroutines whose opening had not ended: Close ends their opening as the deadline does and does not wait for application code still running on them (a connection authorizer, a tls.Config callback); [ListenerStats.Lingering](#func-listenerstats-lingering) counts them until they return. A blocked [Listener.Accept](#func-listener-accept) returns an error. Close is idempotent.
 
 #### func (Listener) Stats
 
@@ -224,7 +228,8 @@ Stats returns the counters of the listener. Since v1.15.0.
 ```go
 type ListenerStats struct {
 	// Handshaking is the number of connections in their TLS and COTP
-	// handshakes now, at most 64 (8 per peer IP address).
+	// handshakes now, at most 64 (8 per peer: an IPv4 address or an IPv6
+	// /64).
 	Handshaking int
 	// Admitted is the number of handshaken connections waiting for
 	// Accept now, at most 64.
@@ -233,11 +238,24 @@ type ListenerStats struct {
 	// because 64 connections were handshaking.
 	RefusedCapacity uint64
 	// RefusedPeer counts connections closed when they were accepted
-	// because 8 connections from the same IP address were handshaking.
+	// because 8 connections from the same peer (an IPv4 address or an
+	// IPv6 /64) were handshaking or lingering.
 	RefusedPeer uint64
 	// RefusedAdmitted counts handshaken connections closed because 64
 	// connections were waiting for Accept.
 	RefusedAdmitted uint64
+	// TimedOut counts connections whose opening (TLS handshake, COTP
+	// handshake and connection authorizer) had not ended at the handshake
+	// deadline: the connection was closed and its handshake place given
+	// back then, whether or not a callback was still running. Since
+	// v1.16.0.
+	TimedOut uint64
+	// Lingering is the number of handshake goroutines still running now
+	// after their opening ended at its deadline or at [Listener.Close],
+	// for example inside a connection authorizer or a tls.Config callback
+	// that has not returned; at most 64. Each keeps its peer's share until
+	// it returns. Since v1.16.0.
+	Lingering int
 }
 ```
 
@@ -289,7 +307,7 @@ func WithConnectionAuthorizer(f func(ctx context.Context, req ConnectionRequest)
 
 WithConnectionAuthorizer makes a [Listener](#type-listener) ask f before it completes the COTP handshake of a connection it accepted: after the TLS handshake and the checks of X.224 class 0 and [WithCalledTSelector](#func-withcalledtselector), before the Connection Confirm is written and before the MMS association is attempted. A nil error accepts; any other error refuses: the listener answers the Connection Request with a Disconnect Request, reason 0 (reason not specified, X.224 clause 13.5.3), and closes the connection. The error text stays local. It is supplemental to the checks of the transport and TLS ([WithTLSConfig](#func-withtlsconfig)) and can only refuse what they allow; it grants the connection, for its life. To end a connection it granted, the application ends its association ([mms.ServerConn.Abort](https://pkg.go.dev/github.com/otfabric/go-mms#ServerConn.Abort)).
 
-It runs on the connection's handshake goroutine: no other connection waits for it, and the connection holds one of the listener's 64 handshake places while it runs. ctx carries the handshake deadline ([WithHandshakeTimeout](#func-withhandshaketimeout)) and ends when the listener is closed. A decision that does not let the connection through: an error; a panic (logged with its stack); a call of runtime.Goexit, after which the connection is closed; and a nil returned after ctx ended. A decision that blocks holds the connection and its handshake place until it returns; the deadline then refuses it.
+It runs on the connection's handshake goroutine: no other connection waits for it, and the connection holds one of the listener's 64 handshake places while it runs, for at most the handshake deadline. ctx carries the handshake deadline ([WithHandshakeTimeout](#func-withhandshaketimeout)) and ends when the listener is closed. A decision that does not let the connection through: an error; a panic (logged with its stack); a call of runtime.Goexit, after which the connection is closed; and a nil returned after ctx ended. At the deadline, or at [Listener.Close](#func-listener-close), the listener closes a connection whose decision has not returned and gives its handshake place back; the goroutine lingers until f returns ([ListenerStats.Lingering](#func-listenerstats-lingering)), and what f returns then is discarded.
 
 It is a [Listener](#type-listener) option: [Dial](#func-dial) and [DialTCP](#func-dialtcp) fail when it is set. A nil f leaves the listener without one. Since v1.13.0.
 
@@ -309,7 +327,7 @@ It is called once per attempt (see [WithRetry](#func-withretry)) with network "t
 func WithHandshakeTimeout(d time.Duration) Option
 ```
 
-WithHandshakeTimeout bounds the TLS and COTP handshakes of each connection accepted by a [Listener](#type-listener); a peer that does not complete them in time is disconnected. Zero means 10s; a negative value disables the limit. Handshakes run concurrently, so a slow peer never delays other connections. For clients, bound the handshake with the context passed to [DialTCP](#func-dialtcp) or [Dial](#func-dial).
+WithHandshakeTimeout bounds the TLS and COTP handshakes of each connection accepted by a [Listener](#type-listener), the connection authorizer and the tls.Config callbacks included; a peer that does not complete them in time is disconnected, and the connection's handshake place is given back at the deadline even while a callback still runs (see [Listener](#type-listener)). Zero means 10s; a negative value disables the limit, and with it the bound on how long a connection holds its place. Handshakes run concurrently, so a slow peer never delays other connections. For clients, bound the handshake with the context passed to [DialTCP](#func-dialtcp) or [Dial](#func-dial).
 
 #### func WithLogger
 
@@ -341,7 +359,7 @@ WithRetry makes [DialTCP](#func-dialtcp) and [Dial](#func-dial) retry failed att
 func WithSecurityEvents(f func(SecurityEvent)) Option
 ```
 
-WithSecurityEvents makes a [Listener](#type-listener) report the facts of [SecurityEventKind](#type-securityeventkind) to f. f is called synchronously on the connection's handshake goroutine, after the connection was closed; it must return at once. A panic in f is logged (with [WithLogger](#func-withlogger)) and changes nothing; the event is a copy. Ignored by [Dial](#func-dial) and [DialTCP](#func-dialtcp). Since v1.13.0.
+WithSecurityEvents makes a [Listener](#type-listener) report the facts of [SecurityEventKind](#type-securityeventkind) to f. f is called synchronously on the connection's handshake goroutine, after the connection was closed; it must return at once. A report is part of the connection's opening: an f that does not return holds the handshake place until the handshake deadline, like a connection authorizer. A panic in f is logged (with [WithLogger](#func-withlogger)) and changes nothing; the event is a copy. Ignored by [Dial](#func-dial) and [DialTCP](#func-dialtcp). Since v1.13.0.
 
 #### func WithTLSConfig
 
