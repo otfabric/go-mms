@@ -1,13 +1,23 @@
 # go-mms Releases
 
-## v1.14.1
+## v1.15.0
 
 **Date:** 2026-12-04
 **Previous release:** v1.14.0
 
-Policy 1.8 P0 fixes (otfabric/engineering `audit/reviews/policy-1.8/go-mms.md`): `Client.Close`, `Client.Abort` and `Server.Shutdown` are bounded by their context whatever application code does, no `Variable` or provider is called after `Shutdown` returned or `ServerConn.Abort` was called, and `Abort` or `Close` from the send-side `RawHook` no longer deadlocks. No exported identifier changes (gorelease: compatible, v1.14.1).
+Policy 1.8 P0 fixes (otfabric/engineering `audit/reviews/policy-1.8/go-mms.md`), including one security fix. `iso.Listener` refuses connections beyond its handshake capacity at once instead of waiting, limits the handshakes of one IP address, and counts handshaken connections waiting for `Accept` apart. `Client.Close`, `Client.Abort` and `Server.Shutdown` are bounded by their context whatever application code does, no `Variable` or provider is called after `Shutdown` returned or `ServerConn.Abort` was called, and `Abort` or `Close` from the send-side `RawHook` no longer deadlocks. New `Listener.Stats` and `ListenerStats` (minor). This release also contains the changes prepared as v1.14.1, which was not published.
 
-This release closes MMS-1 (the bounded join), MMS-2 (for `Server.Shutdown`), MMS-4 and MMS-6 (the deadlock). It does not close the parts the review assigns to a minor release, which stay open: reporting `ConnectionClosed` only after the reader ended (MMS-1), an `iso.Listener.Close` that no longer waits for a handshake goroutine inside application code (MMS-2), and a bounded delivery lane for `RawHook` (MMS-6). MMS-3, MMS-5, MMS-7 to MMS-11 stay open. The repository stays on policy 1.7.
+Closed: MMS-3 (GHSA-ch8g-43r6-prr8), MMS-1 (the bounded join), MMS-2 (for `Server.Shutdown`), MMS-4 and MMS-6 (the deadlock).
+
+Open: the parts the review assigns to a later minor release, namely reporting `ConnectionClosed` only after the reader ended (MMS-1), an `iso.Listener.Close` that no longer waits for a handshake goroutine inside application code (MMS-2), and a bounded delivery lane for `RawHook` (MMS-6); MMS-5 and MMS-7 to MMS-11. The repository stays on policy 1.7.
+
+### Security
+
+- **Silent connections no longer stop the listener from accepting (MMS-3, GHSA-ch8g-43r6-prr8).** The 64 handshake places were taken when TCP accepted a connection, before TLS, COTP and the connection authorizer, and the accept loop waited for a free place: 64 connections that sent nothing kept every other peer from associating until their handshake deadline, and a handshaken connection that waited for `Accept` kept its place too. Now:
+  - a connection beyond the 64 handshake places is closed as soon as it is accepted and counted, and the accept loop goes on;
+  - one IP address holds at most 8 handshake places, and its further connections are closed at once and counted, so one peer cannot take up the listener;
+  - a handshaken connection gives its handshake place back and waits for `Accept` in one of 64 admitted places, counted apart; one beyond them is closed and counted;
+  - each handshake place is still held for at most the handshake deadline (`WithHandshakeTimeout`, 10 s by default), which starts when the connection is accepted.
 
 ### Fixed
 
@@ -16,18 +26,26 @@ This release closes MMS-1 (the bounded join), MMS-2 (for `Server.Shutdown`), MMS
 - **No server callback is called after `Shutdown` returned or `ServerConn.Abort` was called (MMS-4).** When `Shutdown`'s context ended while a request was handled, `Shutdown` aborted the association and returned, but the request's context was never cancelled and a multi-variable Write or Read called the next variables' callbacks once the first returned. The handlers' context is now cancelled with cause `ErrServerClosed` when `Shutdown` stops waiting for the request, and with cause `ErrServerConnClosed` when `ServerConn.Abort` has closed the association; before each further call into application code (each variable of a Read or Write, the FileOpen provider and its position reads, the dispatch of a request) the server checks both and ends the request. The `Authorizer` context now ends as its documentation says. The association keeps its `MaxAssociations` slot until the running callback returns.
 - **`Abort` or `Close` from the send-side `RawHook` no longer deadlocks (MMS-6).** The hook ran with the client's write lock held, and `Abort` and the Conclude took that lock with a wait no context ended: a hook that called them never returned, and a hook that blocked held every write, `Abort` and `Close`. The hook now runs right after the write, once the write slot is released, with a copy of the payload that it owns, and the slot is a one-slot channel whose wait observes the context of `Abort`, `Close` and the request. A blocked hook holds only its own request (which fails at its context). `RawHook` documents its goroutines, ordering and reentrancy.
 
+### Added
+
+- `iso.Listener.Stats` and `iso.ListenerStats`: the connections handshaking and admitted now, and the connections refused for capacity, per peer and as admitted.
+
 ### Changed
 
+- A connection the listener cannot take is closed at once (the peer sees the TCP connection close) instead of waiting in the kernel backlog. Connections whose remote address is not a TCP address (for example `net.Pipe` in tests) are not grouped per peer.
 - The send-side `RawHook` is called after the write instead of before it, still only for PDUs whose write was attempted, and receives a copy of the payload. Concurrent requests may reach the hook in another order than the wire, and the response to a request may reach the receive-side hook before the request reaches the send-side hook; a capture tool that needs wire order pairs them by invoke ID. A `runtime.Goexit` in the send-side hook still ends the association, but the request is then on the wire.
 
 ### Documentation
 
-- TIMEOUT_AND_CLOSE.md: what `Close`, `Abort` and `Shutdown` wait for and abandon; the new tests. RACE_NOTES.md: the write slot, the accounts of application code, the handlers' context. KNOWN_LIMITATIONS.md: the waits for application code that remain until the next minor. OBSERVABILITY.md: `abandoned_callback` and the new Warn line. The `Authorizer` and `ReportQueueOptions` documentation; docs/api.
+- TIMEOUT_AND_CLOSE.md: what `Close`, `Abort` and `Shutdown` wait for and abandon; the new tests. RACE_NOTES.md: the write slot, the accounts of application code, the handlers' context. KNOWN_LIMITATIONS.md: the waits for application code that remain until the next minor. OBSERVABILITY.md: `abandoned_callback` and the new Warn line. The `Authorizer` and `ReportQueueOptions` documentation; docs/api. For MMS-3: TIMEOUT_AND_CLOSE.md, LIMITS.md, TESTING.md (rows L12, L15).
 
 ### Testing
 
 Policy 1.8 regression tests (otfabric/engineering `standards/concurrency.md` rows), deterministic with `testing/synctest` and gates, no sleeps:
 
+- C5: `TestListener_HandshakeCapacityRefusesAtOnce` replaces `TestListenerPendingHandshakeBound`, which pinned the wait: with 64 silent peers the next connections are closed at once and counted, and a connection after a freed place handshakes. It fails without this change, where the connection stays queued.
+- C5: `TestListener_HandshakePerPeerLimit`: the ninth connection of one address is refused while another address handshakes.
+- C5: `TestListener_AdmittedCountedApart`: 64 handshaken connections waiting for `Accept` hold no handshake place; the 65th is refused, and new connections still handshake.
 - C11: `TestClose_ObserverHeld_ReturnsAtContext` (the held observer is accounted as abandoned, released when it returns, and then the reader exits), `TestClose_RecvHookHeld_ReturnsAtContext`, `TestClose_LoggerHoldsReader_ReturnsAtContext`, `TestClose_QueuedHandlerHeld_JoinsReader` (the reader is joined, only the handler abandoned), `TestShutdown_HeldWrite_NoWriteAfterShutdown`, `TestShutdown_ListenerCloseHeld_ReturnsAtContext` and, over TCP with a held connection authorizer, `TestServerShutdown_ConnectionAuthorizerHeld` (`transport/iso`).
 - C4: `TestClose_FromClosedObserver`, `TestAbort_FromGoroutineOfInlineHandler`, `TestRawHookSend_AbortOrCloseFromHook`.
 - C7: `TestShutdown_HeldWrite_NoWriteAfterShutdown`, `TestAbort_HeldWrite_NoWriteAfterAbort`, `TestShutdown_HeldRead_NoReadAfterShutdown`, `TestShutdown_CancelsAuthorizerContext`.
