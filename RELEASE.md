@@ -1,5 +1,41 @@
 # go-mms Releases
 
+## v1.14.1
+
+**Date:** 2026-12-04
+**Previous release:** v1.14.0
+
+Policy 1.8 P0 fixes (otfabric/engineering `audit/reviews/policy-1.8/go-mms.md`): `Client.Close`, `Client.Abort` and `Server.Shutdown` are bounded by their context whatever application code does, no `Variable` or provider is called after `Shutdown` returned or `ServerConn.Abort` was called, and `Abort` or `Close` from the send-side `RawHook` no longer deadlocks. No exported identifier changes (gorelease: compatible, v1.14.1).
+
+This release closes MMS-1 (the bounded join), MMS-2 (for `Server.Shutdown`), MMS-4 and MMS-6 (the deadlock). It does not close the parts the review assigns to a minor release, which stay open: reporting `ConnectionClosed` only after the reader ended (MMS-1), an `iso.Listener.Close` that no longer waits for a handshake goroutine inside application code (MMS-2), and a bounded delivery lane for `RawHook` (MMS-6). MMS-3, MMS-5, MMS-7 to MMS-11 stay open. The repository stays on policy 1.7.
+
+### Fixed
+
+- **`Client.Close` and `Client.Abort` wait for the reader only within their context (MMS-1).** They waited for the reader goroutine without a bound: a `Metrics.ObserveConnection`, a receive-side `RawHook`, a `ReportDropObserver` or the `slog.Handler` of `DialOptions.Logger` that blocked on the reader made `Close` never return, although its documentation said that a done context ends the wait. The client now accounts the application code that the reader and the report delivery goroutine run. `Close` and `Abort` never wait for application code that was already running when they were called (it may be the caller, directly or through a goroutine it waits for; no goroutine identity is used), wait for callbacks that start afterwards (the `ConnectionClosed` observation) within their context, and past it close the transport and still join the reader unless it runs application code. An abandoned callback stays accounted until it returns, and the `mms: closed` and `mms: aborted` log lines then carry `abandoned_callback`. This replaces the single counter of running report callbacks: a `Close` from another goroutine while a queued report handler runs now joins the reader and abandons only the handler.
+- **`Server.Shutdown` closes the listeners without waiting past its context (MMS-2).** It closed each listener synchronously before looking at its context, and `iso.Listener.Close` waits for its handshake goroutines, including one inside a connection authorizer, a `tls.Config` callback or `WithSecurityEvents`: `Shutdown` never returned while such a callback blocked. Each listener is now closed on its own goroutine, which `Shutdown` waits for only within its context; a wait it gives up is counted and logged (`mms: shutdown stopped waiting for a listener to close`). The handshake goroutine keeps its place in the listener until the callback returns, and its late accept is still refused.
+- **No server callback is called after `Shutdown` returned or `ServerConn.Abort` was called (MMS-4).** When `Shutdown`'s context ended while a request was handled, `Shutdown` aborted the association and returned, but the request's context was never cancelled and a multi-variable Write or Read called the next variables' callbacks once the first returned. The handlers' context is now cancelled with cause `ErrServerClosed` when `Shutdown` stops waiting for the request, and with cause `ErrServerConnClosed` when `ServerConn.Abort` has closed the association; before each further call into application code (each variable of a Read or Write, the FileOpen provider and its position reads, the dispatch of a request) the server checks both and ends the request. The `Authorizer` context now ends as its documentation says. The association keeps its `MaxAssociations` slot until the running callback returns.
+- **`Abort` or `Close` from the send-side `RawHook` no longer deadlocks (MMS-6).** The hook ran with the client's write lock held, and `Abort` and the Conclude took that lock with a wait no context ended: a hook that called them never returned, and a hook that blocked held every write, `Abort` and `Close`. The hook now runs right after the write, once the write slot is released, with a copy of the payload that it owns, and the slot is a one-slot channel whose wait observes the context of `Abort`, `Close` and the request. A blocked hook holds only its own request (which fails at its context). `RawHook` documents its goroutines, ordering and reentrancy.
+
+### Changed
+
+- The send-side `RawHook` is called after the write instead of before it, still only for PDUs whose write was attempted, and receives a copy of the payload. Concurrent requests may reach the hook in another order than the wire, and the response to a request may reach the receive-side hook before the request reaches the send-side hook; a capture tool that needs wire order pairs them by invoke ID. A `runtime.Goexit` in the send-side hook still ends the association, but the request is then on the wire.
+
+### Documentation
+
+- TIMEOUT_AND_CLOSE.md: what `Close`, `Abort` and `Shutdown` wait for and abandon; the new tests. RACE_NOTES.md: the write slot, the accounts of application code, the handlers' context. KNOWN_LIMITATIONS.md: the waits for application code that remain until the next minor. OBSERVABILITY.md: `abandoned_callback` and the new Warn line. The `Authorizer` and `ReportQueueOptions` documentation; docs/api.
+
+### Testing
+
+Policy 1.8 regression tests (otfabric/engineering `standards/concurrency.md` rows), deterministic with `testing/synctest` and gates, no sleeps:
+
+- C11: `TestClose_ObserverHeld_ReturnsAtContext` (the held observer is accounted as abandoned, released when it returns, and then the reader exits), `TestClose_RecvHookHeld_ReturnsAtContext`, `TestClose_LoggerHoldsReader_ReturnsAtContext`, `TestClose_QueuedHandlerHeld_JoinsReader` (the reader is joined, only the handler abandoned), `TestShutdown_HeldWrite_NoWriteAfterShutdown`, `TestShutdown_ListenerCloseHeld_ReturnsAtContext` and, over TCP with a held connection authorizer, `TestServerShutdown_ConnectionAuthorizerHeld` (`transport/iso`).
+- C4: `TestClose_FromClosedObserver`, `TestAbort_FromGoroutineOfInlineHandler`, `TestRawHookSend_AbortOrCloseFromHook`.
+- C7: `TestShutdown_HeldWrite_NoWriteAfterShutdown`, `TestAbort_HeldWrite_NoWriteAfterAbort`, `TestShutdown_HeldRead_NoReadAfterShutdown`, `TestShutdown_CancelsAuthorizerContext`.
+- C1: `TestRawHookSend_HeldHookHoldsOnlyItsRequest`. `TestRawHookSend_OwnedCopy`. `TestChaos_OutstandingLimit`, which counts the outstanding requests through the hook, still sees at most the negotiated number.
+- Every test ends with the goroutine check of `TestMain` (goleak) or of its synctest bubble after the held callback was released; C12 `TestAllocs_RequestPathUnset` is unchanged.
+
+---
+
 ## v1.14.0
 
 **Date:** 2026-11-30

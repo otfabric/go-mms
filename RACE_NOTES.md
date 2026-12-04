@@ -11,16 +11,18 @@ random seed; a failure prints `MMS_CHAOS_SEED` to replay it.
 
 ### Client
 
-- **sendMu**: serializes outbound writes so PDU bytes never interleave.
-  Waiting for the response happens outside this lock, so concurrent
-  callers can have several confirmed requests outstanding.
-- **Detached writes**: a request's write runs on its own goroutine under
-  `sendMu`. If the request's context ends first, the caller returns at
+- **sendSem**: a one-slot channel that serializes outbound writes so PDU
+  bytes never interleave; the wait for it observes a context, and no
+  application code runs while it is held (the send-side `RawHook` runs
+  before it is taken). Waiting for the response happens outside it, so
+  concurrent callers can have several confirmed requests outstanding.
+- **Detached writes**: a request's write runs on its own goroutine with
+  `sendSem` held. If the request's context ends first, the caller returns at
   once; a write that has not started is skipped (atomic
   pending/writing/abandoned state), and one that has started completes,
   so a cancelled request never leaves a partial PDU on the wire or tears
   down the association. A failed write closes the association. The
-  tracker entry is marked sent under `sendMu` right before the write; the
+  tracker entry is marked sent with `sendSem` held right before the write; the
   reader completes, cancels and counts only sent entries, so a peer PDU
   cannot decide a request before it is on the wire.
 - **mu**: protects `closed` and the reader handles.
@@ -37,6 +39,12 @@ random seed; a failure prints `MMS_CHAOS_SEED` to replay it.
   responses are routed by invoke ID, unconfirmed PDUs go to the report
   handler. `Client.Done` is closed when it exits; `Client.Err` reports
   why.
+- **readerApp, deliveryApp, logs**: accounts of the application code the
+  reader and the report delivery goroutine run, and of the calls into the
+  application's `slog.Handler`. `Close` and `Abort` never wait for an
+  operation that ran when they were called, wait for later ones within
+  their context, and abandon (and keep accounted) what still runs past
+  it. No goroutine identity is used.
 
 ### Server
 
@@ -44,8 +52,12 @@ random seed; a failure prints `MMS_CHAOS_SEED` to replay it.
   call with its own `serverconn.Conn`; `Serve` closes the transport when
   its context ends.
 - **busy**: per-connection one-slot semaphore held while a request is
-  dispatched. `Server.Shutdown` closes listeners, waits for it per
-  connection (bounded by its context), then aborts the association.
+  dispatched. `Server.Shutdown` closes listeners (each on its own
+  goroutine, waited for within its context), waits for `busy` per
+  connection (bounded by its context), then aborts the association. When
+  that wait ends at the context, the handlers' context is cancelled with
+  `ErrServerClosed`, and handlers check it, and `ServerConn.Abort`, before
+  each further call into application code.
 - **sendSem**: per-connection one-slot channel that serializes writes;
   the wait for it observes a context. Unsolicited sends (`Broadcast`,
   `SendInformationReport`) wait for it in the caller and start their

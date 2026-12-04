@@ -46,7 +46,10 @@ type Client struct {
 	metrics Metrics
 	remote  string
 
-	sendMu  sync.Mutex // serializes writes to transport
+	// sendSem serialises writes to the transport (capacity 1). A channel
+	// instead of a mutex so that the wait for it observes a context; no
+	// application code runs while it is held.
+	sendSem chan struct{}
 	conn    Transport
 	tracker *invoke.Tracker
 
@@ -58,10 +61,16 @@ type Client struct {
 	reportMu          sync.RWMutex
 	reportHandler     InformationReportHandler
 	reportInterceptor InformationReportInterceptor
-	// inReportHandler counts the report callbacks running (the handler
-	// and the interceptor): Close and Abort called then do not wait for
-	// the reader or the delivery goroutine.
-	inReportHandler atomic.Int32
+	// readerApp and deliveryApp account the application code that the
+	// reader and the report delivery goroutine run: Close and Abort do not
+	// wait for an operation that was running when they started.
+	readerApp   appAccount
+	deliveryApp appAccount
+	// logs counts the calls into DialOptions.Logger in flight; appStarted
+	// wakes a Close or Abort that waits for the reader when the reader
+	// starts application code or any goroutine starts logging.
+	logs       logAccount
+	appStarted waker
 	// reports is the report queue (DialOptions.ReportQueue), nil without
 	// one: the reader sends and closes it, deliverReports drains it and
 	// closes reportsDone when it stops.
@@ -92,25 +101,30 @@ func NewClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 }
 
 func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, error) {
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.New(discardHandler{})
-	}
 	remote := remoteAddrOf(conn)
+	c := &Client{
+		opts:       opts,
+		remote:     remote,
+		conn:       conn,
+		sendSem:    make(chan struct{}, 1),
+		readerDone: make(chan struct{}),
+		concludeCh: make(chan error, 1),
+	}
+	c.readerApp.started = &c.appStarted
+	c.logs.started = &c.appStarted
+
+	logger := slog.New(discardHandler{})
+	if opts.Logger != nil {
+		// The application's handler is application code: its calls are
+		// counted, so that Close does not wait for one without bound.
+		logger = slog.New(accountedHandler{h: opts.Logger.Handler(), a: &c.logs})
+	}
 	logger = logger.With("role", RoleClient.String())
 	if remote != "" {
 		logger = logger.With("remote_addr", remote)
 	}
-
-	c := &Client{
-		logger:     logger,
-		opts:       opts,
-		metrics:    guardMetrics(opts.Metrics, logger),
-		remote:     remote,
-		conn:       conn,
-		readerDone: make(chan struct{}),
-		concludeCh: make(chan error, 1),
-	}
+	c.logger = logger
+	c.metrics = guardMetrics(opts.Metrics, logger)
 
 	if err := c.associate(ctx); err != nil {
 		_ = conn.Close()
@@ -174,7 +188,7 @@ func (c *Client) associate(ctx context.Context) error {
 		return fmt.Errorf("mms: encode association request: %w", err)
 	}
 
-	if err := c.sendRaw(ctx, assocReq); err != nil {
+	if err := c.sendControl(ctx, assocReq); err != nil {
 		return fmt.Errorf("mms: send association request: %w", err)
 	}
 
@@ -306,8 +320,18 @@ func isoAPTitle(title APTitle, aeq int, def APTitle) (APTitle, int) {
 // exits) are discarded as unknown invoke IDs.
 //
 // Close is idempotent: the first call performs the conclude handshake;
-// subsequent calls return nil. When ctx is done the transport is closed,
-// which also ends the wait for the reader goroutine.
+// subsequent calls return nil. When ctx is done the transport is closed
+// and Close stops waiting for the reader and the report delivery
+// goroutine.
+//
+// Close does not wait for application code that the reader or the
+// delivery goroutine was already running when Close was called (a report
+// handler or interceptor, the receive-side [DialOptions.RawHook], a
+// [Metrics] method): that callback may be the one calling Close, directly
+// or through a goroutine it waits for. Such a callback is abandoned: its
+// goroutine ends when it returns, and nothing it returns changes the
+// closed association. Callbacks that start after Close was called, such
+// as the ConnectionClosed observation, are waited for within ctx.
 //
 // Called from an [InformationReportHandler] without
 // [DialOptions.ReportQueue], Close cannot receive the Conclude-Response
@@ -322,21 +346,32 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	c.closed = true
 	c.mu.Unlock()
+	running := c.runningCallbacks()
 
 	c.tracker.Close(ErrClosed)
 
 	err := c.conclude(ctx)
 
 	c.readerCancel()
-	c.waitReader(ctx)
+	abandoned := c.waitReader(ctx, running)
 
 	closeErr := c.conn.Close()
 	if err == nil {
 		err = closeErr
 	}
 
-	c.logger.Info("mms: closed")
+	c.logClosed("mms: closed", abandoned)
 	return err
+}
+
+// logClosed logs the end of Close or Abort, with the callback that was
+// abandoned, if any.
+func (c *Client) logClosed(msg string, abandoned string) {
+	if abandoned != "" {
+		c.logger.Info(msg, "abandoned_callback", abandoned)
+		return
+	}
+	c.logger.Info(msg)
 }
 
 // Abort performs a hard, immediate association abort without the
@@ -348,8 +383,10 @@ func (c *Client) Close(ctx context.Context) error {
 //
 // The ABRT PDU is sent best-effort and bounded by ctx; the transport is
 // closed even when the send fails or ctx expires. Abort may be called
-// from an [InformationReportHandler]; it then does not wait for the
-// reader goroutine, which stops when the handler returns.
+// from an [InformationReportHandler], the [DialOptions.RawHook] or a
+// [Metrics] method: as [Client.Close], it does not wait for application
+// code that was running when it was called, and waits for the reader and
+// the delivery goroutine only within ctx.
 func (c *Client) Abort(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closed {
@@ -358,47 +395,96 @@ func (c *Client) Abort(ctx context.Context) error {
 	}
 	c.closed = true
 	c.mu.Unlock()
+	running := c.runningCallbacks()
 
 	// Best-effort send of the protocol abort PDU (ACSE ABRT wrapped in
 	// session/presentation layers). Ignored if the peer is already gone.
 	// A send stuck behind a slow peer must not block Abort past ctx: the
 	// transport is closed when ctx is done, which fails the send.
 	// ARU-PPDU carrying ABRT source acse-service-user (ISO 8823-1).
-	abortPDU := isostack.EncodeAbort()
 	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
-	c.sendMu.Lock()
-	_ = c.sendRaw(ctx, abortPDU)
-	c.sendMu.Unlock()
+	_ = c.sendControl(ctx, isostack.EncodeAbort())
 	stop()
 
 	c.tracker.Close(ErrClosed)
 	c.readerCancel()
-	c.waitReader(ctx)
+	abandoned := c.waitReader(ctx, running)
 
 	err := c.conn.Close()
-	c.logger.Info("mms: aborted")
+	c.logClosed("mms: aborted", abandoned)
 	return err
 }
 
-// waitReader waits for the reader goroutine to exit after readerCancel,
-// and then for the delivery goroutine of the report queue, if any. When
-// ctx is done first the transport is closed, which ends a read that does
-// not watch its context, and the wait for the delivery goroutine ends. It
-// does not wait while the report handler runs: without a queue the
-// handler runs on the reader, which exits when the handler returns; with
-// one, the delivery goroutine stops when it returns.
-func (c *Client) waitReader(ctx context.Context) {
-	if c.inReportHandler.Load() > 0 {
-		return
-	}
-	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
-	defer stop()
-	<-c.readerDone
-	if c.reportsDone != nil {
-		select {
-		case <-c.reportsDone:
-		case <-ctx.Done():
+// joinReaderPastBound waits for the reader after the caller's context
+// ended and the transport was closed. It stops waiting, and abandons the
+// reader's operation, when application code runs or starts: a callback on
+// the reader, or a call into the application's slog.Handler on any
+// goroutine of the client. It reports whether the reader exited.
+func (c *Client) joinReaderPastBound() bool {
+	for {
+		started := c.appStarted.arm()
+		if m := c.readerApp.mark(); m != 0 {
+			c.readerApp.abandon(m)
+			return false
 		}
+		if c.logs.inflight.Load() > 0 {
+			return false
+		}
+		select {
+		case <-c.readerDone:
+			return true
+		case <-started:
+		}
+	}
+}
+
+// runningMarks are the application operations that the reader and the
+// delivery goroutine ran when Close or Abort started.
+type runningMarks struct{ reader, delivery uint64 }
+
+func (c *Client) runningCallbacks() runningMarks {
+	return runningMarks{reader: c.readerApp.mark(), delivery: c.deliveryApp.mark()}
+}
+
+// waitReader waits, within ctx, for the reader goroutine to exit after
+// readerCancel, and then for the delivery goroutine of the report queue,
+// if any. When ctx is done first the transport is closed, which ends a
+// read that does not watch its context, and the wait ends. It does not
+// wait for a goroutine that still runs the application code it ran when
+// Close or Abort started (running): that operation is abandoned and its
+// name returned. The goroutine exits when the callback returns.
+func (c *Client) waitReader(ctx context.Context, running runningMarks) (abandoned string) {
+	if c.readerApp.abandon(running.reader) {
+		// The delivery goroutine stops after the reader closes the queue.
+		return "reader"
+	}
+	if !waitDone(ctx, c.readerDone) {
+		// Closing the transport ends a read that does not watch its
+		// context; the reader then only ends, which is library work
+		// and is waited for, unless application code runs on it.
+		_ = c.conn.Close()
+		if !c.joinReaderPastBound() {
+			return "reader"
+		}
+	}
+	if c.reportsDone == nil {
+		return ""
+	}
+	if c.deliveryApp.abandon(running.delivery) {
+		return "report delivery"
+	}
+	waitDone(ctx, c.reportsDone)
+	return ""
+}
+
+// waitDone waits until done is closed or ctx ends, and reports whether
+// done was closed.
+func waitDone(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -440,13 +526,12 @@ func (c *Client) conclude(ctx context.Context) error {
 	concludeReq := codec.MarshalConcludeRequest()
 	data := isostack.EncodeDataRequest(concludeReq)
 
-	// A request write stuck behind a peer that stopped reading holds
-	// sendMu. As in Abort, the transport is closed when ctx is done, which
-	// fails that write and releases the lock, so Close is bounded by ctx.
+	// A request write stuck behind a peer that stopped reading holds the
+	// write slot. As in Abort, the transport is closed when ctx is done,
+	// which fails that write and releases the slot, so Close is bounded by
+	// ctx.
 	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
-	c.sendMu.Lock()
-	sendErr := c.sendRaw(ctx, data)
-	c.sendMu.Unlock()
+	sendErr := c.sendControl(ctx, data)
 	stop()
 	if sendErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -766,7 +851,7 @@ var errRequestEnded = errors.New("mms: request ended before it was sent")
 // still be) written: false only when the write was skipped.
 //
 // markSent, when not nil, marks the request's tracker entry sent; it is
-// called under sendMu immediately before the write, so a response read
+// called with the write slot held immediately before the write, so a response read
 // from the peer can only complete a request that is on the wire. When it
 // reports the entry gone, the write is skipped with errRequestEnded.
 func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() bool) (onWire bool, err error) {
@@ -777,65 +862,55 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 	)
 	var state atomic.Int32
 	done := make(chan error, 1)
-	write := func() {
-		c.sendMu.Lock()
-		defer c.sendMu.Unlock()
-		// After Close or Abort started, or the reader stopped, nothing
-		// more is written: no request follows a Conclude-Request (ISO
-		// 9506-2 clause 8.4), and an ended association takes none.
-		c.mu.Lock()
-		stopped := c.readerErr
-		if stopped == nil && c.closed {
-			stopped = ErrClosed
-		}
-		c.mu.Unlock()
+	// write writes the request with the write slot held and reports
+	// whether it was written (or its write attempted).
+	write := func() (error, bool) {
+		stopped := c.acquireSend(ctx)
 		if stopped == nil {
-			// A request whose context ended while it waited for the
-			// writer is skipped: nothing of it is on the wire.
-			stopped = contextEnded(ctx)
+			defer c.releaseSend()
+			stopped = c.writeStopped(ctx)
 		}
-		if stopped != nil {
-			if state.CompareAndSwap(pending, abandoned) {
-				done <- stopped
-			} else {
-				done <- nil
+		if stopped != nil || !state.CompareAndSwap(pending, writing) {
+			if stopped != nil && state.CompareAndSwap(pending, abandoned) {
+				return stopped, false
 			}
-			return
-		}
-		if !state.CompareAndSwap(pending, writing) {
-			done <- nil
-			return
+			return nil, false
 		}
 		if markSent != nil && !markSent() {
 			state.Store(abandoned)
-			done <- errRequestEnded
-			return
+			return errRequestEnded, false
 		}
 		wctx, cancel := writeContext(ctx)
 		defer cancel()
-		err := c.sendRaw(wctx, data)
+		err := c.conn.Send(wctx, data)
 		if err != nil {
 			_ = c.conn.Close()
 			err = classify(fmt.Errorf("mms: send request: %w", err), ErrClosed)
 		}
-		done <- err
+		return err, true
 	}
 	go func() {
 		returned := false
 		defer func() {
 			if !returned {
-				// The RawHook called runtime.Goexit before the write:
-				// nothing of the request is on the wire, and its tracker
-				// entry may wait for a response that cannot come. The
-				// association ends.
+				// The RawHook called runtime.Goexit after the write: the
+				// request is on the wire, but this goroutine cannot
+				// report it. The association ends.
 				err := classify(fmt.Errorf("mms: send request: %w", errCallbackExited), ErrClosed)
 				c.logger.Error("mms: a callback called runtime.Goexit on the writer; association ended", "error", err)
 				_ = c.conn.Close()
-				done <- err // buffered; write sent nothing
+				done <- err // buffered; nothing was sent on done yet
 			}
 		}()
-		write()
+		err, written := write()
+		if written {
+			// The RawHook runs after the write slot is released: a hook
+			// that blocks holds only this request, and one that calls
+			// Abort or Close does not wait for itself.
+			c.sendHook(data)
+		}
 		returned = true
+		done <- err
 	}()
 	select {
 	case err := <-done:
@@ -850,6 +925,24 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 
 // contextEnded returns ctx.Err(), or context.DeadlineExceeded once the
 // deadline of ctx has passed, also before its timer has fired.
+// writeStopped returns why a request must not be written, or nil. After
+// Close or Abort started, or the reader stopped, nothing more is written:
+// no request follows a Conclude-Request (ISO 9506-2 clause 8.4), and an
+// ended association takes none. A request whose context ended while it
+// waited for the writer is skipped: nothing of it is on the wire.
+func (c *Client) writeStopped(ctx context.Context) error {
+	c.mu.Lock()
+	stopped := c.readerErr
+	if stopped == nil && c.closed {
+		stopped = ErrClosed
+	}
+	c.mu.Unlock()
+	if stopped != nil {
+		return stopped
+	}
+	return contextEnded(ctx)
+}
+
 func contextEnded(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1020,7 +1113,7 @@ func (c *Client) readerExitErr() error {
 // stopReader records why the reader loop is exiting, fails the pending
 // requests and closes the transport: with no reader the association can
 // never complete another request, and a write stalled on a peer that
-// stopped reading would otherwise hold sendMu for good.
+// stopped reading would otherwise hold the write slot for good.
 func (c *Client) stopReader(err error) {
 	c.mu.Lock()
 	if c.readerErr == nil {
@@ -1068,7 +1161,9 @@ func (c *Client) readerLoop(ctx context.Context) {
 			err = nil // ended by Close or Abort
 		}
 		c.mu.Unlock()
-		c.metricsSink().ObserveConnection(ConnectionEvent{Role: RoleClient, State: ConnectionClosed, RemoteAddr: c.remote, Err: err})
+		c.readerApp.run(func() {
+			c.metricsSink().ObserveConnection(ConnectionEvent{Role: RoleClient, State: ConnectionClosed, RemoteAddr: c.remote, Err: err})
+		})
 		if c.reports != nil {
 			close(c.reports)
 		}
@@ -1076,7 +1171,10 @@ func (c *Client) readerLoop(ctx context.Context) {
 	}()
 
 	for {
-		rawData, err := c.receiveRaw(ctx)
+		rawData, err := c.conn.Receive(ctx)
+		if err == nil && c.opts.RawHook != nil {
+			c.readerApp.run(func() { c.rawHook(RawHookRecv, rawData) })
+		}
 		if err != nil {
 			c.logger.Debug("mms: reader loop stopped", "error", err)
 			c.stopReader(fmt.Errorf("%w: connection read: %w", ErrClosed, err))
@@ -1280,7 +1378,7 @@ func (c *Client) dispatchUnconfirmed(ctx context.Context, content []byte) {
 		c.queueReport(ctx, indication)
 		return
 	}
-	c.deliverReport(indication)
+	c.deliverReport(&c.readerApp, indication)
 }
 
 // handlerOf returns the registered InformationReportHandler, or nil.
@@ -1290,17 +1388,18 @@ func (c *Client) handlerOf() InformationReportHandler {
 	return c.reportHandler
 }
 
-// deliverReport calls the registered handler for one report. A handler
-// that does not return normally is logged with its stack; the next
-// report is delivered as usual.
-func (c *Client) deliverReport(indication *InformationReportIndication) {
+// deliverReport calls the registered handler for one report, accounted
+// to the goroutine that runs it (acct). A handler that does not return
+// normally is logged with its stack; the next report is delivered as
+// usual.
+func (c *Client) deliverReport(acct *appAccount, indication *InformationReportIndication) {
 	handler := c.handlerOf()
 	if handler == nil {
 		return
 	}
-	c.inReportHandler.Add(1)
-	defer c.inReportHandler.Add(-1)
-	_ = guard(c.logger, "InformationReportHandler", func() { handler(indication) })
+	acct.run(func() {
+		_ = guard(c.logger, "InformationReportHandler", func() { handler(indication) })
+	})
 }
 
 // intercept offers one report to the registered
@@ -1314,10 +1413,10 @@ func (c *Client) intercept(indication *InformationReportIndication) bool {
 	if interceptor == nil {
 		return false
 	}
-	c.inReportHandler.Add(1)
-	defer c.inReportHandler.Add(-1)
 	consumed := false
-	_ = guard(c.logger, "InformationReportInterceptor", func() { consumed = interceptor(indication) })
+	c.readerApp.run(func() {
+		_ = guard(c.logger, "InformationReportInterceptor", func() { consumed = interceptor(indication) })
+	})
 	return consumed
 }
 
@@ -1360,7 +1459,9 @@ func (c *Client) reportDropped(full ReportQueueFull) {
 	n := c.reportsDropped.Add(1)
 	c.logger.Debug("mms: report queue full, report dropped", "dropped", n)
 	if o, ok := c.metricsSink().(ReportDropObserver); ok {
-		o.ObserveReportDropped(ReportDroppedEvent{RemoteAddr: c.remote, Full: full, Dropped: n})
+		c.readerApp.run(func() {
+			o.ObserveReportDropped(ReportDroppedEvent{RemoteAddr: c.remote, Full: full, Dropped: n})
+		})
 	}
 }
 
@@ -1385,7 +1486,7 @@ func (c *Client) deliverReports() {
 		if c.isClosed() {
 			continue
 		}
-		c.deliverReport(indication)
+		c.deliverReport(&c.deliveryApp, indication)
 	}
 	returned = true
 }
@@ -1427,9 +1528,44 @@ func (c *Client) infoReportToIndication(r *pdu.InformationReportWire) (*Informat
 	return ind, nil
 }
 
-func (c *Client) sendRaw(ctx context.Context, data []byte) error {
-	c.rawHook(RawHookSend, data)
-	return c.conn.Send(ctx, data)
+// acquireSend takes the write slot, waiting for it until ctx ends.
+func (c *Client) acquireSend(ctx context.Context) error {
+	select {
+	case c.sendSem <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case c.sendSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) releaseSend() { <-c.sendSem }
+
+// sendControl writes one association-control PDU (association,
+// Conclude, A-RELEASE, ABRT) on the caller's goroutine: the write slot is
+// taken within ctx, the PDU written and the slot released; then the
+// RawHook sees it.
+func (c *Client) sendControl(ctx context.Context, data []byte) error {
+	if err := c.acquireSend(ctx); err != nil {
+		return err
+	}
+	err := c.conn.Send(ctx, data)
+	c.releaseSend()
+	c.sendHook(data)
+	return err
+}
+
+// sendHook calls DialOptions.RawHook, if set, for a PDU whose write was
+// attempted, with a copy of it that the hook owns. No lock of the client
+// is held.
+func (c *Client) sendHook(data []byte) {
+	if c.opts.RawHook != nil {
+		c.rawHook(RawHookSend, bytes.Clone(data))
+	}
 }
 
 func (c *Client) receiveRaw(ctx context.Context) ([]byte, error) {

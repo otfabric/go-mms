@@ -217,9 +217,7 @@ func (c *Client) release(ctx context.Context) error {
 	stop := context.AfterFunc(rctx, func() { _ = c.conn.Close() })
 	defer stop()
 
-	c.sendMu.Lock()
-	err := c.sendRaw(rctx, isostack.EncodeReleaseRequest())
-	c.sendMu.Unlock()
+	err := c.sendControl(rctx, isostack.EncodeReleaseRequest())
 	if err == nil {
 		var data []byte
 		if data, err = c.receiveRaw(rctx); err == nil {
@@ -234,9 +232,7 @@ func (c *Client) release(ctx context.Context) error {
 				return nil
 			}
 			c.logger.Warn("mms: invalid release response; aborting", "error", err)
-			c.sendMu.Lock()
-			_ = c.sendRaw(rctx, isostack.EncodeAbort())
-			c.sendMu.Unlock()
+			_ = c.sendControl(rctx, isostack.EncodeAbort())
 			return nil
 		}
 	}
@@ -262,9 +258,7 @@ func (c *Client) concludeError(content []byte) error {
 func (c *Client) abortAfterConclude(ctx context.Context) {
 	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
 	defer stop()
-	c.sendMu.Lock()
-	_ = c.sendRaw(ctx, isostack.EncodeAbort())
-	c.sendMu.Unlock()
+	_ = c.sendControl(ctx, isostack.EncodeAbort())
 }
 
 func cloneBits(b asn1.BitString) asn1.BitString {

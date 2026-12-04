@@ -315,8 +315,8 @@ server messages carry `role=server`, and per-association ones
 | Message | Fields | When |
 |---------|--------|------|
 | `mms: connected` | `max_pdu_size`, `max_outstanding_calling`, `max_outstanding_called` | Association established |
-| `mms: closed` | — | Graceful close (after ConcludeRequest/Response) |
-| `mms: aborted` | — | Hard abort (no conclude handshake) |
+| `mms: closed` | `abandoned_callback` (only when one was abandoned) | Graceful close (after ConcludeRequest/Response) |
+| `mms: aborted` | `abandoned_callback` (only when one was abandoned) | Hard abort (no conclude handshake) |
 | `mms: association ended by peer` | `error` | Peer released or aborted the association |
 
 #### Client — Debug Level
@@ -403,6 +403,7 @@ server messages carry `role=server`, and per-association ones
 | `mms: authentication rejected` | — | Authenticator returned `Accept=false` |
 | `mms: broadcast send failed` | `remote_addr`, `error` | Broadcast to a connection failed |
 | `mms: temporary accept error, retrying` | `error` | Transient accept error in ListenAndServe |
+| `mms: shutdown stopped waiting for a listener to close` | `error` | `Server.Shutdown`'s context ended while a listener's `Close` still waited (for example for a handshake callback of `transport/iso`) |
 
 #### Server — Error Level
 
@@ -462,6 +463,7 @@ server messages carry `role=server`, and per-association ones
 | `attempt` | int | 1-based number of the failed dial attempt |
 | `delay` | duration | Wait before the next dial attempt |
 | `aborted` | int | Associations aborted by `Server.Shutdown` |
+| `abandoned_callback` | string | The goroutine whose application code `Close` or `Abort` stopped waiting for (`reader`, `report delivery`) |
 | `size` | int | Received PDU size (oversized PDU warning) |
 | `max` | int | Negotiated max size (oversized PDU warning), or the value of the limit (`mms: limit reached`) |
 | `limit` | string | The `ServerOptions` field of the limit reached (`MaxAssociations`) |
@@ -514,6 +516,8 @@ library — only the accept/reject outcome appears in logs.
 5. Use `RawHook` for wire-level protocol analysis and packet capture replay.
 6. **Avoid blocking in `RawHook` callbacks or `Metrics` methods** — they run
    synchronously in the send/receive path and will stall the connection.
+   No lock of the client is held while they run, and `Close` and `Abort`
+   wait for them only within their context.
 7. Set `iso.WithLogger` separately from the MMS logger if you need
    visibility into TLS/COTP handshake failures on the server accept path
    or retried dial attempts (MMS logger does not inherit into ISO).

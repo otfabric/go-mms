@@ -182,7 +182,7 @@ func TestUnsentRequest_EndedBeforeWriteIsNotSent(t *testing.T) {
 // finds the entry gone.
 func TestSendRequest_MarkSentGone(t *testing.T) {
 	clientConn, _ := loopbackPair()
-	c := &Client{conn: clientConn}
+	c := &Client{conn: clientConn, sendSem: make(chan struct{}, 1)}
 	onWire, err := c.sendRequest(context.Background(), []byte{1}, func() bool { return false })
 	if onWire || !errors.Is(err, errRequestEnded) {
 		t.Errorf("sendRequest = %v, %v; want false, errRequestEnded", onWire, err)

@@ -50,10 +50,12 @@ import (
 // It runs on the goroutine of the association's [Server.Serve]: while it
 // runs, that association's next request waits and the other associations
 // go on; [Server.Shutdown] waits for it, since it waits for the request in
-// progress. ctx is the context of Serve, carrying the association
-// ([ServerConnFromContext], [InvokeIDFromContext]); it has no deadline of
-// the library's and ends when Serve's context ends or the association is
-// shut down. A decision that does not let the request start: an error; a
+// progress, within its context. ctx is the context of Serve, carrying the
+// association ([ServerConnFromContext], [InvokeIDFromContext]); it has no
+// deadline of the library's and ends when Serve's context ends, when
+// [Server.Shutdown] stops waiting for the request (cause
+// [ErrServerClosed]) and when the association is aborted
+// ([ServerConn.Abort], cause [ErrServerConnClosed]) or ends. A decision that does not let the request start: an error; a
 // panic; a call of runtime.Goexit, which ends the association
 // ([ErrCallbackExited]); and a nil returned after Shutdown started, after
 // the association was aborted ([ServerConn.Abort]) or after ctx ended

@@ -161,6 +161,13 @@ type Server struct {
 	// refuses every association).
 	associations    int
 	maxAssociations int
+
+	// abandoned counts the waits that Shutdown ended at its context while
+	// application code still ran: a request handler (its association keeps
+	// its MaxAssociations slot until it returns) or a listener Close
+	// waiting for a handshake callback (it keeps its place in the
+	// listener).
+	abandoned atomic.Uint64
 }
 
 // ServerConn represents an active server-side MMS association. It can
@@ -184,6 +191,9 @@ type ServerConn struct {
 	id      uint64       // ID(): the number of this Serve call
 	authCtx *AuthContext // what the Authenticator saw, without the password
 	aborted atomic.Bool  // Abort was called
+	// endService cancels the context of the association's handlers, with
+	// its cause; set before the association is registered.
+	endService context.CancelCauseFunc
 	// established is set when the association was accepted; pending is
 	// the request in progress. Both are owned by Serve's goroutine.
 	established bool
@@ -442,6 +452,12 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 	}
 	sc.authToken = authToken
 
+	// The handlers' context ends when the association ends, Shutdown
+	// stops waiting for it, or Abort is called.
+	svcCtx, endService := context.WithCancelCause(context.WithValue(ctx, serverConnCtxKey{}, sc))
+	defer endService(nil)
+	sc.endService = endService
+
 	if err := s.registerConn(sc); err != nil {
 		_ = sc.Abort(ctx)
 		s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionRejected, RemoteAddr: remote, Err: err, AssociationID: sc.id})
@@ -459,7 +475,6 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 		s.unregisterConn(sc)
 	}()
 
-	svcCtx := context.WithValue(ctx, serverConnCtxKey{}, sc)
 	err = c.Serve(svcCtx)
 	if err != nil {
 		err = classify(fmt.Errorf("mms: serve: %w", err), ErrClosed)
@@ -567,11 +582,31 @@ func (s *Server) handler(sc *ServerConn, logger *slog.Logger) serverconn.Service
 
 		svc := serviceFromTag(serviceTag)
 		sc.beginRequest(svc, invokeID)
+		if err := requestEnded(ctx); err != nil {
+			sc.pending.err = err
+			return 0, false, nil, err
+		}
 		respTag, constructed, payload, err := s.dispatchGuarded(ctx, logger, svc, invokeID, serviceTag, body)
 		err = toWireServiceError(err)
 		sc.pending.err = err
 		return respTag, constructed, payload, err
 	}
+}
+
+// requestEnded returns why the association's work has ended, or nil: its
+// handler context is done (Shutdown stopped waiting for it, or the
+// association ended) or [ServerConn.Abort] was called. Handlers check it
+// before each call into application code after the first of a request, so
+// that no Variable, provider or Authorizer is called once Shutdown has
+// returned or Abort was called.
+func requestEnded(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("mms: association ended during the request: %w", context.Cause(ctx))
+	}
+	if sc := serverConnFromCtx(ctx); sc != nil && sc.aborted.Load() {
+		return fmt.Errorf("mms: association ended during the request: %w", ErrServerConnClosed)
+	}
+	return nil
 }
 
 // dispatchGuarded runs dispatch. A handler, callback or provider that does
@@ -768,7 +803,17 @@ func (s *Server) untrackServe(sc *ServerConn) {
 //
 // If ctx is done before all in-flight requests finish, the remaining
 // associations are aborted immediately and Shutdown returns ctx.Err()
-// without waiting further for Serve to return.
+// without waiting further for Serve to return. The context of a request
+// still running then is cancelled with cause [ErrServerClosed], and the
+// server calls no further Variable, provider or Authorizer for it: a
+// multi-variable Write stops before the next variable. Its goroutine
+// returns when the application code returns, and the association keeps
+// its MaxAssociations slot until then.
+//
+// The listeners are closed without waiting past ctx: a listener whose
+// Close waits for a handshake callback (a connection authorizer or a TLS
+// callback of transport/iso) is left to finish it, and Shutdown returns
+// ctx.Err().
 // After Shutdown, [Server.Serve] and [Server.ListenAndServe] return
 // [ErrServerClosed]. Shutdown is safe to call more than once.
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -797,8 +842,21 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.connsMu.Unlock()
 
-	for _, ln := range lns {
-		_ = ln.Close()
+	// A listener's Close can wait for application code (transport/iso
+	// waits for its handshake goroutines): each is closed on its own
+	// goroutine, waited for below only within ctx.
+	lnsClosed := make(chan struct{})
+	if len(lns) == 0 {
+		close(lnsClosed)
+	} else {
+		var lnWG sync.WaitGroup
+		for _, ln := range lns {
+			lnWG.Go(func() { _ = ln.Close() })
+		}
+		go func() {
+			lnWG.Wait()
+			close(lnsClosed)
+		}()
 	}
 	// Not associated yet: cancelling the context of Serve closes its
 	// transport, which ends ReceiveAssociation, and registerConn refuses
@@ -816,16 +874,31 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			case sc.busy <- struct{}{}:
 				defer func() { <-sc.busy }()
 			case <-ctx.Done():
+				// A request is still handled: its context ends now, so
+				// the handler calls no further application code.
+				s.abandoned.Add(1)
+				sc.endService(ErrServerClosed)
 			}
 			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 			defer cancel()
 			_ = sc.Abort(abortCtx)
+			sc.endService(ErrServerClosed)
 		}(sc)
 	}
 	wg.Wait()
 	select {
 	case <-servingDone:
 	case <-ctx.Done():
+	}
+	select {
+	case <-lnsClosed:
+	default:
+		select {
+		case <-lnsClosed:
+		case <-ctx.Done():
+			s.abandoned.Add(1)
+			s.logger.Warn("mms: shutdown stopped waiting for a listener to close", "error", ctx.Err())
+		}
 	}
 	s.logger.Info("mms: server shut down", "aborted", len(conns))
 	return ctx.Err()
@@ -1032,6 +1105,9 @@ func (sc *ServerConn) Abort(ctx context.Context) error {
 		return ErrServerConnClosed
 	}
 	sc.mu.RUnlock()
+	// From here no handler of the association calls further application
+	// code (requestEnded), and the handlers' context ends after the
+	// association is closed.
 	sc.aborted.Store(true)
 
 	// Close even if the send is stuck behind a slow peer.
@@ -1039,6 +1115,9 @@ func (sc *ServerConn) Abort(ctx context.Context) error {
 	sendErr := sc.conn.SendAbort(ctx)
 	stop()
 	closeErr := sc.conn.Close()
+	if sc.endService != nil {
+		sc.endService(ErrServerConnClosed)
+	}
 	if sendErr != nil {
 		return sendErr
 	}
@@ -1552,6 +1631,9 @@ func (s *Server) handleRead(ctx context.Context, body []byte) (int, bool, []byte
 
 	var accessResults []*pdu.AccessResult
 	for _, spec := range specs {
+		if err := requestEnded(ctx); err != nil {
+			return 0, false, nil, err
+		}
 		wn := spec.Name
 		entry, ok := s.lookupVariable(ctx, wn.Scope, wn.DomainID, wn.ItemID)
 		if !ok {
@@ -1654,6 +1736,11 @@ func (s *Server) handleWrite(ctx context.Context, body []byte) (int, bool, []byt
 
 	var results []pdu.WriteResult
 	for i, spec := range specs {
+		// After Shutdown stopped waiting or Abort was called, no further
+		// variable is written: the request ends here.
+		if err := requestEnded(ctx); err != nil {
+			return 0, false, nil, err
+		}
 		wn := spec.Name
 		entry, ok := s.lookupVariable(ctx, wn.Scope, wn.DomainID, wn.ItemID)
 		if !ok {
@@ -1692,6 +1779,12 @@ func (s *Server) handleWrite(ctx context.Context, body []byte) (int, bool, []byt
 			}
 		}
 
+		if len(spec.AlternateAccess) > 0 {
+			// The current value was read from the application above.
+			if err := requestEnded(ctx); err != nil {
+				return 0, false, nil, err
+			}
+		}
 		if err := writeFn(ctx, val); err != nil {
 			results = append(results, pdu.WriteResult{Code: callbackErrCode(err)})
 			continue
