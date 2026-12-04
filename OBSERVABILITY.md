@@ -248,6 +248,20 @@ or written. There is effectively zero overhead.
 | `slog.LevelDebug` | All of the above, plus one `mms: request` / `mms: request failed` line per confirmed request (client and server) with service, invoke ID and duration, and per-service protocol summaries (client) | Development |
 | `slog.LevelWarn` | Protocol anomalies, authentication rejections, broadcast failures (always emitted when a logger is configured) | Production with a filtered handler |
 
+### Logging on the client's reader
+
+By default the client's reader goroutine calls the handler of
+`DialOptions.Logger` for the lines it logs (association ended, unexpected
+or malformed PDUs, responses to unknown invoke IDs), and reads nothing while
+the handler runs. With `DialOptions.ObservationQueue` (since v1.17.0) the
+reader decides the level itself (`ObservationQueueOptions.LogLevel`, Info by
+default) and queues each record; the client's observation goroutine calls
+`Enabled` and `Handle`. A full queue drops records, counted in
+`Client.ObservationStats().Dropped`; `ObservationStats().Anomalies` counts
+the PDUs the reader could not use, with or without a queue. A value in a
+queued record that has methods (an error) is formatted when the record is
+delivered.
+
 ### Configuration
 
 Every log message is prefixed `mms:` (client, server and the internal
@@ -402,7 +416,8 @@ server messages carry `role=server`, and per-association ones
 | `mms: limit reached` | `limit`, `max`, `remote_addr` | An association beyond `ServerOptions.MaxAssociations` was refused |
 | `mms: authentication rejected` | — | Authenticator returned `Accept=false` |
 | `mms: broadcast send failed` | `remote_addr`, `error` | Broadcast to a connection failed |
-| `mms: temporary accept error, retrying` | `error` | Transient accept error in ListenAndServe |
+| `mms: temporary accept error, retrying` | `error`, `delay`, `suppressed` | Transient accept error in ListenAndServe, retried after `delay` (5 ms doubling to 1 s); at most one line per second, `suppressed` counts the errors not logged since the last line |
+| `mms: ListenAndServe stopped waiting for connections inside application code` | `connections`, `timeout` | `ServerOptions.ServeJoinTimeout` passed with `Serve` goroutines still inside a callback; they are counted as abandoned |
 | `mms: shutdown stopped waiting for a listener to close` | `error` | `Server.Shutdown`'s context ended while a listener's `Close` still waited (for example for a handshake callback of `transport/iso`) |
 
 #### Server — Error Level
@@ -463,7 +478,7 @@ server messages carry `role=server`, and per-association ones
 | `attempt` | int | 1-based number of the failed dial attempt |
 | `delay` | duration | Wait before the next dial attempt |
 | `aborted` | int | Associations aborted by `Server.Shutdown` |
-| `abandoned_callback` | string | The goroutine whose application code `Close` or `Abort` stopped waiting for (`reader`, `report delivery`) |
+| `abandoned_callback` | string | The goroutine whose application code `Close` or `Abort` stopped waiting for (`reader`, `report delivery`, `observation delivery`) |
 | `size` | int | Received PDU size (oversized PDU warning) |
 | `max` | int | Negotiated max size (oversized PDU warning), or the value of the limit (`mms: limit reached`) |
 | `limit` | string | The `ServerOptions` field of the limit reached (`MaxAssociations`) |
@@ -492,6 +507,14 @@ The `direction` parameter is `mms.RawHookSend` (`"send"`) or
 
 **Ownership note:** The `data` slice may be reused after the callback
 returns. Copy it if you need to retain the data.
+
+The hook runs synchronously by default: a receive on the reader goroutine,
+which reads nothing else meanwhile, a send on the goroutine that wrote the
+PDU. A hook that may block (writing to a file or a pipe) should be used with
+`DialOptions.ObservationQueue` (since v1.17.0): both directions are then
+delivered in order on the client's observation goroutine, each with a copy
+of the payload that the hook owns, and a full queue drops payloads, counted
+in `Client.ObservationStats().Dropped`.
 
 `RawHook` is only available on the client side (`DialOptions`). The server
 does not currently expose a raw hook.

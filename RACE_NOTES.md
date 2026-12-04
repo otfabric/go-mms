@@ -44,7 +44,45 @@ random seed; a failure prints `MMS_CHAOS_SEED` to replay it.
   application's `slog.Handler`. `Close` and `Abort` never wait for an
   operation that ran when they were called, wait for later ones within
   their context, and abandon (and keep accounted) what still runs past
-  it. No goroutine identity is used.
+  it. No goroutine identity is used. Without a `Metrics`, the reader's
+  exit runs no application code and is always joined.
+- **Observation queue** (`DialOptions.ObservationQueue`, since v1.17.0):
+  a bounded FIFO under its own mutex (no application code runs under it)
+  and one delivery goroutine with its own account (`obs.app`). The reader,
+  the writers, `Close` and `Abort` put closures that own their data and go
+  on; a full queue drops, counted. The reader's last observation
+  (ConnectionClosed) has a place beyond the bound. The reader's log records
+  go through a handler that filters by a level kept locally and queues the
+  record, so the reader never calls the application's `slog.Handler`.
+
+## Application callbacks
+
+What each callback runs on, what it may call and what `Close`, `Abort` and
+`Shutdown` do about it (otfabric/engineering standards/concurrency.md,
+requirement 9). The tests are listed in [TESTING.md](TESTING.md#callback-isolation-c1c12).
+No callback runs under a lock of the library. A callback that panics is
+recovered and logged with its stack (its value rendered without calling
+its methods); one that calls `runtime.Goexit` is described per row. The
+client does not reconnect: each `Client` is one association, and what it
+abandons stays accounted in that `Client` until it returns; a new
+`Client` starts with nothing abandoned because nothing of the old one runs
+on it.
+
+| Callback | Model, goroutine | Calls overlap | May call | Context, deadline | Capacity exhausted | `Close`/`Shutdown` waits for, abandons |
+|---|---|---|---|---|---|---|
+| `InformationReportHandler`, no `ReportQueue` (default) | notification, synchronous on the client's reader, which reads nothing while it runs | no | any client method; `Abort`; `Close` returns at its context (it cannot read the Conclude-Response) | none | n/a: one reader; a handler that blocks holds every response (KNOWN_LIMITATIONS.md) | not waited for when running at `Close`/`Abort`; abandoned, accounted (`readerApp`) |
+| `InformationReportHandler` with `ReportQueue` | notification, one delivery goroutine, bounded queue | no | any client method, `Close`, `Abort` | none | `ReportQueueOptions.Full`: drop newest or oldest (counted, `ReportDropObserver`), or `ReportWait` (backpressure on the reader) | waited for within the context, except one running at the call; then abandoned, accounted (`deliveryApp`) |
+| `InformationReportInterceptor` | ordering-critical (IEC 61850-8-1: a report before the response it precedes), synchronous on the reader | no | any client method, `Abort`; it must return promptly | none | n/a; an interceptor that blocks holds every response | as the inline handler |
+| `RawHook`, no `ObservationQueue` (default) | observational, synchronous: receive on the reader, send on the goroutine that wrote the PDU (a request's writer, `Close`, `Abort`) | sends may overlap each other and a receive | any client method, `Close`, `Abort` | none | n/a; a hook that blocks holds the reader or its writer | receive: as the inline handler; send: a hook that blocks holds its request (which returns at its context), or the `Close` or `Abort` that wrote the PDU |
+| `Metrics.ObserveConnection(Closed)`, `ReportDropObserver`, reader log records, no `ObservationQueue` | observational, synchronous on the reader | no | any client method | none | n/a; one that blocks holds the reader, `Done` and `Close` up to its context | waited for within the context (started after the call), then abandoned, accounted |
+| All of the row above and `RawHook`, with `ObservationQueue` | observational, one delivery goroutine, bounded FIFO in queue order | no | any client method, `Close`, `Abort` | none | dropped, counted (`ObservationStats.Dropped`); ConnectionClosed has a place of its own | waited for within the context, except one running at the call; past it the rest is dropped and the callback in hand abandoned, accounted (`obs.app`); a Goexit restarts the goroutine, counted (`Exited`) |
+| `Metrics.ObserveRequest`, `ObserveConnection(Established/Rejected)`, client logging outside the reader | observational, synchronous on the calling goroutine (the request's, `Dial`'s) | yes, across requests | any client method | none | n/a: the caller's own goroutine | not involved |
+| `Authenticate` | authorization, synchronous on the association's `Serve` | across associations | server methods, `Shutdown` with its context | `AssociationTimeout` | `MaxAssociations`: refused with AARE rejected-transient before it runs | not waited for past `Shutdown`'s context; a late accept is refused |
+| `Authorize`, `Variable.Read`/`Write`, `HandleIdentify`/`HandleStatus`, `FileProvider`, `JournalProvider` | authorization, data provider: synchronous on the association's `Serve`, one request at a time per association | across associations | any server method; `Shutdown` with the context it was given (does not wait for its own request) | the request's context: ends at `Shutdown`'s bound (cause `ErrServerClosed`) or `ServerConn.Abort` (`ErrServerConnClosed`); no further callback after that | `MaxAssociations` | `Shutdown` waits within its context, then cancels and abandons it (counted); the association keeps its slot until it returns; `ListenAndServe` waits for it unless `ServeJoinTimeout` |
+| `FileProvider.Close` at the end of an association | persistence cleanup, on `Serve` during teardown | no | any server method | 10 s | n/a | as the row above |
+| Server `Metrics`, `SecurityEvents`, server logging | observational, synchronous on the association's `Serve` or the caller | across associations | server methods | none | `MaxAssociations` | as the row above |
+| `iso.WithConnectionAuthorizer`, `tls.Config` callbacks, `iso.WithSecurityEvents` | authorization, observational: the listener's handshake goroutine | across connections | listener and server methods | the handshake deadline | 64 handshake places, 8 per peer: refused at once | `Listener.Close` does not wait; the goroutine lingers, counted (`ListenerStats.Lingering`) |
+| custom `Transport`, `TransportListener` | transport extension | as the library calls them | n/a | the context passed | n/a | `Close` closes the transport; `Shutdown` waits for a listener's `Close` within its context |
 
 ### Server
 
@@ -65,7 +103,14 @@ random seed; a failure prints `MMS_CHAOS_SEED` to replay it.
   goroutine. Every write is bounded by `ServerOptions.WriteTimeout`; an
   expired wait or write closes the transport.
 - **frsmTable**: per-connection file handle table with its own mutex;
-  `closeAll` runs on cleanup with a bounded 10-second context.
+  `closeAll` takes the handles out under it and calls `FileProvider.Close`
+  after releasing it, with a bounded 10-second context.
+- **Shutdown from a handler**: a `Shutdown` whose context carries the
+  calling association (the handler's context) skips the wait for that
+  association's `busy` and `Serve`, and aborts it last.
+- **ListenAndServe**: counts its `Serve` goroutines (`serveSet`, no
+  waiter goroutine) and, with `ServerOptions.ServeJoinTimeout`, stops
+  waiting for them at that bound; the ones left are counted as abandoned.
 - **Connection and listener registry**: maps guarded by `connsMu`
   (`sync.RWMutex`).
 

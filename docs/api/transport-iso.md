@@ -197,7 +197,7 @@ Accept returns the next connection that completed the TCP, optional TLS, and TP0
 
 Accept blocks until a connection is available, the listener is closed, or the context is cancelled. Context cancellation does NOT close the listener — the caller may retry Accept with a new context.
 
-Connections whose handshake fails or times out are closed and logged (see [WithLogger](#func-withlogger)); they never cause Accept to return. Only listener-level or context-level errors do.
+Connections whose handshake fails or times out are closed and logged (see [WithLogger](#func-withlogger)); they never cause Accept to return. Only listener-level or context-level errors do. Once the listener is closed, also while its accept loop backs off after a temporary error of the [net.Listener](https://pkg.go.dev/net#Listener), Accept returns an error that matches [net.ErrClosed](https://pkg.go.dev/net#ErrClosed).
 
 #### func (Listener) Addr
 

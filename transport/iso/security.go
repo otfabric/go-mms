@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 
 	"github.com/otfabric/go-cotp"
+	"github.com/otfabric/go-mms/internal/panicval"
 )
 
 // ConnectionRequest describes a connection a [Listener] has accepted, for
@@ -145,7 +146,7 @@ func (l *Listener) observe(e SecurityEvent) {
 	}
 	defer func() {
 		if r := recover(); r != nil && l.opts.logger != nil {
-			l.opts.logger.Error("iso: SecurityEvents did not return normally", "value", r, "stack", string(debug.Stack()))
+			l.opts.logger.Error("iso: SecurityEvents did not return normally", "value", panicval.String(r), "stack", string(debug.Stack()))
 		}
 	}()
 	f(e)
@@ -191,9 +192,9 @@ func (l *Listener) decide(ctx context.Context, authorize func(context.Context, C
 	defer func() {
 		if r := recover(); r != nil {
 			if l.opts.logger != nil {
-				l.opts.logger.Error("iso: connection authorizer did not return normally", "remote_addr", req.RemoteAddr.String(), "value", r, "stack", string(debug.Stack()))
+				l.opts.logger.Error("iso: connection authorizer did not return normally", "remote_addr", req.RemoteAddr.String(), "value", panicval.String(r), "stack", string(debug.Stack()))
 			}
-			err = fmt.Errorf("iso: connection authorizer did not return normally: %v", r)
+			err = fmt.Errorf("iso: connection authorizer did not return normally: %s", panicval.String(r))
 		}
 	}()
 	err = authorize(ctx, req)

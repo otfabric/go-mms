@@ -6,6 +6,17 @@ page has the changes that can stop a working installation, and what to do about 
 The library stays on v1. Changes that contain what one peer or one callback can hold
 are in minor releases, and have no option to restore the behaviour before.
 
+## To v1.17.0
+
+Nothing changes by default. Recommended where the application's callbacks may block:
+
+| Option | What it bounds |
+|---|---|
+| `DialOptions.ReportQueue` (since v1.11.0) and `DialOptions.ObservationQueue` | The client's reader then runs no report handler, `RawHook`, ConnectionClosed observation, `ReportDropObserver` or log handler: one that blocks no longer holds the responses, `Close` or `Client.Done`. Observations are delivered from one goroutine, in order; a full queue drops, counted (`Client.ObservationStats`). The ConnectionClosed observation may then arrive after `Close` returned |
+| `ServerOptions.ServeJoinTimeout` | `ListenAndServe` returns at that bound after its accept loop stopped, also while a handler, `Variable` or provider has not returned |
+
+`Shutdown` called from a server callback with the callback's own context now returns once the other associations are done, and aborts the caller's association without answering its request.
+
 ## To v1.16.0
 
 | Change | What to do |

@@ -144,6 +144,23 @@ type ServerOptions struct {
 	// refuses every association. Before v1.11.0 there was no limit;
 	// math.MaxInt keeps that behaviour.
 	MaxAssociations int
+
+	// ServeJoinTimeout, when positive, bounds how long
+	// [Server.ListenAndServe] waits, once its accept loop has stopped
+	// (after [Server.Shutdown], a cancelled context or a fatal accept
+	// error), for the [Server.Serve] goroutines it started. A Serve
+	// goroutine still running then is inside application code (a handler,
+	// Variable, provider or Authorizer that has not returned):
+	// ListenAndServe returns without it, counts it as abandoned and logs
+	// one Warn line ("mms: ListenAndServe stopped waiting for connections
+	// inside application code"). The goroutine ends when the callback
+	// returns; its association is aborted or closed already, its
+	// handlers' context is done, the server calls no further application
+	// code for it, and it keeps its MaxAssociations slot until it
+	// returns. Zero, the default, waits for every Serve goroutine, as
+	// before v1.17.0: a callback that never returns then keeps
+	// ListenAndServe from returning.
+	ServeJoinTimeout time.Duration
 }
 
 // Defaults of the peer-definition and open-file limits in

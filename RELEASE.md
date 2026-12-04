@@ -1,5 +1,49 @@
 # go-mms Releases
 
+## v1.17.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.16.0
+
+Callback isolation (otfabric/engineering policy 1.8, CONC-R01 and CONC-R02, `audit/reviews/policy-1.8/go-mms.md`). New options let a client run its observational callbacks off the reader goroutine and bound how long `ListenAndServe` waits for callbacks that do not return (minor). `Shutdown` called from a handler with its own context no longer waits for itself. `ListenAndServe` backs off after temporary accept errors. File handles are closed outside the association's lock at its end. Panic values are logged without calling their methods. A race in `Client.Close` without `Metrics` is fixed. No default changes.
+
+Fixed in every configuration: MMS-8 (server), MMS-10, MMS-11, and of MMS-9 the panic values and the accept loop. Bounded by an opt-in option: the remaining parts of MMS-1 and MMS-6 and the reader's logging (MMS-9) with `ObservationQueue`, MMS-7 with `ReportQueue` and `ObservationQueue`, MMS-2 and MMS-5 for `ListenAndServe` with `ServeJoinTimeout`.
+
+The defaults stay as they were, for compatibility on v1: the safe configuration is opt-in (see [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)). Because a default configuration still runs application code on the client's reader and `ListenAndServe` still waits for every `Serve` goroutine by default, the repository stays on policy 1.7. Whether the defaults change, which would be a minor release under "### Breaking", is not decided here.
+
+### Added
+
+- `DialOptions.ObservationQueue` (`ObservationQueueOptions{Length, LogLevel}`): with a positive `Length`, the client delivers the `RawHook` in both directions, the ConnectionClosed observation of `Metrics`, the `ReportDropObserver` and the records its reader logs through one bounded queue that one goroutine of the client drains in order. A callback that blocks then holds neither the reader (the responses, the Conclude-Response, `Client.Done`) nor the goroutine that wrote a PDU, nor `Close` or `Abort` past their context. A full queue drops, counted; the ConnectionClosed observation has a place of its own and is delivered after `Done` is closed. The reader decides the level of its records itself (`LogLevel`, Info by default) and never calls the application's `slog.Handler`. A callback that calls `runtime.Goexit` ends only the delivery goroutine, which is restarted. The zero value keeps the synchronous calls.
+- `Client.ObservationStats` and `ObservationStats{Delivered, Dropped, Exited, Anomalies}`: the counts of the observation queue, and the PDUs the reader could not use (an unexpected kind, an unknown invoke ID, a malformed PDU, an undeliverable InformationReport), counted with or without a queue.
+- `ServerOptions.ServeJoinTimeout`: when positive, `ListenAndServe` waits at most that long, once its accept loop has stopped, for the `Serve` goroutines it started. One still inside a callback is counted as abandoned and logged (`mms: ListenAndServe stopped waiting for connections inside application code`); it keeps its `MaxAssociations` slot until the callback returns, and no further callback is called for it. Zero, the default, waits for every one, as before.
+
+### Fixed
+
+- **`Shutdown` from a server callback with the callback's context.** A handler, `Variable`, provider or `Authorizer` that called `Shutdown` waited for its own request until the context ended, which for the callback's own context was never. `Shutdown` now recognises the association of a context it was given by a callback: it waits for the other associations as before, then aborts the caller's association (its request gets no response) and returns. With another context it still waits for its own request until that context ends (documented).
+- **`ListenAndServe` and temporary accept errors.** A `TransportListener` that returned temporary errors made `ListenAndServe` retry at once and log every error. It now waits 5 ms, doubling up to 1 s, after each temporary error, starts again after a successful `Accept`, and logs at most one line per second with the number of errors not logged (`suppressed`). An error matching `net.ErrClosed` ends `ListenAndServe` also when it reports itself as temporary.
+- **`iso.Listener.Accept` after `Close` during a backoff.** Closed while its accept loop waited after a temporary error of the `net.Listener`, the listener reported that temporary error from `Accept` for good; it now reports a closed listener (`net.ErrClosed`), so `ListenAndServe` returns.
+- **File handles at the end of an association (MMS-10).** The `FileProvider.Close` calls for the handles still open ran with the association's file table locked. The handles are now taken out first and closed with no lock held. A `Close` that called `runtime.Goexit` left the remaining handles open and the association listed in `Server.Connections`; the others are now closed and the association is unregistered.
+- **Panic values (MMS-9).** The value of a callback that panicked was formatted with its `String`, `Error` or `LogValue` method when logged and in the error that reports it, which is application code (it could block or panic again). Strings, numbers, booleans and errors of the Go runtime and the standard `errors` and `fmt` packages are rendered as before; any other value is rendered by its type (`panic value of type *app.T`). The same holds in `transport/iso` for the connection authorizer, `WithSecurityEvents` and the handshake callbacks.
+- **`Client.Close` without `Metrics`.** When `Close`'s context ended while the reader was ending, `Close` could take the reader's ConnectionClosed observation, a no-op without `Metrics`, for application code, stop waiting for it and return before `Done` was closed (`TestCloseWithTimeout` failed now and then under `-race`). The reader's exit now runs application code only when a `Metrics` is set, and is otherwise always joined.
+
+### Documentation
+
+- RACE_NOTES.md: a table of every callback, its goroutine, what it may call, its context, what happens when capacity is exhausted and what `Close`, `Abort` and `Shutdown` wait for and abandon. KNOWN_LIMITATIONS.md: which application code runs on shared goroutines by default and the options that bound it. TESTING.md: the C1–C12 rows and their tests. TIMEOUT_AND_CLOSE.md, OBSERVABILITY.md (the reader's logging, the raw hook, the new log lines and fields), API.md, docs/upgrading.md, the documentation of `RawHook`, `DialOptions`, `ServerOptions`, `Shutdown`, `ListenAndServe`, `iso.Listener.Accept`; docs/api.
+
+### Testing
+
+Regression tests for the rows of otfabric/engineering `standards/concurrency.md`, deterministic with gates and `testing/synctest`. Each fails without the change it covers (shown by reverting it):
+
+- C11: `TestClose_NoMetrics_ReaderExitIsLibraryWork`.
+- C1, C10: `TestFileCloseAtEnd_NotUnderTableLock`, `TestFileCloseAtEnd_GoexitClosesTheRest`.
+- C10: `TestCallbackPanicValue_NotFormatted`; `internal/panicval`.
+- C4: `TestShutdown_FromHandlerWithItsContext`.
+- C11, C7: `TestListenAndServe_ServeJoinTimeout`; `TestListenAndServe_ServeJoinTimeout_ConnectionsEnded` (nothing abandoned when the connections have ended).
+- `TestListenAndServe_TemporaryErrorsBackOff`, `TestListenAndServe_ClosedDuringBackoff`, `TestListenAndServe_ClosedTemporaryIsTerminal`, `TestListenAndServe_ListenerClosedDuringBackoff` (`transport/iso`).
+- With `ObservationQueue`, each fails when the queue delivers synchronously: C1 `TestObservationQueue_HeldRawHookHoldsNoResponse` (both directions), C8 `TestObservationQueue_HeldDropObserver`, `TestObservationQueue_HeldClosedObserver`, logging `TestObservationQueue_HeldLogHandler` (`Enabled` and `Handle`), C5 `TestObservationQueue_FullDropsCounted`. Also C2/C3 `TestObservationQueue_RawHookCallsClient`, C4 `TestObservationQueue_CloseFromRawHook`, C10 `TestObservationQueue_GoexitAndPanic`, `TestObservationQueue_PanickingLogHandler`, `TestObservationQueue_ClosedObservationHasItsPlace`, `TestObservationQueue_LogLevel`, `TestObservationQueue_LogRecordsKeepClientAttributes`, `TestSendReject_FailureLoggedOnReaderLogger`; `TestClient_ObservationQueue` (`e2e`).
+
+---
+
 ## v1.16.0
 
 **Date:** 2026-12-04

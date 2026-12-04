@@ -970,6 +970,7 @@ type DialOptions struct {
     AllowedServices []Service   // non-nil: only these confirmed services are sent
     ReleaseTimeout time.Duration // A-RELEASE in Close; 0 → 2s, < 0 skips it
     ReportQueue    ReportQueueOptions // Length > 0: reports delivered from a queue
+    ObservationQueue ObservationQueueOptions // since v1.17.0; Length > 0: RawHook, Closed observation, drop observer, reader logs off the reader
     MaxFileReadAll      int64 // FileReadAll, DownloadFile; 0 → 2^32−1, < 0 no limit
     MaxNameListAll      int   // GetNameListAll; 0 → 1,000,000, < 0 no limit
     MaxFileDirectoryAll int   // FileDirectoryAll; 0 → 1,000,000, < 0 no limit
@@ -980,11 +981,31 @@ type ReportQueueOptions struct {
     Full   ReportQueueFull // ReportDropNewest (default), ReportDropOldest, ReportWait
 }
 
+type ObservationQueueOptions struct { // since v1.17.0
+    Length   int        // observations the queue holds; ≤ 0 → no queue (the default)
+    LogLevel slog.Level // lowest level the reader logs through the queue; zero → Info
+}
+
+type ObservationStats struct { // Client.ObservationStats(), since v1.17.0
+    Delivered, Dropped, Exited uint64 // of the observation queue
+    Anomalies uint64                  // PDUs the reader could not use, with or without a queue
+}
+
 const (
     RawHookSend = "send"
     RawHookRecv = "recv"
 )
 ```
+
+`ObservationQueue` moves the observational application code that the client
+otherwise runs on its reader goroutine, or on the goroutine that writes a PDU,
+to one goroutine of the client with a bounded, ordered queue: the `RawHook` in
+both directions, the ConnectionClosed observation of `Metrics`, the
+`ReportDropObserver` and the records the reader logs. Use it, with
+`ReportQueue`, when any of these may block: by default one that blocks holds
+every response of the association and `Client.Done` (see
+[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) and
+[RACE_NOTES.md](RACE_NOTES.md#application-callbacks)).
 
 `RequestTimeout` applies to every confirmed request whose context has no earlier
 deadline; on expiry the request fails with `ErrInvokeTimeout` and
@@ -1068,8 +1089,17 @@ type ServerOptions struct {
     MaxNVLMembers      int // members of a peer-defined NVL; 0 → 1000, < 0 refuses DefineNamedVariableList
     MaxOpenFiles       int // open files per association; 0 → 32, < 0 refuses FileOpen
     MaxAssociations    int // associations held at a time; 0 → 100, < 0 refuses every association
+    ServeJoinTimeout   time.Duration // since v1.17.0; > 0 bounds ListenAndServe's wait for its Serve goroutines; 0 waits for all
 }
 ```
+
+`ServeJoinTimeout` bounds how long `ListenAndServe`, once its accept loop has
+stopped, waits for the `Serve` goroutines it started. One still inside a
+handler, `Variable` or provider then is counted as abandoned and keeps its
+`MaxAssociations` slot until the callback returns; its association is already
+ended and no further callback is called for it. Zero, the default, waits for
+all of them, so a callback that never returns keeps `ListenAndServe` from
+returning.
 
 The AARQ beyond `MaxAssociations` is answered with AARE rejected-transient and an
 Initiate-ErrorPDU resource capability-unavailable (ISO 9506-2 clause 7.4.1), before the

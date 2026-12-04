@@ -44,6 +44,11 @@ type DialOptions struct {
 	// not wait for it. A hook that blocks holds its request (its caller
 	// returns when its context ends), the caller of Close or Abort for
 	// their own PDUs, or the reader and so every response.
+	//
+	// With [DialOptions.ObservationQueue], both directions are delivered
+	// instead on the client's observation goroutine, in order, with a copy
+	// of each payload, and a hook that blocks holds only that goroutine
+	// (see [ObservationQueueOptions]). Use it when the hook may block.
 	RawHook func(direction string, raw []byte)
 
 	// Metrics, when non-nil, receives request and connection events (see
@@ -85,6 +90,16 @@ type DialOptions struct {
 	// report on the reader goroutine before the next PDU is read, as
 	// before v1.11.0. See [ReportQueueOptions].
 	ReportQueue ReportQueueOptions
+
+	// ObservationQueue, with a positive Length, delivers the observational
+	// application code that otherwise runs on the reader goroutine or on
+	// the goroutine that writes a PDU (the RawHook, the ConnectionClosed
+	// observation, the ReportDropObserver and the records the reader logs)
+	// through a bounded queue that one goroutine of the client drains, so
+	// that a callback that blocks does not hold up the responses to
+	// confirmed requests, Close or [Client.Done]. The zero value calls them
+	// synchronously, as before v1.17.0. See [ObservationQueueOptions].
+	ObservationQueue ObservationQueueOptions
 
 	// MaxFileReadAll bounds the file data, in octets, that
 	// [Client.FileReadAll] and [Client.DownloadFile] keep; more ends them

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -949,5 +951,48 @@ func TestClient_OnInformationReport(t *testing.T) {
 	r = <-reports
 	if r.ListName == nil || *r.ListName != list || len(r.Variables) != 0 || len(r.Values) != 2 || !r.Values[1].Equal(mms.NewInteger(3)) {
 		t.Errorf("named-list report = %+v", r)
+	}
+}
+
+// With an observation queue, a RawHook that blocks holds neither the
+// reader nor the writer: requests complete while it is held, and the
+// observations are delivered and counted once it is released.
+func TestClient_ObservationQueue(t *testing.T) {
+	m := startModel(t)
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var once sync.Once
+	var arm atomic.Bool // the association's own PDUs pass before
+	c := dial(t, m.addr, mms.DialOptions{
+		ObservationQueue: mms.ObservationQueueOptions{Length: 64},
+		RawHook: func(string, []byte) {
+			if !arm.Load() {
+				return
+			}
+			once.Do(func() {
+				entered <- struct{}{}
+				<-gate
+			})
+		},
+	})
+	arm.Store(true)
+	ctx := timeout(t)
+	if _, err := c.Identify(ctx); err != nil {
+		t.Fatalf("Identify: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("the RawHook was not called")
+	}
+	for range 3 {
+		if _, err := c.Identify(ctx); err != nil {
+			t.Fatalf("Identify while the RawHook is held: %v", err)
+		}
+	}
+	close(gate)
+	eventually(t, "observations delivered", func() bool { return c.ObservationStats().Delivered >= 8 })
+	if st := c.ObservationStats(); st.Dropped != 0 || st.Exited != 0 || st.Anomalies != 0 {
+		t.Errorf("ObservationStats = %+v, want nothing dropped, exited or anomalous", st)
 	}
 }
