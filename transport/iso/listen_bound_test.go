@@ -95,7 +95,7 @@ func closedByListener(c net.Conn) bool {
 // peers, a further connection is closed at once and counted, and the
 // accept loop goes on: when a place is free again, the next connection
 // handshakes. Close returns after every handshake goroutine stopped
-// (L15). At v1.14.1 the loop waited for a place instead, and the
+// (L15). Before v1.15.0 the loop waited for a place instead, and the
 // connection stayed queued.
 func TestListener_HandshakeCapacityRefusesAtOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -103,11 +103,20 @@ func TestListener_HandshakeCapacityRefusesAtOnce(t *testing.T) {
 		pl := newPipeListener(n + 1)
 		l := NewListener(pl, WithHandshakeTimeout(-1))
 		startAcceptLoop(l)
-		peers := silentPeers(t, pl, n, nil)
+		// The two connections beyond capacity come from a TCP peer: their
+		// refusal gives that peer's places back as well.
+		peers := silentPeers(t, pl, maxPendingHandshakes, nil)
+		peers = append(peers, silentPeers(t, pl, n-maxPendingHandshakes, peerAt("192.0.2.9"))...)
 		synctest.Wait()
 		st := l.Stats()
 		if st.Handshaking != maxPendingHandshakes || st.RefusedCapacity != 2 || len(pl.conns) != 0 {
 			t.Fatalf("%+v, %d queued; want %d handshaking, 2 refused, none queued", st, len(pl.conns), maxPendingHandshakes)
+		}
+		l.peerMu.Lock()
+		held := len(l.peers)
+		l.peerMu.Unlock()
+		if held != 0 {
+			t.Fatalf("refused connections still hold the places of %d peers", held)
 		}
 		for i, c := range peers {
 			if got, want := closedByListener(c), i >= maxPendingHandshakes; got != want {
