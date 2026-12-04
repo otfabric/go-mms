@@ -79,7 +79,9 @@ Both sides also enforce the negotiated `dataStructureNestingLevel` (ISO 9506-2 c
 | Limit | Default | Configured by | Location | Behavior |
 |-------|--------:|---------------|----------|----------|
 | TLS + COTP handshake per accepted connection | 10 s | `iso.WithHandshakeTimeout` (0 → default, negative disables) | `transport/iso/listen.go` | Peer closed and logged; never blocks `Accept` for others |
-| Pending handshakes per `iso.Listener` | 64 | fixed (`maxPendingHandshakes`) | `transport/iso/listen.go` | Connections handshaking or waiting for `Accept`; further connections wait in the kernel backlog |
+| Pending handshakes per `iso.Listener` | 64 | fixed (`maxPendingHandshakes`) | `transport/iso/listen.go` | Connections in their TLS and COTP handshakes; a further connection is closed when it is accepted (`ListenerStats.RefusedCapacity`) |
+| Pending handshakes per peer IP address | 8 | fixed (`maxPendingPerPeer`) | `transport/iso/listen.go` | A further connection from that address is closed when it is accepted (`ListenerStats.RefusedPeer`); connections without a TCP address are not grouped |
+| Handshaken connections waiting for `Accept` | 64 | fixed (`maxAdmitted`) | `transport/iso/listen.go` | Counted apart from the handshakes; a further one is closed after its handshake (`ListenerStats.RefusedAdmitted`) |
 | Temporary accept error backoff | 5 ms → 1 s | fixed | `transport/iso/listen.go` | Doubles per consecutive error, resets on success |
 | Association (AARQ → Authenticate → AARE) | 30 s | `ServerOptions.AssociationTimeout` (0 → default, negative disables) | `server.go` | Transport closed; `Serve` returns `ErrAssociationFailed` |
 | Server wait for A-RELEASE after Conclude | 2 s | `ServerOptions.ReleaseTimeout` (0 → default, negative does not wait) | `internal/serverconn/release.go` | Association ends normally |
