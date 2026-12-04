@@ -39,7 +39,9 @@ var apiCoverage = map[string][]string{
 	"Client.GetVariableAccessAttributes":     {"TestClient_GetVariableAccessAttributes", "TestValues_RoundTrip"},
 	"Client.Identify":                        {"TestClient_Identify", "TestServer_HandleIdentify_HandleStatus"},
 	"Client.Negotiated":                      {"TestClient_Negotiated", "TestClient_NewClient"},
+	"Client.FlushObservations":               {"TestClient_ObservationQueue"},
 	"Client.ObservationStats":                {"TestClient_ObservationQueue"},
+	"Client.ReportStats":                     {"TestClient_ReportQueueOverflow"},
 	"Client.ObtainFile":                      {"TestClient_ObtainFile"},
 	"Client.OnInformationReport":             {"TestClient_OnInformationReport", "TestServer_Broadcast"},
 	"Client.SetInformationReportInterceptor": {"TestClient_SetInformationReportInterceptor"},
@@ -63,6 +65,7 @@ var apiCoverage = map[string][]string{
 	"Client.WriteObject":                     {"TestClient_ReadObject_WriteObject", "TestServerConn_RegisterVariable"},
 	"Client.WriteVariables":                  {"TestClient_ReadVariables_WriteVariables"},
 
+	"Server.Abandoned":                 {"TestServer_Shutdown_InFlight"},
 	"Server.Broadcast":                 {"TestServer_Broadcast", "TestClient_OnInformationReport"},
 	"Server.Connections":               {"TestServer_Connections"},
 	"Server.HandleIdentify":            {"TestServer_HandleIdentify_HandleStatus"},

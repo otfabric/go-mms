@@ -33,22 +33,21 @@ type DialOptions struct {
 	// level specifically. It is intended for packet capture and replay
 	// tooling.
 	//
-	// The hook runs synchronously, with no lock of the client held. A
-	// send is reported on the goroutine that wrote it, right after the
-	// write and with a copy of the payload that the hook owns; only PDUs
-	// whose write was attempted are reported. Concurrent requests may
-	// reach the hook in another order than the wire, and the response to
-	// a request may be reported before the request. A receive is reported
-	// on the reader goroutine, which reads nothing else while the hook
-	// runs. The hook may call [Client.Abort] and [Client.Close]; they do
-	// not wait for it. A hook that blocks holds its request (its caller
-	// returns when its context ends), the caller of Close or Abort for
-	// their own PDUs, or the reader and so every response.
-	//
-	// With [DialOptions.ObservationQueue], both directions are delivered
-	// instead on the client's observation goroutine, in order, with a copy
-	// of each payload, and a hook that blocks holds only that goroutine
-	// (see [ObservationQueueOptions]). Use it when the hook may block.
+	// Since v1.18.0 both directions are delivered through the client's
+	// observation queue ([DialOptions.ObservationQueue]): on the client's
+	// observation goroutine, one at a time, in the order they were
+	// queued, with a copy of each payload that the hook owns, and with no
+	// lock of the client held. A send is queued right after its write
+	// (only PDUs whose write was attempted are reported), a receive as
+	// soon as the reader read it, so the response to a request may be
+	// delivered before the request when the two cross. A hook that blocks
+	// holds only the observation goroutine: neither the reader, nor the
+	// goroutine that wrote the PDU, nor Close or Abort past their context.
+	// While the queue is full observations are dropped and counted in
+	// [ObservationStats.Dropped]; a capture tool compares that count
+	// before and after what it captured, and calls
+	// [Client.FlushObservations] to wait for what was queued. The hook may
+	// call [Client.Abort] and [Client.Close]; they do not wait for it.
 	RawHook func(direction string, raw []byte)
 
 	// Metrics, when non-nil, receives request and connection events (see
@@ -83,22 +82,29 @@ type DialOptions struct {
 	// the transport (the behaviour before v1.8.0).
 	ReleaseTimeout time.Duration
 
-	// ReportQueue, with a positive Length, delivers InformationReports to
-	// the [InformationReportHandler] through a queue that one goroutine
-	// drains, so a handler that takes its time does not hold up the
-	// responses to confirmed requests. The zero value delivers each
-	// report on the reader goroutine before the next PDU is read, as
-	// before v1.11.0. See [ReportQueueOptions].
+	// ReportQueue sizes the queue through which the client delivers
+	// InformationReports to the [InformationReportHandler]: one goroutine
+	// of the client drains it, so a handler that takes its time or blocks
+	// does not hold up the responses to confirmed requests. A report the
+	// full queue cannot take is lost, counted, and announced to the
+	// handler on the next report it delivers
+	// ([InformationReportIndication.LostBefore]). The zero value is a
+	// queue of 1024 reports that drops the newest. Since v1.18.0 there is
+	// always a queue; before, the zero value delivered each report on the
+	// reader goroutine. See [ReportQueueOptions].
 	ReportQueue ReportQueueOptions
 
-	// ObservationQueue, with a positive Length, delivers the observational
-	// application code that otherwise runs on the reader goroutine or on
-	// the goroutine that writes a PDU (the RawHook, the ConnectionClosed
-	// observation, the ReportDropObserver and the records the reader logs)
-	// through a bounded queue that one goroutine of the client drains, so
+	// ObservationQueue sizes the queue through which the client delivers
+	// the observational application code that would otherwise run on the
+	// reader goroutine or on the goroutine that writes a PDU (the RawHook,
+	// the ConnectionClosed observation, the ReportDropObserver and the
+	// records the reader logs): one goroutine of the client drains it, so
 	// that a callback that blocks does not hold up the responses to
-	// confirmed requests, Close or [Client.Done]. The zero value calls them
-	// synchronously, as before v1.17.0. See [ObservationQueueOptions].
+	// confirmed requests, Close or [Client.Done]. A full queue drops,
+	// counted. The zero value is a queue of 1024 observations. Since
+	// v1.18.0 there is always a queue when a RawHook, Metrics or Logger is
+	// set; before, the zero value called them synchronously. See
+	// [ObservationQueueOptions].
 	ObservationQueue ObservationQueueOptions
 
 	// MaxFileReadAll bounds the file data, in octets, that
@@ -122,42 +128,78 @@ type DialOptions struct {
 // ReportQueueOptions configures the InformationReport queue of
 // [DialOptions.ReportQueue].
 //
-// With a queue, the reader goroutine queues each report and goes on
-// reading; one delivery goroutine calls the handler for the queued
-// reports in the order they arrived. A report and a response that arrive
-// close together may then reach the application in the other order. When
-// the peer ends the association, the reports already queued are still
-// delivered. Once [Client.Close] or [Client.Abort] has started, no further
-// report is delivered: the delivery goroutine takes the queued reports out
-// without delivering them, so that a reader waiting for room reads the
-// Conclude-Response. Close and Abort wait for the delivery goroutine,
-// bounded by their context, except for a handler that was running when
-// they were called (as without a queue, so that the handler can call
-// them): the delivery goroutine then stops after the handler returns.
+// The reader goroutine queues each report and goes on reading; one
+// delivery goroutine calls the handler for the queued reports in the
+// order they arrived, one at a time. A report and a response that arrive
+// close together may then reach the application in the other order (use
+// [Client.SetInformationReportInterceptor] where that order matters).
+// When the peer ends the association, the reports already queued are
+// still delivered. Once [Client.Close] or [Client.Abort] has started, no
+// further report is delivered: the delivery goroutine takes the queued
+// reports out without delivering them, counted in
+// [ReportStats.Discarded]. Close and Abort wait for the delivery
+// goroutine, bounded by their context, except for a handler that was
+// running when they were called (so that the handler can call them): the
+// delivery goroutine then stops after the handler returns.
+//
+// # Saturation
+//
+// The queue holds Length reports and at most max(4 MiB, Length × 4 KiB)
+// of PDU octets (an empty queue takes a report of any size). No queue
+// can promise that a handler that keeps up on average never loses a
+// report: a burst, or a pause of the handler's goroutine, can exceed it.
+// When a report arrives at a full queue, reports are lost as Full says.
+// A loss is never silent:
+//   - the next report the handler gets carries the number of reports lost
+//     right before it in [InformationReportIndication.LostBefore];
+//   - [Client.ReportStats] counts it in Lost, readable while the handler
+//     blocks;
+//   - a [Metrics] that implements [ReportDropObserver] gets one event per
+//     lost report, on the observation goroutine, not on the handler's;
+//   - the first loss of an overflow episode is logged at Warn ("mms:
+//     report queue full, reports lost"), the others at Debug.
+//
+// This local delivery overflow is not the overflow of a server's report
+// buffer (IEC 61850 BufOvfl, which the server reports inside its
+// reports), and the client never sets or clears the server's flag. For
+// what an IEC 61850 client does after a loss, for unbuffered and
+// buffered reports (SqNum, EntryID, resynchronisation), see
+// KNOWN_LIMITATIONS.md.
 type ReportQueueOptions struct {
 	// Length is the number of reports the queue holds. Zero or a negative
-	// value means no queue.
+	// value means 1024. Since v1.18.0 no value turns the queue off.
 	Length int
 
-	// Full is what happens to a report that arrives while the queue holds
-	// Length reports. The zero value is [ReportDropNewest].
+	// Full is what happens when a report arrives while the queue is full.
+	// The zero value is [ReportDropNewest].
 	Full ReportQueueFull
+
+	// WaitTimeout bounds how long the reader waits for room with
+	// [ReportWait]. Zero or a negative value means 1s. Other policies
+	// ignore it.
+	WaitTimeout time.Duration
 }
 
-// ReportQueueFull says what a full report queue does with a report that
-// arrives. A dropped report is logged at Debug level and reported to a
-// [Metrics] that implements [ReportDropObserver].
+// ReportQueueFull says what a full report queue does when a report
+// arrives. Every lost report is announced and counted as
+// [ReportQueueOptions] describes.
 type ReportQueueFull int
 
 // Policies of a full report queue.
 const (
-	// ReportDropNewest drops the report that arrives.
+	// ReportDropNewest loses the report that arrives. The reports queued
+	// are delivered; the next report queued announces the loss.
 	ReportDropNewest ReportQueueFull = iota
-	// ReportDropOldest drops the oldest queued report and queues the one
-	// that arrives.
+	// ReportDropOldest loses the oldest queued report and queues the one
+	// that arrives. The report queued after the lost one announces it.
 	ReportDropOldest
-	// ReportWait makes the reader wait until the queue has room: no
-	// report is dropped, and no response is read while it waits.
+	// ReportWait makes the reader wait for room, at most
+	// [ReportQueueOptions.WaitTimeout], and then loses the report that
+	// arrives, as ReportDropNewest. No response is read while the reader
+	// waits. Once a wait has expired the reader does not wait again until
+	// the handler has taken a report out of the queue, so a handler that
+	// blocks holds the responses for at most one WaitTimeout. Before
+	// v1.18.0 the reader waited without a bound.
 	ReportWait
 )
 

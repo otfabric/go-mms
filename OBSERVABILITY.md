@@ -52,7 +52,11 @@ Semantics:
   transport implements `RemoteAddrTransport`.
 - `ObserveReportDropped` is optional: a `Metrics` that also implements
   `ReportDropObserver` is called once per InformationReport that a full
-  `DialOptions.ReportQueue` drops, on the reader goroutine. `NopMetrics`
+  `DialOptions.ReportQueue` loses, on the client's observation goroutine
+  (since v1.18.0; before, without an observation queue, on the reader).
+  `Client.ReportStats().Lost` counts the same losses without a `Metrics`,
+  and the next delivered report announces them in
+  `InformationReportIndication.LostBefore`. `NopMetrics`
   implements it. The client finds it by a type assertion on the
   configured `Metrics` value: a wrapper around another `Metrics` must
   implement and forward `ObserveReportDropped`, or drops go unreported
@@ -250,13 +254,13 @@ or written. There is effectively zero overhead.
 
 ### Logging on the client's reader
 
-By default the client's reader goroutine calls the handler of
-`DialOptions.Logger` for the lines it logs (association ended, unexpected
-or malformed PDUs, responses to unknown invoke IDs), and reads nothing while
-the handler runs. With `DialOptions.ObservationQueue` (since v1.17.0) the
-reader decides the level itself (`ObservationQueueOptions.LogLevel`, Info by
-default) and queues each record; the client's observation goroutine calls
-`Enabled` and `Handle`. A full queue drops records, counted in
+The client's reader goroutine never calls the handler of `DialOptions.Logger`
+(since v1.18.0; before, it did unless `DialOptions.ObservationQueue` was set).
+For the lines it logs (association ended, unexpected or malformed PDUs,
+responses to unknown invoke IDs, report-queue losses) the reader decides the
+level itself (`ObservationQueueOptions.LogLevel`, Info by default: set
+`slog.LevelDebug` to receive its Debug lines) and queues each record; the
+client's observation goroutine calls `Enabled` and `Handle`. A full queue drops records, counted in
 `Client.ObservationStats().Dropped`; `ObservationStats().Anomalies` counts
 the PDUs the reader could not use, with or without a queue. A value in a
 queued record that has methods (an error) is formatted when the record is
@@ -361,7 +365,7 @@ server messages carry `role=server`, and per-association ones
 | `mms: reader loop PDU size error` | `error` | Received PDU exceeds the negotiated size |
 | `mms: reader loop PDU error` | `error` | MMS PDU decode failure in reader |
 | `mms: discarding late response during shutdown` | `invoke_id` | Response arrives after Close started |
-| `mms: report queue full, report dropped` | `dropped` | A report arrived while `DialOptions.ReportQueue` was full (`ReportDropNewest`, `ReportDropOldest`) |
+| `mms: report queue full, report dropped` | `dropped` | A report was lost because `DialOptions.ReportQueue` was full; one line per lost report |
 
 #### Client — Warn Level
 
@@ -375,6 +379,7 @@ server messages carry `role=server`, and per-association ones
 | `mms: reader got response for unknown invoke ID` | `invoke_id` | Response with no pending request |
 | `mms: reader cannot decode InformationReport` | `error` | Malformed InformationReport |
 | `mms: reader cannot convert InformationReport` | `error` | InformationReport conversion failure |
+| `mms: report queue full, reports lost` | `lost`, `queue_length`, `full` | The first report lost in an overflow episode of `DialOptions.ReportQueue` (since v1.18.0); `lost` is the total so far. The episode ends when a report is queued again |
 
 #### Client — Error Level
 
@@ -508,13 +513,19 @@ The `direction` parameter is `mms.RawHookSend` (`"send"`) or
 **Ownership note:** The `data` slice may be reused after the callback
 returns. Copy it if you need to retain the data.
 
-The hook runs synchronously by default: a receive on the reader goroutine,
-which reads nothing else meanwhile, a send on the goroutine that wrote the
-PDU. A hook that may block (writing to a file or a pipe) should be used with
-`DialOptions.ObservationQueue` (since v1.17.0): both directions are then
-delivered in order on the client's observation goroutine, each with a copy
-of the payload that the hook owns, and a full queue drops payloads, counted
-in `Client.ObservationStats().Dropped`.
+Since v1.18.0 both directions are delivered in order on the client's
+observation goroutine (`DialOptions.ObservationQueue`), each with a copy of the
+payload that the hook owns: a hook that blocks (writing to a file or a pipe)
+holds neither the reader nor the goroutine that wrote the PDU. The PDUs of the
+orderly release that `Close` makes are delivered too, before the
+ConnectionClosed observation. A full queue drops payloads, counted in
+`Client.ObservationStats().Dropped`: a capture tool compares that count before
+and after what it captured. Because delivery is asynchronous, the hook may see a
+request's PDUs after the request returned; call `Client.FlushObservations` to
+wait for them. The association request and its answer are reported on the
+goroutine of `Dial` or `NewClient`, before the queue exists. Before v1.18.0 the
+hook ran synchronously by default (a receive on the reader, a send on the
+goroutine that wrote it).
 
 `RawHook` is only available on the client side (`DialOptions`). The server
 does not currently expose a raw hook.

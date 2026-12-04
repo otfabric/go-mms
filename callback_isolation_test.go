@@ -506,12 +506,12 @@ func TestObservationQueue_ClosedObservationHasItsPlace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q := newObsQueue(1, slog.New(discardHandler{}))
 		var got []string
-		q.put(func() { got = append(got, "a") })
-		if q.put(func() { got = append(got, "b") }) {
+		q.put(func() { got = append(got, "a") }, 0)
+		if q.put(func() { got = append(got, "b") }, 0) {
 			t.Fatal("a full queue took an observation")
 		}
 		q.finish(func() { got = append(got, "closed") })
-		if q.put(func() { got = append(got, "late") }) {
+		if q.put(func() { got = append(got, "late") }, 0) {
 			t.Fatal("the queue took an observation after its last")
 		}
 		go q.deliver()
@@ -553,7 +553,7 @@ func TestObservationQueue_PanickingLogHandler(t *testing.T) {
 	h := queuedHandler{h: panicHandler{slog.NewTextHandler(&bytes.Buffer{}, nil)}, q: q}
 	slog.New(h).Warn("x")
 	delivered := false
-	q.put(func() { delivered = true })
+	q.put(func() { delivered = true }, 0)
 	q.finish(nil)
 	q.deliver()
 	if !delivered || q.dropped.Load() != 1 {
@@ -611,23 +611,27 @@ func TestSendReject_FailureLoggedOnReaderLogger(t *testing.T) {
 	}
 }
 
-// With an observation queue, the ConnectionClosed observation is the last
-// one: the RawHook observations of the release Close makes after the
-// reader ended (the RLRQ and the RLRE) are dropped and counted.
-func TestObservationQueue_ReleaseAfterReaderDropped(t *testing.T) {
+// The ConnectionClosed observation is the last one, and the RawHook
+// observations of the release that Close makes after the reader ended (the
+// RLRQ and the RLRE) are delivered before it: Close holds their place in
+// the queue. Until v1.17.0, with the then opt-in queue, they were dropped,
+// and a capture never showed the orderly release.
+func TestObservationQueue_ReleaseObservedBeforeClosed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
 		var seen []string
-		c, served := obsDial(t, identifyServer(t), 16, DialOptions{RawHook: func(d string, _ []byte) {
+		record := func(d string) {
 			mu.Lock()
 			seen = append(seen, d)
 			mu.Unlock()
-		}})
+		}
+		c, served := obsDial(t, identifyServer(t), 16, DialOptions{
+			RawHook: func(d string, _ []byte) { record(d) },
+			Metrics: &closeFromObserver{fn: func() { record("closed") }},
+		})
 		if _, err := c.Identify(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		// Close does not wait for an observation it finds running, and
-		// then drops the rest: let the Identify's be delivered first.
 		synctest.Wait()
 		if err := c.Close(context.Background()); err != nil {
 			t.Fatalf("Close: %v", err)
@@ -635,14 +639,18 @@ func TestObservationQueue_ReleaseAfterReaderDropped(t *testing.T) {
 		<-c.obs.done
 		_ = waitServe(t, served)
 		st := c.ObservationStats()
-		if st.Dropped != 2 || st.Delivered != 4 {
-			t.Errorf("Dropped = %d, Delivered = %d, want 2 (the RLRQ and the RLRE) and 4 (the Identify and the Conclude, each way)", st.Dropped, st.Delivered)
+		if st.Dropped != 0 || st.Delivered != 7 {
+			t.Errorf("Dropped = %d, Delivered = %d, want 0 and 7 (the Identify, the Conclude and the release, each way, then Closed)", st.Dropped, st.Delivered)
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		// The AARQ and AARE are seen during Dial, before the queue exists.
-		if uint64(len(seen)) != st.Delivered+2 {
-			t.Errorf("RawHook saw %d PDUs, Delivered = %d, want Delivered + 2 (the association)", len(seen), st.Delivered)
+		// The AARQ and AARE are seen during Dial, before the queue
+		// exists. A request's send-side observation is queued after its
+		// write, so a response may be observed before it: only the
+		// number of each and the last are fixed.
+		if len(seen) != 9 || !slices.Equal(seen[:2], []string{"send", "recv"}) || seen[8] != "closed" ||
+			countOf(seen, "send") != 4 || countOf(seen, "recv") != 4 {
+			t.Errorf("seen %v, want send and recv (Dial), then 3 send and 3 recv in any order, then closed", seen)
 		}
 	})
 }
@@ -678,7 +686,7 @@ func (tr *lateSendTransport) Send(ctx context.Context, data []byte) error {
 // association is open is delivered also when the reader ends the
 // association before the writer queues it: here the Conclude-Response is
 // read and the reader ends before Close queues the observation of its
-// Conclude-Request. Only the release after the reader ended is dropped.
+// Conclude-Request. The release after the reader ended is delivered too.
 func TestObservationQueue_SendObservedWhenReaderEndsFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
@@ -707,14 +715,17 @@ func TestObservationQueue_SendObservedWhenReaderEndsFirst(t *testing.T) {
 		<-c.obs.done
 		_ = waitServe(t, served)
 		st := c.ObservationStats()
-		if st.Dropped != 2 || st.Delivered != 2 {
-			t.Errorf("Dropped = %d, Delivered = %d, want 2 (the RLRQ and the RLRE) and 2 (the Conclude-Request and its response)", st.Dropped, st.Delivered)
+		if st.Dropped != 0 || st.Delivered != 4 {
+			t.Errorf("Dropped = %d, Delivered = %d, want 0 and 4 (the Conclude and the release, each way)", st.Dropped, st.Delivered)
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		want := []string{RawHookSend, RawHookRecv, RawHookSend, RawHookRecv} // the association, then the Conclude
-		if !slices.Equal(seen, want) && !slices.Equal(seen, []string{RawHookSend, RawHookRecv, RawHookRecv, RawHookSend}) {
-			t.Errorf("RawHook saw %v, want the association and both PDUs of the Conclude", seen)
+		// The association, the Conclude (its response may be queued
+		// first), then the release.
+		want := []string{RawHookSend, RawHookRecv, RawHookSend, RawHookRecv, RawHookSend, RawHookRecv}
+		crossed := []string{RawHookSend, RawHookRecv, RawHookRecv, RawHookSend, RawHookSend, RawHookRecv}
+		if !slices.Equal(seen, want) && !slices.Equal(seen, crossed) {
+			t.Errorf("RawHook saw %v, want the association, the Conclude and the release", seen)
 		}
 	})
 }
@@ -1118,4 +1129,15 @@ func TestObservationQueue_RawHookCallsClient(t *testing.T) {
 		}
 		_ = waitServe(t, served)
 	})
+}
+
+// countOf returns how often v occurs in s.
+func countOf(s []string, v string) int {
+	n := 0
+	for _, x := range s {
+		if x == v {
+			n++
+		}
+	}
+	return n
 }

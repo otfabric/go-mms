@@ -314,11 +314,11 @@ func (m *establishedSignal) ObserveConnection(ev ConnectionEvent) {
 	}
 }
 
-// TestGoexit_ClientCallbacks: a callback of the client that calls
-// runtime.Goexit on the reader or writer goroutine ends the association
-// with ErrCallbackExited instead of leaving it without a reader; one on
-// the report delivery goroutine loses the report in hand and delivery
-// goes on.
+// TestGoexit_ClientCallbacks: the interceptor, which runs on the reader,
+// ends the association with ErrCallbackExited when it calls
+// runtime.Goexit, instead of leaving it without a reader; a callback on
+// the report delivery or the observation goroutine ends only that
+// goroutine, which is restarted, and the association goes on.
 func TestGoexit_ClientCallbacks(t *testing.T) {
 	report := func(t *testing.T, srv *Server) {
 		t.Helper()
@@ -361,23 +361,6 @@ func TestGoexit_ClientCallbacks(t *testing.T) {
 		}
 	}
 
-	t.Run("InformationReportHandler on the reader", func(t *testing.T) {
-		srv, est := newServer()
-		ev := &eventLog{}
-		c, _, err := dialServer(t, srv, DialOptions{Metrics: ev})
-		if err != nil {
-			t.Fatal(err)
-		}
-		associated(t, est)
-		c.OnInformationReport(func(*InformationReportIndication) { runtime.Goexit() })
-		report(t, srv)
-		ended(t, c)
-		ev.mu.Lock()
-		defer ev.mu.Unlock()
-		if last := ev.conns[len(ev.conns)-1]; last.State != ConnectionClosed || !errors.Is(last.Err, ErrCallbackExited) {
-			t.Fatalf("closed event = %+v", last)
-		}
-	})
 	t.Run("InformationReportInterceptor", func(t *testing.T) {
 		srv, est := newServer()
 		c, _, err := dialServer(t, srv, DialOptions{})
@@ -389,11 +372,15 @@ func TestGoexit_ClientCallbacks(t *testing.T) {
 		report(t, srv)
 		ended(t, c)
 	})
-	t.Run("RawHook on the writer", func(t *testing.T) {
+	// Since v1.18.0 the RawHook runs on the observation goroutine in both
+	// directions: a Goexit ends only that goroutine, which the client
+	// restarts and counts; the association goes on. At v1.17.0, with the
+	// default options, it ended the association.
+	t.Run("RawHook on the observation goroutine", func(t *testing.T) {
 		srv, _ := newServer()
 		var armed atomic.Bool
-		c, _, err := dialServer(t, srv, DialOptions{RawHook: func(dir string, _ []byte) {
-			if dir == RawHookSend && armed.Load() {
+		c, _, err := dialServer(t, srv, DialOptions{RawHook: func(string, []byte) {
+			if armed.Load() {
 				runtime.Goexit()
 			}
 		}})
@@ -403,37 +390,26 @@ func TestGoexit_ClientCallbacks(t *testing.T) {
 		armed.Store(true)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := c.Identify(ctx); !errors.Is(err, ErrCallbackExited) {
+		if _, err := c.Identify(ctx); err != nil {
 			t.Fatalf("Identify = %v", err)
 		}
-		select {
-		case <-c.Done():
-		case <-time.After(5 * time.Second):
-			t.Fatal("association did not end")
-		}
-	})
-	t.Run("RawHook on the reader", func(t *testing.T) {
-		srv, _ := newServer()
-		var armed atomic.Bool
-		c, _, err := dialServer(t, srv, DialOptions{RawHook: func(dir string, _ []byte) {
-			if dir == RawHookRecv && armed.Load() {
-				runtime.Goexit()
-			}
-		}})
-		if err != nil {
+		if err := c.FlushObservations(ctx); err != nil {
 			t.Fatal(err)
 		}
-		armed.Store(true)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := c.Identify(ctx); !errors.Is(err, ErrCallbackExited) {
-			t.Fatalf("Identify = %v", err)
+		if n := c.ObservationStats().Exited; n != 2 {
+			t.Errorf("Exited = %d, want 2 (the request and its response)", n)
 		}
-		ended(t, c)
+		armed.Store(false)
+		if _, err := c.Identify(ctx); err != nil {
+			t.Fatalf("association after the Goexit: %v", err)
+		}
+		if err := c.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
 	})
 	t.Run("InformationReportHandler on the delivery goroutine", func(t *testing.T) {
 		srv, est := newServer()
-		c, _, err := dialServer(t, srv, DialOptions{ReportQueue: ReportQueueOptions{Length: 4}})
+		c, _, err := dialServer(t, srv, DialOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}

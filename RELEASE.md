@@ -1,5 +1,69 @@
 # go-mms Releases
 
+## v1.18.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.17.0
+
+Callback isolation by default (otfabric/engineering policy 1.10, ADR-0021; CONC-R01 and CONC-R02). The report queue, the observation queue and a finite `ServeJoinTimeout`, opt-in in v1.17.0, are now the defaults, and no option, value or zero value turns them off (minor, see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1180)). A full report queue announces its losses to the handler (`InformationReportIndication.LostBefore`) and in `Client.ReportStats`; `ReportWait` is bounded. New `Client.FlushObservations` and `Server.Abandoned`.
+
+Bounded in every configuration now: the parts of MMS-1, MMS-6 and MMS-9 (the reader's logging) that v1.17.0 bounded with `ObservationQueue`, MMS-7 (the report handler and `ReportWait`), and MMS-2 and MMS-5 for `ListenAndServe`. The `InformationReportInterceptor` stays on the reader by design: it orders reports against responses (IEC 61850-8-1, 20.11); it is documented as such and pinned by `TestReportInterceptorBeforeResponse`.
+
+The policy pin is not moved in this release: it waits for the independent review of ADR-0021 (Decision 6).
+
+### Breaking
+
+No exported identifier is removed or changed (gorelease: compatible, v1.18.0). Four defaults change. None has an option that restores the behaviour of v1.17.0: each would put application code back on the client's reader, which every response of the client needs, or let `ListenAndServe` wait without a bound.
+
+- **The `InformationReportHandler` always runs on the report delivery goroutine.** v1.17.0, with `ReportQueue.Length` zero (the default), called it on the reader: a handler that blocked held every response, the Conclude-Response of `Close` and `Client.Done`. Now `Length` zero or negative means 1024. Who notices: an application that relied on its handler having run before the response read after the report (use `SetInformationReportInterceptor`, which stays on the reader); an application that calls `Close` from the handler, which now completes instead of ending at its context.
+- **A full report queue loses reports and announces them.** The next delivered report carries the number lost right before it in `LostBefore`; `ReportStats().Lost` counts them, readable while the handler blocks; a `ReportDropObserver` gets one event per report on the observation goroutine (v1.17.0: on the reader, without a queue); the first loss of an overflow episode is logged at Warn (`mms: report queue full, reports lost`). This local loss is distinct from a server's BufOvfl. Who notices: an application whose handler is slower than its server for longer than the queue holds. Before, the same application held the client's responses instead. What to do: check `LostBefore` and resynchronise (example in [docs/upgrading.md](docs/upgrading.md#to-v1180); IEC 61850-7-2, 17.2 and 17.3); size `Length` from LIMITS.md.
+- **`ReportWait` is bounded.** The reader waits at most `ReportQueue.WaitTimeout` (new, 1 s by default; zero or negative means the default) for room, and after a wait that expired does not wait again until the handler has taken a report out; a report that finds no room is then lost as with `ReportDropNewest`, and announced. v1.17.0 waited without a bound, holding every response. Who notices: applications that chose `ReportWait` so that no report is lost.
+- **The observation queue is on whenever a `RawHook`, `Metrics` or `Logger` is set.** `ObservationQueue.Length` zero or negative means 1024. The `RawHook` in both directions, the ConnectionClosed observation, the `ReportDropObserver` and the reader's log records are delivered on one goroutine of the client, after the event, in order; a full queue (1024 entries or 4 MiB of payload) drops, counted in `ObservationStats.Dropped`. Who notices: capture tools that read what their `RawHook` recorded right after an operation returned, or attribute a PDU to the operation running when the hook was called (call `Client.FlushObservations` first); applications that expect the ConnectionClosed observation before `Close` returns; applications that logged the reader's Debug records (set `ObservationQueue.LogLevel` to `slog.LevelDebug`).
+- **`ServeJoinTimeout` zero or negative means 5 s.** `ListenAndServe` returns at most that long after its accept loop stopped; a `Serve` goroutine still inside a callback is abandoned, logged, counted in the new `Server.Abandoned`, and keeps its `MaxAssociations` slot until the callback returns, so abandoned goroutines stay at most `MaxAssociations` however often `ListenAndServe` starts again. v1.17.0 waited for every one by default. Who notices: servers whose callbacks need longer than 5 s after `Shutdown` (raise `ServeJoinTimeout`; there is no unbounded value).
+
+### Consumers
+
+Assessed at their `main` on 2026-12-04:
+
+- **go-iec61850** (go-mms v1.17.0): sets the interceptor (control model, stays on the reader) and the report handler, which now runs on the delivery goroutine; its `OverflowBlock` then holds that goroutine, not the reader. Its documentation of `DialOptions.MMS` describes the v1.17.0 default and needs updating; it should map `LostBefore` to its subscribers. Bumped in its own release.
+- **iec61850-explorer** (go-mms v1.16.0): its wire recorder (`internal/engine/wire.go`) attributes a PDU to the operation active when the `RawHook` is called. With the queue always on, it must call `FlushObservations` (through go-iec61850's `Client.MMS()`) before it commits an operation's units. Bumped in its own PR with that change.
+- **go-mms-trace** and **iec61850ctl** (go-mms v1.16.0): set no client option of go-mms directly. iec61850ctl serves with `ListenAndServe`, which now returns within 5 s of its context ending. No change needed beyond the bump.
+
+### Added
+
+- `InformationReportIndication.LostBefore`: the number of reports lost by the report queue right before this one.
+- `Client.ReportStats` and `ReportStats{Delivered, Lost, Discarded, Queued}`.
+- `ReportQueueOptions.WaitTimeout`: the bound of a `ReportWait` wait.
+- `ReportQueueFull.String`.
+- `Client.FlushObservations(ctx)`: waits until the observations queued before the call are delivered.
+- `Server.Abandoned`: the `Serve` goroutines `ListenAndServe` stopped waiting for.
+
+### Changed
+
+- The report and observation queues also hold at most max(4 MiB, Length × 4 KiB) of PDU octets.
+- The `RawHook` observations of the release that `Close` makes after the Conclude are delivered, before the ConnectionClosed observation; v1.17.0 dropped them with `ObservationQueue`.
+- A `RawHook` that calls `runtime.Goexit` ends only the observation goroutine, which is restarted, and the association goes on.
+
+### Documentation
+
+KNOWN_LIMITATIONS.md (report loss under saturation and the recovery of IEC 61850 clients; application code on the client's reader), LIMITS.md (sizing of the report queue: libiec61850 65536 octets per buffered RCB, go-iec61850 1000 entries), RACE_NOTES.md, TESTING.md (C1–C12 rows), TIMEOUT_AND_CLOSE.md, OBSERVABILITY.md, API.md, docs/upgrading.md, the documentation of `DialOptions`, `ReportQueueOptions`, `ObservationQueueOptions`, `RawHook`, `OnInformationReport`, `SetInformationReportInterceptor`, `ServerOptions.ServeJoinTimeout`, `ListenAndServe`; docs/api.
+
+### Testing
+
+Deterministic with gates and `testing/synctest`. With the default options, each of these fails at v1.17.0 and passes now (shown by running equivalent tests against v1.17.0):
+
+- C1: `TestDefault_BlockedReportHandlerHoldsNoResponse`, `TestClose_RecvHookHeld_ReturnsAtContext`, `TestRawHookSend_HeldHookHoldsOnlyItsRequest`.
+- C1, C6: `TestReportWait_Bounded`.
+- C4: `TestReportHandlerEndsAssociation/Close`.
+- C8, C11: `TestClose_ObserverHeld_ReturnsAtContext`; logging: `TestClose_LoggerHoldsReader_ReturnsAtContext`.
+- C10: `TestGoexit_ClientCallbacks/RawHook_on_the_observation_goroutine`.
+- C11: `TestDefault_ListenAndServeJoinBounded`.
+- C12: `TestDefault_ObservationQueueOn`.
+
+New for the new behaviour: C5 `TestReportQueue_LossAnnounced`, `TestReportQueue_DropOldestCarriesTheAnnouncement`, `TestReportQueue_ByteBudget`, `TestObservationQueue_ByteBudget`, `TestReportQueue_OverflowLoggedOncePerEpisode`, `TestReportStats_Discarded`, `TestClient_ReportQueueOverflow` (`e2e`, overflow observed while the handler blocks); `TestReportWait_RoomWithinTheWait`; C6 `TestListenAndServe_RepeatedAbandonedBounded`, `TestRepeatedClose_HeldCallbacks_NoPileUp`, `TestRepeatedDialClose_NoGoroutineLeft`; C4 `TestFlushObservations_FromCallback`; `TestFlushObservations`, `TestDefault_NegativeLengthsMeanTheDefault`, `TestReportQueueFull_String`, `TestObservationQueue_ReleaseObservedBeforeClosed`. `TestReportInlineDefault` is removed: the default it pinned is gone.
+
+---
+
 ## v1.17.0
 
 **Date:** 2026-12-04

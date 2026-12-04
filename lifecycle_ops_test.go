@@ -98,6 +98,10 @@ func TestServer_Metrics_Shutdown_Loopback(t *testing.T) {
 	if srvLog.count(ConnectionEstablished) != 1 || srvLog.count(ConnectionClosed) != 1 {
 		t.Errorf("server connection events = %+v", srvLog.conns)
 	}
+	// The ConnectionClosed observation is delivered after Done is closed.
+	if err := c.FlushObservations(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if cliLog.count(ConnectionClosed) != 1 {
 		t.Errorf("client connection events = %+v", cliLog.conns)
 	}

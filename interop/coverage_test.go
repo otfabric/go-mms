@@ -85,6 +85,9 @@ var interopAPICoverage = map[string][]string{
 // none that libiec61850 can exercise. Each is covered by the e2e suite.
 var interopAPIExempt = map[string]string{
 	"Client.ObservationStats":     "client-local counters of the observation queue; no wire behaviour",
+	"Client.ReportStats":          "client-local counters of the report queue; no wire behaviour",
+	"Client.FlushObservations":    "waits for the client's observation goroutine; no wire behaviour",
+	"Server.Abandoned":            "server-local count of ListenAndServe's abandoned Serve goroutines; no wire behaviour",
 	"Server.Connections":          "server-local accessor; no wire behaviour",
 	"Server.Serve":                "exercised on every connection through ListenAndServe",
 	"Server.SetVariableRead":      "swaps a local read handler; the wire path is RegisterVariable's",

@@ -53,12 +53,13 @@ func (NopMetrics) ObserveConnection(ConnectionEvent) {}
 func (NopMetrics) ObserveReportDropped(ReportDroppedEvent) {}
 
 // ReportDropObserver is implemented by a [Metrics] that counts the
-// InformationReports a full report queue drops ([DialOptions.ReportQueue]).
+// InformationReports a full report queue loses ([DialOptions.ReportQueue]).
 // When the Metrics of [DialOptions.Metrics] implements it, the client
-// calls ObserveReportDropped once for every dropped report, on its reader
-// goroutine, so it should return quickly; with [DialOptions.ObservationQueue]
-// it is called on the client's observation goroutine instead.
-// [NopMetrics] implements it and discards the event.
+// calls ObserveReportDropped once for every lost report, on the client's
+// observation goroutine ([DialOptions.ObservationQueue]), so a handler
+// that blocks does not hold it back. A full observation queue drops the
+// event too, counted in [ObservationStats.Dropped]; [Client.ReportStats]
+// counts every loss. [NopMetrics] implements it and discards the event.
 type ReportDropObserver interface {
 	ObserveReportDropped(ReportDroppedEvent)
 }
@@ -69,7 +70,9 @@ type ReportDroppedEvent struct {
 	// RemoteAddr is the peer address when the transport implements
 	// [RemoteAddrTransport], otherwise "".
 	RemoteAddr string
-	// Full is the queue's policy, [ReportDropNewest] or [ReportDropOldest].
+	// Full is the queue's policy: [ReportDropNewest] or
+	// [ReportDropOldest]; a report lost after a [ReportWait] wait is
+	// reported as ReportDropNewest.
 	Full ReportQueueFull
 	// Dropped is the number of reports the client has dropped, this one
 	// included.

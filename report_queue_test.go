@@ -124,7 +124,7 @@ func TestReportQueueSlowHandler(t *testing.T) {
 				if got := drops.all(); !slices.Equal(got, want) {
 					t.Fatalf("drop events %+v, want %+v", got, want)
 				}
-				if n := c.reportsDropped.Load(); n != 2 {
+				if n := c.reports.lost.Load(); n != 2 {
 					t.Fatalf("%d reports counted as dropped, want 2", n)
 				}
 				close(sink.gate)
@@ -137,8 +137,8 @@ func TestReportQueueSlowHandler(t *testing.T) {
 	}
 }
 
-// ReportWait drops no report: while the queue is full the reader waits,
-// and so do the responses.
+// ReportWait drops no report when room comes within WaitTimeout: while
+// the queue is full the reader waits, and so do the responses.
 func TestReportQueueWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sink := newReportSink()
@@ -162,33 +162,8 @@ func TestReportQueueWait(t *testing.T) {
 		if got := sink.delivered(); !slices.Equal(got, []int64{1, 2, 3}) {
 			t.Fatalf("delivered %v, want [1 2 3]", got)
 		}
-		if len(drops.all()) != 0 || c.reportsDropped.Load() != 0 {
+		if len(drops.all()) != 0 || c.reports.lost.Load() != 0 {
 			t.Fatalf("drops %+v", drops.all())
-		}
-	})
-}
-
-// Without a queue (the default) the handler runs on the reader: a response
-// waits for it, as before v1.11.0.
-func TestReportInlineDefault(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sink := newReportSink()
-		srv, c := queueClient(t, DialOptions{}, sink)
-		defer func() { _ = c.Abort(context.Background()) }()
-		if c.reports != nil {
-			t.Fatal("a queue without ReportQueue.Length")
-		}
-		sendReports(t, srv, 1)
-		done := getDomains(c)
-		synctest.Wait()
-		select {
-		case err := <-done:
-			t.Fatalf("GetNameList returned (%v) while the handler runs on the reader", err)
-		default:
-		}
-		close(sink.gate)
-		if err := <-done; err != nil {
-			t.Fatalf("GetNameList: %v", err)
 		}
 	})
 }
@@ -207,7 +182,7 @@ func TestReportQueueAbort(t *testing.T) {
 		}
 		<-c.readerDone
 		close(sink.gate)
-		<-c.reportsDone
+		<-c.reports.done
 		if got := sink.delivered(); !slices.Equal(got, []int64{1}) {
 			t.Fatalf("delivered %v after Abort, want [1]", got)
 		}
@@ -288,7 +263,7 @@ func TestReportQueueHandlerAborts(t *testing.T) {
 		if elapsed := <-done; elapsed != 0 {
 			t.Fatalf("Abort from the handler took %v", elapsed)
 		}
-		<-c.reportsDone
+		<-c.reports.done
 	})
 }
 

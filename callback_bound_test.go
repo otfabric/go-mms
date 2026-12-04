@@ -47,10 +47,12 @@ func (o closedObserver) ObserveConnection(ev ConnectionEvent) {
 	}
 }
 
-// C11: Close returns at its context while the reader is held in the
-// Closed observation, which started after Close was called. The reader is
-// the only goroutine left, accounted as abandoned; when the observer
-// returns, the account is released and the reader exits.
+// C11: Close returns at its context while the Closed observation, which
+// started after Close was called, is held. Since v1.18.0 it runs on the
+// observation goroutine, not on the reader: the reader has exited (Done is
+// closed) and the observation goroutine is the only one left, accounted as
+// abandoned until the observer returns. At v1.17.0 the observer held the
+// reader, and Done stayed open.
 func TestClose_ObserverHeld_ReturnsAtContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGate()
@@ -67,22 +69,22 @@ func TestClose_ObserverHeld_ReturnsAtContext(t *testing.T) {
 			t.Errorf("Close took %v, its context 50ms", d)
 		}
 		<-g.entered
-		if !c.readerApp.holdsAbandoned() {
-			t.Error("the held observer is not accounted as abandoned")
-		}
 		select {
 		case <-c.Done():
-			t.Fatal("reader exited while its observer is held")
 		default:
+			t.Fatal("the reader waits for the held observer")
+		}
+		if !c.obs.app.holdsAbandoned() {
+			t.Error("the held observer is not accounted as abandoned")
 		}
 
 		close(g.open)
-		<-c.Done()
+		<-c.obs.done
 		synctest.Wait()
-		if c.readerApp.holdsAbandoned() {
+		if c.obs.app.holdsAbandoned() {
 			t.Error("the account of the returned observer is not released")
 		}
-		if n := c.readerApp.abandoned.Load(); n != 1 {
+		if n := c.obs.app.abandoned.Load(); n != 1 {
 			t.Errorf("abandoned = %d, want 1", n)
 		}
 		_ = waitServe(t, served)
@@ -129,8 +131,12 @@ func (o *closeFromObserver) ObserveConnection(ev ConnectionEvent) {
 	}
 }
 
-// C11: Close returns at its context while the receive-side RawHook holds
-// the reader; the hook is abandoned and accounted.
+// C1, C11: a receive-side RawHook that blocks holds neither the reader nor
+// Close. Since v1.18.0 it runs on the observation goroutine: the response
+// it observes completes the request, Close reads the Conclude-Response and
+// returns at once, and the hook, running when Close was called, is
+// abandoned and accounted until it returns. At v1.17.0 the hook held the
+// reader: the Identify never completed and Close ended at its context.
 func TestClose_RecvHookHeld_ReturnsAtContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGate()
@@ -147,25 +153,26 @@ func TestClose_RecvHookHeld_ReturnsAtContext(t *testing.T) {
 		holdRecv.Store(true)
 		idErr := make(chan error, 1)
 		go func() { _, err := c.Identify(context.Background()); idErr <- err }()
-		<-g.entered // the reader holds the Identify-Response in the hook
+		<-g.entered // the hook holds the Identify-Response's observation
+		if err := <-idErr; err != nil {
+			t.Fatalf("Identify = %v while its response's observation is held", err)
+		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		if err := c.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Close = %v, want DeadlineExceeded (no Conclude-Response is read)", err)
+		if err := c.Close(ctx); err != nil {
+			t.Fatalf("Close = %v", err)
 		}
-		if d := time.Since(start); d != 50*time.Millisecond {
-			t.Errorf("Close took %v, its context 50ms", d)
+		if d := time.Since(start); d != 0 {
+			t.Errorf("Close took %v; it does not wait for the hook", d)
 		}
-		if !c.readerApp.holdsAbandoned() {
+		<-c.Done()
+		if !c.obs.app.holdsAbandoned() {
 			t.Error("the held hook is not accounted as abandoned")
 		}
-		if err := <-idErr; !errors.Is(err, ErrClosed) {
-			t.Errorf("Identify = %v, want ErrClosed", err)
-		}
 		close(g.open)
-		<-c.Done()
+		<-c.obs.done
 		_ = waitServe(t, served)
 	})
 }
@@ -187,34 +194,43 @@ func (h *gatedLog) Handle(_ context.Context, r slog.Record) error {
 func (h *gatedLog) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *gatedLog) WithGroup(string) slog.Handler      { return h }
 
-// C11: the application's slog.Handler is application code. A handler that
-// holds the reader after Close's context ended does not hold Close.
+// C11: the application's slog.Handler is application code. Since v1.18.0
+// the records the reader logs go through the observation queue: a handler
+// that holds one holds neither the reader (Done is closed) nor Close past
+// its context; it is abandoned and accounted. At v1.17.0 the handler held
+// the reader.
 func TestClose_LoggerHoldsReader_ReturnsAtContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGate()
-		srv, entered, release := heldServer(t)
+		srv := NewServer(ServerOptions{})
 		c, served := serveLoopback(t, srv, DialOptions{
-			Logger: slog.New(&gatedLog{msg: "mms: reader loop stopped", g: g}),
+			Logger: slog.New(&gatedLog{msg: "mms: association ended by peer", g: g}),
 		})
-		errCh := readAsync(context.Background(), c)
-		<-entered // the server answers nothing, the Conclude included
+		synctest.Wait()
+		// The server ends the association; the reader logs it.
+		if err := srv.Connections()[0].Abort(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		<-g.entered
+		synctest.Wait() // the reader has ended, unless the handler holds it
+		select {
+		case <-c.Done():
+		default:
+			t.Fatal("the held log handler holds the reader")
+		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		if err := c.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Close = %v, want DeadlineExceeded", err)
+		_ = c.Close(ctx) // the association is gone: the Conclude fails
+		if d := time.Since(start); d != 0 {
+			t.Errorf("Close took %v; it does not wait for the held handler", d)
 		}
-		if d := time.Since(start); d != 50*time.Millisecond {
-			t.Errorf("Close took %v, its context 50ms", d)
-		}
-		<-g.entered
-		if err := <-errCh; !errors.Is(err, ErrClosed) {
-			t.Errorf("request = %v, want ErrClosed", err)
+		if !c.obs.app.holdsAbandoned() {
+			t.Error("the held log handler is not accounted as abandoned")
 		}
 		close(g.open)
-		<-c.Done()
-		release()
+		<-c.obs.done
 		_ = waitServe(t, served)
 	})
 }
@@ -247,7 +263,7 @@ func TestClose_QueuedHandlerHeld_JoinsReader(t *testing.T) {
 			t.Error("the held handler is not accounted as abandoned")
 		}
 		close(g.open)
-		<-c.reportsDone
+		<-c.reports.done
 		if c.deliveryApp.holdsAbandoned() {
 			t.Error("the account of the returned handler is not released")
 		}
@@ -327,9 +343,11 @@ func TestRawHookSend_AbortOrCloseFromHook(t *testing.T) {
 	}
 }
 
-// C1 (MMS-6): a send-side RawHook held on one request holds only that
-// request: Abort from another goroutine completes, and the held request
-// fails at its context.
+// C1 (MMS-6): a send-side RawHook that blocks holds no request. Since
+// v1.18.0 it runs on the observation goroutine: the request whose
+// observation it holds completes, so do later requests, and Abort from
+// another goroutine completes. At v1.17.0 the held request failed at its
+// context.
 func TestRawHookSend_HeldHookHoldsOnlyItsRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGate()
@@ -353,18 +371,18 @@ func TestRawHookSend_HeldHookHoldsOnlyItsRequest(t *testing.T) {
 		}()
 		<-g.entered
 
-		// Another request is written while the hook holds the first.
+		if err := <-idErr; err != nil {
+			t.Errorf("Identify whose observation is held = %v", err)
+		}
 		if _, err := c.Identify(context.Background()); err != nil {
 			t.Fatalf("second Identify = %v", err)
-		}
-		if err := <-idErr; !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("held Identify = %v, want DeadlineExceeded", err)
 		}
 		if err := c.Abort(context.Background()); err != nil {
 			t.Errorf("Abort = %v", err)
 		}
 		close(g.open)
 		<-c.Done()
+		<-c.obs.done
 		_ = waitServe(t, served)
 	})
 }

@@ -11,24 +11,24 @@ import (
 
 // ObservationQueueOptions configures [DialOptions.ObservationQueue].
 //
-// Without a queue (the zero value), the client calls the observational
-// application code that its reader goroutine reaches on the reader: the
-// receive-side [DialOptions.RawHook], the [ReportDropObserver], the
-// ConnectionClosed observation of [Metrics.ObserveConnection] and the
-// handler of [DialOptions.Logger] for the records the reader logs. The
-// reader reads nothing while such a call runs, so a call that blocks
-// holds every response of the association, the Conclude-Response
-// included, and [Client.Done]. The send-side RawHook then runs on the
-// goroutine that wrote the PDU, which waits for it.
-//
-// With a queue (a positive Length), none of these runs on the reader or
-// on the goroutine of a request, [Client.Close] or [Client.Abort]: each
-// is put, in order, in one bounded queue that one delivery goroutine of
-// the client drains, and the caller goes on at once.
-//   - The queue holds Length observations. One that arrives while it is
-//     full is dropped and counted in [ObservationStats.Dropped]. The
-//     ConnectionClosed observation is never dropped: it has a place of its
-//     own.
+// The client never calls observational application code on its reader
+// goroutine or on the goroutine of a request, [Client.Close] or
+// [Client.Abort]: the [DialOptions.RawHook] in both directions, the
+// [ReportDropObserver], the ConnectionClosed observation of
+// [Metrics.ObserveConnection] and the handler of [DialOptions.Logger] for
+// the records the reader logs are each put, in order, in one bounded
+// queue that one delivery goroutine of the client drains, and the caller
+// goes on at once. The client has the queue and its goroutine when a
+// RawHook, Metrics or Logger is set. Before v1.18.0 the zero value called
+// them synchronously, on the reader: a call that blocked held every
+// response of the association, the Conclude-Response included, and
+// [Client.Done].
+//   - The queue holds Length observations (zero or a negative value
+//     means 1024; no value turns it off) and at most max(4 MiB, Length ×
+//     4 KiB) of RawHook payload copies. One that arrives while it is full
+//     is dropped and counted in [ObservationStats.Dropped], which can be
+//     read while a callback blocks. The ConnectionClosed observation is
+//     never dropped: it has a place of its own.
 //   - Observations are delivered one at a time, in the order they were
 //     queued: calls never overlap. Both directions of the RawHook share
 //     the queue: a PDU is queued after its write or as soon as it was
@@ -62,17 +62,19 @@ import (
 //     still queued (counted in Dropped, the ConnectionClosed observation
 //     included) and ends when the callback returns.
 //
-// The InformationReportInterceptor and, without
-// [DialOptions.ReportQueue], the InformationReportHandler still run on the
-// reader: they are not observations.
+// The InformationReportInterceptor runs on the reader: it is not an
+// observation (see [Client.SetInformationReportInterceptor]). The
+// InformationReportHandler runs on the report delivery goroutine (see
+// [ReportQueueOptions]).
 type ObservationQueueOptions struct {
 	// Length is the number of observations the queue holds. Zero or a
-	// negative value means no queue.
+	// negative value means 1024.
 	Length int
 
 	// LogLevel is the lowest level of the records that the reader logs
-	// through the queue; it applies only with a queue and a
-	// [DialOptions.Logger]. The zero value is slog.LevelInfo.
+	// through the queue; it applies only with a [DialOptions.Logger]. The
+	// zero value is slog.LevelInfo: set slog.LevelDebug to receive the
+	// reader's Debug records.
 	LogLevel slog.Level
 }
 
@@ -98,8 +100,8 @@ type ObservationStats struct {
 }
 
 // ObservationStats returns the counts of the observation queue and of the
-// reader's anomalies. Without [DialOptions.ObservationQueue] only
-// Anomalies counts.
+// reader's anomalies. Without an observation queue (no RawHook, Metrics or
+// Logger) only Anomalies counts.
 func (c *Client) ObservationStats() ObservationStats {
 	st := ObservationStats{Anomalies: c.anomalies.Load()}
 	if q := c.obs; q != nil {
@@ -110,15 +112,47 @@ func (c *Client) ObservationStats() ObservationStats {
 	return st
 }
 
+// FlushObservations waits until every observation queued before the
+// call has been delivered or dropped, or until ctx ends, and then returns
+// ctx's error. Without an observation queue (no RawHook, Metrics or
+// Logger) it returns nil at once. Use it where an observation must be
+// seen before the program goes on, for example to attribute the RawHook
+// observations of a request to it: call it after the request returned.
+//
+// It does not deliver anything itself. Called from an observation
+// callback, or from a goroutine such a callback waits for, it waits for
+// that callback and so returns only when ctx ends: give it a context
+// with a deadline there.
+func (c *Client) FlushObservations(ctx context.Context) error {
+	q := c.obs
+	if q == nil {
+		return nil
+	}
+	// The delivery goroutine closes the marker when it reaches it; once
+	// the queue has ended, everything is delivered when it ends.
+	marker := q.flush()
+	if marker == nil {
+		marker = q.done
+	}
+	select {
+	case <-marker:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // obsQueue is the observation queue of DialOptions.ObservationQueue.
 // Producers (the reader, the writers, Close and Abort) put closures that
 // own their data; one delivery goroutine runs them in order. mu guards
 // only the queue itself: no application code runs while it is held.
 type obsQueue struct {
-	mu    sync.Mutex
-	items []func()
-	limit int
-	final bool // the reader ended: nothing more is queued but reserved places
+	mu     sync.Mutex
+	items  []obsItem
+	limit  int
+	budget int // octets of RawHook payload copies queued at most
+	bytes  int
+	final  bool // the reader ended: nothing more is queued but reserved places
 	// writers counts the places reserved by writers before a write
 	// started while the reader ran, not yet filled. closed is the
 	// reader's last observation, delivered when the queue is empty and
@@ -137,23 +171,72 @@ type obsQueue struct {
 	done chan struct{} // closed when the delivery goroutine ends
 }
 
-func newObsQueue(limit int, logger *slog.Logger) *obsQueue {
-	return &obsQueue{limit: limit, wake: make(chan struct{}, 1), logger: logger, done: make(chan struct{})}
+// obsItem is one queued observation: fn, which owns size octets of
+// payload copy, or a marker of FlushObservations, closed when the
+// delivery goroutine reaches it.
+type obsItem struct {
+	fn     func()
+	size   int
+	marker chan struct{}
 }
 
-// put queues fn; it reports false, counted, when the queue is full or the
-// reader's last observation was queued.
-func (q *obsQueue) put(fn func()) bool {
+func newObsQueue(limit int, logger *slog.Logger) *obsQueue {
+	return &obsQueue{limit: limit, budget: queueByteBudget(limit), wake: make(chan struct{}, 1), logger: logger, done: make(chan struct{})}
+}
+
+// fitsLocked reports whether an observation of size octets fits.
+func (q *obsQueue) fitsLocked(size int) bool {
+	return len(q.items) < q.limit && (q.bytes == 0 || q.bytes+size <= q.budget)
+}
+
+// put queues fn, which owns size octets of payload; it reports false,
+// counted, when the queue is full or the reader's last observation was
+// queued.
+func (q *obsQueue) put(fn func(), size int) bool {
 	q.mu.Lock()
-	if q.final || len(q.items) >= q.limit {
+	if q.final || !q.fitsLocked(size) {
 		q.mu.Unlock()
 		q.dropped.Add(1)
 		return false
 	}
-	q.items = append(q.items, fn)
+	q.items = append(q.items, obsItem{fn: fn, size: size})
+	q.bytes += size
 	q.mu.Unlock()
 	q.signal()
 	return true
+}
+
+// putHeld queues fn, which owns size octets of payload, for a producer
+// that holds a place taken by reserve (Close's release): also after the
+// reader's last observation, and before it. A full queue drops fn,
+// counted.
+func (q *obsQueue) putHeld(fn func(), size int) {
+	q.mu.Lock()
+	if !q.fitsLocked(size) {
+		q.mu.Unlock()
+		q.dropped.Add(1)
+		return
+	}
+	q.items = append(q.items, obsItem{fn: fn, size: size})
+	q.bytes += size
+	q.mu.Unlock()
+	q.signal()
+}
+
+// flush puts a marker behind what is queued now and returns a channel
+// that is closed when the delivery goroutine reaches it, or nil when the
+// queue has ended (q.done then tells when everything was delivered).
+// A marker is not an observation: it is never dropped or counted.
+func (q *obsQueue) flush() chan struct{} {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.final {
+		return nil
+	}
+	m := make(chan struct{})
+	q.items = append(q.items, obsItem{marker: m})
+	q.signal()
+	return m
 }
 
 // reserve takes a place for the send-side observation of a PDU whose
@@ -169,14 +252,16 @@ func (q *obsQueue) reserve() bool {
 	return true
 }
 
-// fill queues fn in a place taken by reserve, or gives the place up when
-// fn is nil. A full queue drops fn, counted.
-func (q *obsQueue) fill(fn func()) {
+// fill queues fn, which owns size octets of payload, in a place taken by
+// reserve, or gives the place up when fn is nil. A full queue drops fn,
+// counted.
+func (q *obsQueue) fill(fn func(), size int) {
 	q.mu.Lock()
 	q.writers--
-	full := fn != nil && len(q.items) >= q.limit
+	full := fn != nil && !q.fitsLocked(size)
 	if fn != nil && !full {
-		q.items = append(q.items, fn)
+		q.items = append(q.items, obsItem{fn: fn, size: size})
+		q.bytes += size
 	}
 	q.mu.Unlock()
 	if full {
@@ -206,21 +291,22 @@ func (q *obsQueue) signal() {
 
 // next returns the next observation; false when the queue has ended, is
 // empty and has no reserved place left.
-func (q *obsQueue) next() (func(), bool) {
+func (q *obsQueue) next() (obsItem, bool) {
 	for {
 		q.mu.Lock()
 		if len(q.items) > 0 {
-			fn := q.items[0]
-			q.items[0] = nil
+			it := q.items[0]
+			q.items[0] = obsItem{}
 			q.items = q.items[1:]
+			q.bytes -= it.size
 			q.mu.Unlock()
-			return fn, true
+			return it, true
 		}
 		if q.final && q.writers == 0 {
 			fn := q.closed
 			q.closed = nil
 			q.mu.Unlock()
-			return fn, fn != nil
+			return obsItem{fn: fn}, fn != nil
 		}
 		q.mu.Unlock()
 		<-q.wake
@@ -241,16 +327,20 @@ func (q *obsQueue) deliver() {
 		q.logger.Error("mms: an observation callback called runtime.Goexit; observations go on", "error", errCallbackExited)
 	}()
 	for {
-		fn, ok := q.next()
+		it, ok := q.next()
 		if !ok {
 			returned = true
 			return
+		}
+		if it.marker != nil {
+			close(it.marker)
+			continue
 		}
 		if q.stop.Load() {
 			q.dropped.Add(1)
 			continue
 		}
-		q.app.run(fn)
+		q.app.run(it.fn)
 		q.delivered.Add(1)
 	}
 }
@@ -283,7 +373,7 @@ func (x queuedHandler) Handle(_ context.Context, r slog.Record) error {
 		if h.Enabled(ctx, r.Level) {
 			_ = h.Handle(ctx, r)
 		}
-	})
+	}, 0)
 	return nil
 }
 
