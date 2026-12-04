@@ -1,5 +1,45 @@
 # go-mms Releases
 
+## v1.16.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.15.0
+
+`iso.Listener` admission: IPv6 peers share the handshake places of their /64, and a connection holds its handshake place for at most the handshake deadline, application code included; `iso.Listener.Close` no longer waits for application code on a handshake goroutine. New `ListenerStats.TimedOut` and `ListenerStats.Lingering` (minor). Three behaviours change (see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1160)).
+
+Closed: MMS-3 (GHSA-ch8g-43r6-prr8), completed by this release; MMS-2 for `iso.Listener.Close`.
+
+Open: MMS-2 for `ListenAndServe`, which still waits for `Serve` goroutines inside a handler; the parts of MMS-1 and MMS-6 assigned to a later minor release; MMS-5 and MMS-7 to MMS-11. The repository stays on policy 1.7.
+
+### Breaking
+
+No exported identifier is removed or changed (gorelease: compatible, v1.16.0). Three behaviours of `iso.Listener` change. None has an option that restores the old behaviour: each would let one peer, or one blocked callback, take the listener's handshake places again.
+
+- **IPv6 peers share the handshake places of their /64.** One peer holds at most 8 of the 64 handshake places; v1.15.0 counted each IPv6 address as a peer of its own, so one host, which can take any address of its /64, could hold every place. Now an IPv6 address counts under its /64 (RFC 4291 section 2.5.1: interface identifiers are 64 bits long), an IPv4 address (IPv4-mapped IPv6 included) on its own. Clients behind one IPv6 /64 share 8 places; link-local clients of one link share fe80::/64.
+- **A connection holds its handshake place for at most the handshake deadline, application code included.** At the deadline (`WithHandshakeTimeout`, 10 s by default) the listener closes a connection whose opening has not ended and gives its handshake place back, even while a connection authorizer, a `tls.Config` callback or `WithSecurityEvents` still runs on its goroutine; v1.15.0 kept the place until the callback returned. What the callback returns later is discarded: a late accept of the authorizer is refused as before (`ErrDecisionEnded`), and a handshake that completes is closed. The goroutine lingers until the callback returns, counted in `ListenerStats.Lingering`, and keeps its peer's share. At most 64 goroutines linger: while all do, a further connection at its deadline keeps its place until its goroutine returns, so goroutines stay bounded. The report of a failed opening to `WithSecurityEvents` is now part of the opening.
+- **`iso.Listener.Close` does not wait for application code on a handshake goroutine.** It ends every opening as the deadline does (the connection is closed, the place given back) and returns without waiting for a goroutine whose opening had not ended. Such a goroutine may still run a callback, and then report to `WithSecurityEvents` and log, after `Close` returned; `Lingering` counts it until it returns. `Server.Shutdown` and `ListenAndServe` therefore no longer wait for a blocked connection authorizer or `tls.Config` callback either.
+
+### Added
+
+- `ListenerStats.TimedOut`: connections whose opening had not ended at the handshake deadline. `ListenerStats.Lingering`: handshake goroutines still running after their opening ended at its deadline or at `Close`.
+
+### Documentation
+
+- KNOWN_LIMITATIONS.md: the handshake places of a listener (what a peer is, what remains for sources with many peers, the bound on lingering goroutines); the waits for application code that remain. LIMITS.md: the peer, the time a place is held, the lingering bound. TIMEOUT_AND_CLOSE.md, TESTING.md (rows L12, L15), ARCHITECTURE.md, SECURITY.md, API.md, the documentation of `Listener`, `Listener.Close`, `WithConnectionAuthorizer`, `WithSecurityEvents`, `WithHandshakeTimeout`; docs/api. New docs/upgrading.md.
+
+### Testing
+
+Policy 1.8 regression tests (otfabric/engineering `standards/concurrency.md` rows), deterministic with `testing/synctest`, no sleeps outside the bubble's clock; each fails at v1.15.0:
+
+- C5: `TestListener_IPv6PeersShareTheir64`: with 8 addresses of one /64 handshaking, a ninth address of it is refused at once while another /64 and IPv4 peers handshake. `TestPeerPrefix`: the peer of IPv4, IPv4-mapped, global and link-local IPv6 addresses.
+- C5, C11: `TestListener_BlockedAuthorizerGivesBackItsPlaceAtTheDeadline`, `TestListener_BlockedTLSCallbackGivesBackItsPlaceAtTheDeadline` (`GetConfigForClient`), `TestListener_BlockedSecurityEventsGivesBackItsPlaceAtTheDeadline`: with the places held by callbacks that ignore their context, the deadline closes the connections and gives every place back, a new connection opens and reaches `Accept` meanwhile, and the late result is discarded.
+- C5: `TestListener_LingeringIsBounded` (64 lingering; a further connection at its deadline keeps its place until its goroutine returns or `Close`; new connections are refused at the bound), `TestListener_LingeringKeepsThePeerShare`.
+- C5: `TestListener_AdmittedGivesBackThePeerShare`: a handshaken connection waiting for `Accept` gives its peer's share back with its handshake place, as in v1.15.0.
+- C11: `TestListener_CloseDoesNotWaitForABlockedAuthorizer`; `TestServerShutdown_ConnectionAuthorizerHeld` now expects `Shutdown` to return nil and `ListenAndServe` to return while the authorizer is held.
+- `TestListener_DeadlineAfterHandshake` is unchanged: a handshake that completes after its deadline is closed and reported.
+
+---
+
 ## v1.15.0
 
 **Date:** 2026-12-04

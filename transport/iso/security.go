@@ -49,13 +49,15 @@ type ConnectionRequest struct {
 //
 // It runs on the connection's handshake goroutine: no other connection
 // waits for it, and the connection holds one of the listener's 64
-// handshake places while it runs. ctx carries the handshake deadline
-// ([WithHandshakeTimeout]) and ends when the listener is closed. A
-// decision that does not let the connection through: an error; a panic
-// (logged with its stack); a call of runtime.Goexit, after which the
-// connection is closed; and a nil returned after ctx ended. A decision
-// that blocks holds the connection and its handshake place until it
-// returns; the deadline then refuses it.
+// handshake places while it runs, for at most the handshake deadline. ctx
+// carries the handshake deadline ([WithHandshakeTimeout]) and ends when
+// the listener is closed. A decision that does not let the connection
+// through: an error; a panic (logged with its stack); a call of
+// runtime.Goexit, after which the connection is closed; and a nil
+// returned after ctx ended. At the deadline, or at [Listener.Close], the
+// listener closes a connection whose decision has not returned and gives
+// its handshake place back; the goroutine lingers until f returns
+// ([ListenerStats.Lingering]), and what f returns then is discarded.
 //
 // It is a [Listener] option: [Dial] and [DialTCP] fail when it is set.
 // A nil f leaves the listener without one. Since v1.13.0.
@@ -112,9 +114,11 @@ type SecurityEvent struct {
 // WithSecurityEvents makes a [Listener] report the facts of
 // [SecurityEventKind] to f. f is called synchronously on the
 // connection's handshake goroutine, after the connection was closed; it
-// must return at once. A panic in f is logged (with [WithLogger]) and
-// changes nothing; the event is a copy. Ignored by [Dial] and [DialTCP].
-// Since v1.13.0.
+// must return at once. A report is part of the connection's opening: an
+// f that does not return holds the handshake place until the handshake
+// deadline, like a connection authorizer. A panic in f is logged (with
+// [WithLogger]) and changes nothing; the event is a copy. Ignored by
+// [Dial] and [DialTCP]. Since v1.13.0.
 func WithSecurityEvents(f func(SecurityEvent)) Option {
 	return func(o *Options) {
 		o.securityEvents = f
