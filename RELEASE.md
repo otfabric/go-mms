@@ -41,6 +41,7 @@ Regression tests for the rows of otfabric/engineering `standards/concurrency.md`
 - C11, C7: `TestListenAndServe_ServeJoinTimeout`; `TestListenAndServe_ServeJoinTimeout_ConnectionsEnded` (nothing abandoned when the connections have ended).
 - `TestListenAndServe_TemporaryErrorsBackOff`, `TestListenAndServe_ClosedDuringBackoff`, `TestListenAndServe_ClosedTemporaryIsTerminal`, `TestListenAndServe_ListenerClosedDuringBackoff` (`transport/iso`).
 - With `ObservationQueue`, each fails when the queue delivers synchronously: C1 `TestObservationQueue_HeldRawHookHoldsNoResponse` (both directions), C8 `TestObservationQueue_HeldDropObserver`, `TestObservationQueue_HeldClosedObserver`, logging `TestObservationQueue_HeldLogHandler` (`Enabled` and `Handle`), C5 `TestObservationQueue_FullDropsCounted`. Also C2/C3 `TestObservationQueue_RawHookCallsClient`, C4 `TestObservationQueue_CloseFromRawHook`, C10 `TestObservationQueue_GoexitAndPanic`, `TestObservationQueue_PanickingLogHandler`, `TestObservationQueue_ClosedObservationHasItsPlace`, `TestObservationQueue_LogLevel`, `TestObservationQueue_LogRecordsKeepClientAttributes`, `TestObservationQueue_ReleaseAfterReaderDropped`, `TestSendReject_FailureLoggedOnReaderLogger`; `TestClient_ObservationQueue` (`e2e`).
+- `TestRobustness_HalfCloseMidPDU` (`e2e`) failed now and then with `proxy cut 0 responses`: its proxy counted the cut after half-closing the connection, and the test could read the count once the requests had ended, before the proxy counted. The proxy now counts first.
 
 ---
 
