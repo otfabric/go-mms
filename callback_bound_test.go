@@ -212,6 +212,7 @@ func TestClose_LoggerHoldsReader_ReturnsAtContext(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-g.entered
+		synctest.Wait() // the reader has ended, unless the handler holds it
 		select {
 		case <-c.Done():
 		default:

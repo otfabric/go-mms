@@ -77,6 +77,9 @@ func TestClient_AllowedServices_RefusesBeforeSending(t *testing.T) {
 	if v, ok := res.Value.Int64(); !ok || v != 7 {
 		t.Fatalf("ReadObject value = %v", res.Value)
 	}
+	if err := c.FlushObservations(ctx); err != nil {
+		t.Fatal(err)
+	}
 	before := tap.count()
 
 	if _, err := c.WriteObject(ctx, name, NewInteger(1)); !errors.Is(err, ErrServiceNotAllowed) {
@@ -84,6 +87,9 @@ func TestClient_AllowedServices_RefusesBeforeSending(t *testing.T) {
 	}
 	if _, err := c.Identify(ctx); !errors.Is(err, ErrServiceNotAllowed) {
 		t.Fatalf("Identify = %v, want ErrServiceNotAllowed", err)
+	}
+	if err := c.FlushObservations(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if got := tap.count(); got != before {
 		t.Errorf("refused requests sent %d payloads", got-before)

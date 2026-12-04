@@ -644,10 +644,13 @@ func TestObservationQueue_ReleaseObservedBeforeClosed(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		// The AARQ and AARE are seen during Dial, before the queue exists.
-		want := []string{"send", "recv", "send", "recv", "send", "recv", "send", "recv", "closed"}
-		if !slices.Equal(seen, want) {
-			t.Errorf("seen %v, want %v", seen, want)
+		// The AARQ and AARE are seen during Dial, before the queue
+		// exists. A request's send-side observation is queued after its
+		// write, so a response may be observed before it: only the
+		// number of each and the last are fixed.
+		if len(seen) != 9 || !slices.Equal(seen[:2], []string{"send", "recv"}) || seen[8] != "closed" ||
+			countOf(seen, "send") != 4 || countOf(seen, "recv") != 4 {
+			t.Errorf("seen %v, want send and recv (Dial), then 3 send and 3 recv in any order, then closed", seen)
 		}
 	})
 }
@@ -1126,4 +1129,15 @@ func TestObservationQueue_RawHookCallsClient(t *testing.T) {
 		}
 		_ = waitServe(t, served)
 	})
+}
+
+// countOf returns how often v occurs in s.
+func countOf(s []string, v string) int {
+	n := 0
+	for _, x := range s {
+		if x == v {
+			n++
+		}
+	}
+	return n
 }
