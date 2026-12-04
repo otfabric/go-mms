@@ -197,7 +197,7 @@ func TestReportQueue_ByteBudget(t *testing.T) {
 // C5: the observation queue drops what exceeds its octet budget, counted,
 // although it holds fewer than Length observations.
 func TestObservationQueue_ByteBudget(t *testing.T) {
-	q := newObsQueue(16, discardLogger())
+	q := newObsQueue(16)
 	if !q.put(func() {}, minQueueBytes) {
 		t.Fatal("an empty queue refused a payload of its budget")
 	}

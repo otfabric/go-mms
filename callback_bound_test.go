@@ -715,21 +715,6 @@ func TestAppAccount_Abandon(t *testing.T) {
 	a.leave()
 }
 
-// The accounted logger passes every handler method through and counts
-// the calls in flight.
-func TestAccountedHandler(t *testing.T) {
-	var logs logAccount
-	var buf bytes.Buffer
-	h := accountedHandler{h: slog.NewTextHandler(&buf, nil), a: &logs}
-	slog.New(h).WithGroup("g").With("k", "v").Info("m")
-	if got := buf.String(); !bytes.Contains([]byte(got), []byte("g.k=v")) {
-		t.Errorf("record = %q", got)
-	}
-	if n := logs.inflight.Load(); n != 0 {
-		t.Errorf("%d calls in flight after they returned", n)
-	}
-}
-
 // A request dispatched after ServerConn.Abort was called runs no
 // application code (the transport may still deliver a request read
 // before the close).

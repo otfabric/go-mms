@@ -736,10 +736,13 @@ type InformationReportIndication struct {
 // its stack; the next report is delivered as usual.
 type InformationReportHandler func(report *InformationReportIndication)
 
-// InformationReportInterceptor sees each InformationReport on the
-// reader goroutine before the report queue and the
-// [InformationReportHandler]; it returns true when it consumed the
-// report. See [Client.SetInformationReportInterceptor].
+// InformationReportInterceptor sees each queued InformationReport before
+// the [InformationReportHandler], on the report delivery goroutine; it
+// returns true when it consumed the report. See
+// [Client.SetInformationReportInterceptor].
+//
+// Deprecated: use [Client.WatchReports] for reports that must be
+// correlated with confirmed responses, and the handler for the others.
 type InformationReportInterceptor func(report *InformationReportIndication) (consumed bool)
 
 // InformationReportRequest is used to send an InformationReport from the

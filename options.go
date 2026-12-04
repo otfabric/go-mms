@@ -82,6 +82,27 @@ type DialOptions struct {
 	// the transport (the behaviour before v1.8.0).
 	ReleaseTimeout time.Duration
 
+	// ConcludeTimeout bounds how long [Client.Close] waits for the
+	// Conclude-Response (ISO 9506-2 Annex A.1.2), its context permitting:
+	// a server that does not answer within it ends the association
+	// without the release, the transport is closed and Close returns an
+	// error matching [context.DeadlineExceeded]. Zero or a negative value
+	// means 5s; no value makes the wait unbounded. Before v1.19.0 only
+	// Close's context bounded the wait, so Close(context.Background())
+	// waited for a server that never answered.
+	ConcludeTimeout time.Duration
+
+	// DrainTimeout bounds how long [Client.Close] and [Client.Abort] wait,
+	// once the association has ended, for the client's own goroutines: the
+	// reader, the report delivery goroutine, and the observation delivery
+	// goroutine delivering what is queued. Close and Abort also stop at
+	// their context, whichever comes first. Past the bound what is still
+	// queued is discarded and a goroutine that still runs (an application
+	// callback, a Transport call that has not returned) is abandoned; both
+	// are counted in [Client.CloseStats]. Zero or a negative value means
+	// 5s; no value makes the wait unbounded.
+	DrainTimeout time.Duration
+
 	// ReportQueue sizes the queue through which the client delivers
 	// InformationReports to the [InformationReportHandler]: one goroutine
 	// of the client drains it, so a handler that takes its time or blocks
@@ -129,18 +150,21 @@ type DialOptions struct {
 // [DialOptions.ReportQueue].
 //
 // The reader goroutine queues each report and goes on reading; one
-// delivery goroutine calls the handler for the queued reports in the
-// order they arrived, one at a time. A report and a response that arrive
-// close together may then reach the application in the other order (use
-// [Client.SetInformationReportInterceptor] where that order matters).
+// delivery goroutine calls the interceptor, if any, and the handler for
+// the queued reports in the order they arrived, one at a time. A report
+// and a response that arrive close together may then reach the
+// application in the other order: use [Client.WatchReports] where that
+// order matters (a report matched by a watch does not enter the queue).
 // When the peer ends the association, the reports already queued are
 // still delivered. Once [Client.Close] or [Client.Abort] has started, no
-// further report is delivered: the delivery goroutine takes the queued
-// reports out without delivering them, counted in
-// [ReportStats.Discarded]. Close and Abort wait for the delivery
-// goroutine, bounded by their context, except for a handler that was
-// running when they were called (so that the handler can call them): the
-// delivery goroutine then stops after the handler returns.
+// further report is delivered: they take the queued reports out at once,
+// without waiting for a handler in progress, counted in
+// [ReportStats.Discarded] and [CloseStats.DiscardedReports]. Close and
+// Abort wait for the delivery goroutine within their context and
+// [DialOptions.DrainTimeout], except for a handler that was running when
+// they were called (so that the handler can call them): the delivery
+// goroutine then stops after the handler returns, accounted in
+// [CloseStats] until it does.
 //
 // # Saturation
 //
@@ -175,7 +199,10 @@ type ReportQueueOptions struct {
 	Full ReportQueueFull
 
 	// WaitTimeout bounds how long the reader waits for room with
-	// [ReportWait]. Zero or a negative value means 1s. Other policies
+	// [ReportWait], in all, between two PDUs other than unconfirmed ones
+	// (responses): however many reports come before a response, the
+	// reader waits for the handler at most WaitTimeout before it reads
+	// the response. Zero or a negative value means 1s. Other policies
 	// ignore it.
 	WaitTimeout time.Duration
 }
@@ -193,13 +220,17 @@ const (
 	// ReportDropOldest loses the oldest queued report and queues the one
 	// that arrives. The report queued after the lost one announces it.
 	ReportDropOldest
-	// ReportWait makes the reader wait for room, at most
-	// [ReportQueueOptions.WaitTimeout], and then loses the report that
-	// arrives, as ReportDropNewest. No response is read while the reader
-	// waits. Once a wait has expired the reader does not wait again until
-	// the handler has taken a report out of the queue, so a handler that
-	// blocks holds the responses for at most one WaitTimeout. Before
-	// v1.18.0 the reader waited without a bound.
+	// ReportWait makes the reader wait for room and then lose the report
+	// that arrives, as ReportDropNewest. No response is read while the
+	// reader waits; it waits at most [ReportQueueOptions.WaitTimeout] in
+	// all for the reports that come before a response, so a response is
+	// held for at most one WaitTimeout, however many reports precede it
+	// and whatever the handler's pace. Once a wait has expired the reader
+	// does not wait again until the handler has taken a report out of the
+	// queue. No application code runs on the reader. Before v1.19.0 the
+	// bound applied to each report, so a handler a little faster than
+	// WaitTimeout held a response for the whole burst; before v1.18.0
+	// the reader waited without a bound.
 	ReportWait
 )
 

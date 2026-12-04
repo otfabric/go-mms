@@ -267,10 +267,12 @@ func TestReportQueueHandlerAborts(t *testing.T) {
 	})
 }
 
-// The interceptor sees each report on the reader before the queue: a
-// report it consumes is never queued (so a full queue cannot drop it)
-// and never reaches the handler; the others go on to the handler.
-func TestReportInterceptorBeforeQueue(t *testing.T) {
+// Since v1.19.0 the (deprecated) interceptor runs on the report delivery
+// goroutine, before the handler: it sees the queued reports in order, a
+// report it consumes does not reach the handler, and a full queue loses
+// reports as for the handler alone, counted. At v1.18.0 it ran on the
+// reader, before the queue.
+func TestReportInterceptorOnDeliveryGoroutine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sink := newReportSink()
 		srv, c := queueClient(t, DialOptions{ReportQueue: ReportQueueOptions{Length: 1}}, sink)
@@ -286,44 +288,24 @@ func TestReportInterceptorBeforeQueue(t *testing.T) {
 			return v >= 100
 		})
 
-		sendReports(t, srv, 1, 2)        // the handler holds 1, 2 fills the queue
-		sendReports(t, srv, 100, 101, 3) // 100 and 101 consumed; 3 dropped by the full queue
+		sendReports(t, srv, 1, 100) // the handler holds 1, 100 fills the queue
+		sendReports(t, srv, 101, 2) // lost by the full queue
 		close(sink.gate)
 		synctest.Wait()
+		sendReports(t, srv, 102, 3)
 
 		mu.Lock()
 		got := slices.Clone(intercepted)
 		mu.Unlock()
-		if want := []int64{1, 2, 100, 101, 3}; !slices.Equal(got, want) {
+		if want := []int64{1, 100, 102, 3}; !slices.Equal(got, want) {
 			t.Fatalf("intercepted %v, want %v", got, want)
 		}
-		if got, want := sink.delivered(), []int64{1, 2}; !slices.Equal(got, want) {
+		if got, want := sink.delivered(), []int64{1, 3}; !slices.Equal(got, want) {
 			t.Fatalf("delivered %v, want %v", got, want)
 		}
-	})
-}
-
-// A report read before a response reaches the interceptor before the
-// response reaches its caller, also with a queue whose handler is busy.
-func TestReportInterceptorBeforeResponse(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sink := newReportSink()
-		srv, c := queueClient(t, DialOptions{ReportQueue: ReportQueueOptions{Length: 4}}, sink)
-		defer func() { _ = c.Abort(context.Background()) }()
-
-		var seen atomicFlag
-		c.SetInformationReportInterceptor(func(*InformationReportIndication) bool {
-			seen.set()
-			return true
-		})
-		sendReports(t, srv, 7)
-		if err := <-getDomains(c); err != nil {
-			t.Fatalf("GetNameList: %v", err)
+		if st := c.ReportStats(); st.Lost != 2 || st.Delivered != 4 {
+			t.Errorf("ReportStats = %+v, want 2 lost and 4 delivered", st)
 		}
-		if !seen.get() {
-			t.Fatal("response delivered before the interceptor saw the earlier report")
-		}
-		close(sink.gate)
 	})
 }
 

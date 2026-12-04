@@ -252,11 +252,15 @@ or written. There is effectively zero overhead.
 | `slog.LevelDebug` | All of the above, plus one `mms: request` / `mms: request failed` line per confirmed request (client and server) with service, invoke ID and duration, and per-service protocol summaries (client) | Development |
 | `slog.LevelWarn` | Protocol anomalies, authentication rejections, broadcast failures (always emitted when a logger is configured) | Production with a filtered handler |
 
-### Logging on the client's reader
+### Logging on the client's reader, Close and Abort
 
 The client's reader goroutine never calls the handler of `DialOptions.Logger`
-(since v1.18.0; before, it did unless `DialOptions.ObservationQueue` was set).
-For the lines it logs (association ended, unexpected or malformed PDUs,
+(since v1.18.0; before, it did unless `DialOptions.ObservationQueue` was set),
+nor do `Close`, `Abort` (their records `mms: closed`, `mms: aborted` and those of
+the release) and the client's timers (since v1.19.0). `Close` and `Abort` deliver
+their own record within their drain bound (`DialOptions.DrainTimeout`); a record
+still queued when the bound ends is discarded and counted.
+For the lines the reader logs (association ended, unexpected or malformed PDUs,
 responses to unknown invoke IDs, report-queue losses) the reader decides the
 level itself (`ObservationQueueOptions.LogLevel`, Info by default: set
 `slog.LevelDebug` to receive its Debug lines) and queues each record; the
@@ -336,6 +340,17 @@ server messages carry `role=server`, and per-association ones
 | `mms: closed` | `abandoned_callback` (only when one was abandoned) | Graceful close (after ConcludeRequest/Response) |
 | `mms: aborted` | `abandoned_callback` (only when one was abandoned) | Hard abort (no conclude handshake) |
 | `mms: association ended by peer` | `error` | Peer released or aborted the association |
+
+### Logging on the server's shared goroutines
+
+The records of the accept loop of `ListenAndServe` (`mms: server listening`,
+`mms: temporary accept error, retrying`), of its join and of `Server.Shutdown`
+(`mms: server shut down`, `mms: shutdown stopped waiting for a listener to close`)
+are handed to the handler of `ServerOptions.Logger` on a goroutine of the server
+(since v1.19.0), so a handler that blocks holds neither accepting nor `Shutdown`.
+The queue holds 256 records; a record it cannot take, or whose `Handle` panics or
+calls `runtime.Goexit`, is counted in `Server.DroppedLogRecords()`. The records of
+an association are written on that association's goroutine.
 
 #### Client — Debug Level
 
@@ -548,10 +563,12 @@ library — only the accept/reject outcome appears in logs.
 4. Use `slog.LevelDebug` during development to see per-request invoke IDs,
    durations and service details.
 5. Use `RawHook` for wire-level protocol analysis and packet capture replay.
-6. **Avoid blocking in `RawHook` callbacks or `Metrics` methods** — they run
-   synchronously in the send/receive path and will stall the connection.
-   No lock of the client is held while they run, and `Close` and `Abort`
-   wait for them only within their context.
+6. **Avoid blocking in `RawHook` callbacks or `Metrics` methods** — the
+   client's ones run on its observation goroutine, so one that blocks
+   delays the other observations and, once the queue is full, drops them
+   (counted); `Metrics.ObserveRequest` runs on the request's goroutine. No
+   lock of the client is held while they run, and `Close` and `Abort` wait
+   for them only within their context and `DrainTimeout`.
 7. Set `iso.WithLogger` separately from the MMS logger if you need
    visibility into TLS/COTP handshake failures on the server accept path
    or retried dial attempts (MMS logger does not inherit into ISO).

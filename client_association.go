@@ -225,13 +225,13 @@ func (c *Client) release(ctx context.Context) error {
 			typ, err = isostack.DecodeReleaseResponse(data)
 			switch {
 			case err == nil:
-				c.logger.Debug("mms: released")
+				c.clog().Debug("mms: released")
 				return nil
 			case typ == session.SpduAbort || typ == session.SpduAbortAccept:
-				c.logger.Warn("mms: peer aborted the release", "error", err)
+				c.clog().Warn("mms: peer aborted the release", "error", err)
 				return nil
 			}
-			c.logger.Warn("mms: invalid release response; aborting", "error", err)
+			c.clog().Warn("mms: invalid release response; aborting", "error", err)
 			_ = c.sendReleaseControl(rctx, isostack.EncodeAbort())
 			return nil
 		}
@@ -239,7 +239,7 @@ func (c *Client) release(ctx context.Context) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return fmt.Errorf("mms: release: %w", ctxErr)
 	}
-	c.logger.Debug("mms: release not confirmed", "error", err)
+	c.clog().Debug("mms: release not confirmed", "error", err)
 	return nil
 }
 

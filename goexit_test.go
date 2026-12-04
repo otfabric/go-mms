@@ -314,10 +314,25 @@ func (m *establishedSignal) ObserveConnection(ev ConnectionEvent) {
 	}
 }
 
-// TestGoexit_ClientCallbacks: the interceptor, which runs on the reader,
-// ends the association with ErrCallbackExited when it calls
-// runtime.Goexit, instead of leaving it without a reader; a callback on
-// the report delivery or the observation goroutine ends only that
+// goexitReceive is a Transport whose Receive calls runtime.Goexit once
+// armed.
+type goexitReceive struct {
+	Transport
+	armed atomic.Bool
+}
+
+func (g *goexitReceive) Receive(ctx context.Context) ([]byte, error) {
+	data, err := g.Transport.Receive(ctx)
+	if g.armed.Load() {
+		runtime.Goexit()
+	}
+	return data, err
+}
+
+// TestGoexit_ClientCallbacks: a Transport whose Receive calls
+// runtime.Goexit on the reader ends the association with
+// ErrCallbackExited, instead of leaving it without a reader; a callback
+// on the report delivery or the observation goroutine ends only that
 // goroutine, which is restarted, and the association goes on.
 func TestGoexit_ClientCallbacks(t *testing.T) {
 	report := func(t *testing.T, srv *Server) {
@@ -361,16 +376,52 @@ func TestGoexit_ClientCallbacks(t *testing.T) {
 		}
 	}
 
-	t.Run("InformationReportInterceptor", func(t *testing.T) {
+	t.Run("Transport Receive on the reader", func(t *testing.T) {
+		srv, est := newServer()
+		clientConn, serverConn := loopbackPair()
+		go func() { _ = srv.Serve(context.Background(), serverConn) }()
+		t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+		tr := &goexitReceive{Transport: clientConn}
+		c, err := NewClient(context.Background(), tr, DialOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		associated(t, est)
+		tr.armed.Store(true)
+		report(t, srv)
+		ended(t, c)
+	})
+	// Since v1.19.0 the interceptor runs on the report delivery
+	// goroutine: a Goexit ends only that goroutine, which the client
+	// restarts; the association goes on. At v1.18.0 it ran on the reader
+	// and ended the association.
+	t.Run("InformationReportInterceptor on the delivery goroutine", func(t *testing.T) {
 		srv, est := newServer()
 		c, _, err := dialServer(t, srv, DialOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		associated(t, est)
-		c.SetInformationReportInterceptor(func(*InformationReportIndication) bool { runtime.Goexit(); return true })
+		got := make(chan struct{}, 4)
+		g := &goexitOnce{}
+		c.SetInformationReportInterceptor(func(*InformationReportIndication) bool {
+			g.maybe()
+			got <- struct{}{}
+			return true
+		})
 		report(t, srv)
-		ended(t, c)
+		report(t, srv)
+		select {
+		case <-got:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the report after the Goexit was not intercepted")
+		}
+		if _, err := c.Identify(context.Background()); err != nil {
+			t.Fatalf("association after the Goexit: %v", err)
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 	})
 	// Since v1.18.0 the RawHook runs on the observation goroutine in both
 	// directions: a Goexit ends only that goroutine, which the client
