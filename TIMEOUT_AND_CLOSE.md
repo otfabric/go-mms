@@ -126,13 +126,15 @@ An I/O error caused by the context always matches `context.Canceled` or `context
    Steps 1–3 are bounded by `ServerOptions.AssociationTimeout` (zero → 30 s, negative disables); on expiry the transport is closed and `Serve` returns an error matching `ErrAssociationFailed` and `context.DeadlineExceeded`.
 4. `Serve` loop — reads and handles requests (serially per connection) until error or ConcludeRequest
 5. On ConcludeRequest, sends the Conclude-Response, then waits up to `ServerOptions.ReleaseTimeout` (zero → 2 s, negative does not wait) for the client's FINISH + RLRQ and answers DISCONNECT + RLRE (ISO 9506-2 Annex A.1.2.2). A client that closes the transport, aborts or stays silent ends the association normally (nil); any other PDU after the Conclude-Response is aborted. A FINISH before any Conclude is aborted and `Serve` returns an error (A-RELEASE is valid only after Conclude)
-6. Deferred cleanup: `frsmTable.closeAll` (with a 10-second bounded context), then connection deregistration
+6. Deferred cleanup: `frsmTable.closeAll` (with a 10-second bounded context), then connection deregistration. The handles are taken out of the table before the `FileProvider.Close` calls, which run with no lock held; a `Close` that calls `runtime.Goexit` does not keep the other handles open or the association registered (since v1.17.0)
 
 `Serve` closes the transport when its `ctx` is cancelled, so a blocked read returns; `Serve` then returns an error matching `ctx.Err()`. It also closes it on association timeout and when `Shutdown` aborts the association. Otherwise the caller owns the transport.
 
 ### ListenAndServe
 
-`ListenAndServe` owns the listener and closes it on return. Each accepted transport is served in its own goroutine with the `ListenAndServe` context and closed when its `Serve` returns. `ListenAndServe` returns only after every goroutine it started has returned.
+`ListenAndServe` owns the listener and closes it on return. Each accepted transport is served in its own goroutine with the `ListenAndServe` context and closed when its `Serve` returns. By default `ListenAndServe` returns only after every goroutine it started has returned: a handler, `Variable` or provider that never returns keeps it from returning, also after `Shutdown` returned. `ServerOptions.ServeJoinTimeout` (since v1.17.0) bounds that wait: once the accept loop has stopped, `ListenAndServe` waits at most that long, then counts each `Serve` goroutine still inside application code as abandoned, logs one Warn line (`mms: ListenAndServe stopped waiting for connections inside application code`) and returns. Such a goroutine's association is already aborted or closed, its handlers' context is done and no further application code is called for it; it keeps its `MaxAssociations` slot until the callback returns.
+
+A temporary accept error is retried after a delay that starts at 5 ms, doubles up to 1 s and starts again after a successful `Accept`; the errors are logged at Warn at most once per second, with the number not logged since (`suppressed`). An error matching `net.ErrClosed` is not retried, also when it reports itself as temporary; `iso.Listener.Accept` returns one once the listener is closed, also while its own accept loop backs off (since v1.17.0).
 
 When the context is cancelled:
 1. The accept loop exits
@@ -150,7 +152,7 @@ After `Shutdown` it returns `ErrServerClosed` once `Shutdown` has ended its conn
 1. Marks the server shut down and closes the listeners of every running `ListenAndServe`, which return `ErrServerClosed`. Each listener is closed on its own goroutine: a `TransportListener`'s `Close` can wait for application code (`iso.Listener.Close` no longer does since v1.16.0). `Shutdown` waits for those closes only within `ctx`; a close it stops waiting for is counted, and logged (`mms: shutdown stopped waiting for a listener to close`)
 2. Ends every connection that is not associated yet (its transport is closed; its `Serve` returns an error matching `ErrServerClosed`), whatever `AssociationTimeout` is
 3. For each association, waits for the request it is handling (if any) to finish, then aborts it (ACSE ABRT and transport close, 1 s bound). MMS has no server-initiated orderly release, so idle associations are aborted right away
-4. Returns when every `Serve` has returned
+4. Returns when every `Serve` has returned. Called from a handler, `Variable`, provider or `Authorizer` with the context it was given (or one derived from it), `Shutdown` does not wait for that request or its association's `Serve`: it waits for the other associations, then aborts the caller's association, whose request gets no response, and returns (since v1.17.0). Called from a handler with another context, it waits for its own request until that context ends
 5. If `ctx` ends first, remaining associations are aborted immediately and `Shutdown` returns `ctx.Err()` without waiting further. The context of a request still running then ends, with cause `ErrServerClosed`, and the server calls no further `Variable`, provider or `Authorizer` for it: a multi-variable Write or Read stops before the next variable. The request's goroutine returns when the application code returns; its association keeps its `MaxAssociations` slot until then
 
 `ServerConn.Abort` does the same for one association: from the call on, no further application code is called for its request in progress, and the request's context ends with cause `ErrServerConnClosed` once the association is closed.
@@ -159,7 +161,7 @@ After `Shutdown`, `Serve` and `ListenAndServe` return `ErrServerClosed`. `Shutdo
 
 ### File handle cleanup
 
-`frsmTable.closeAll` uses a fresh 10-second timeout context (independent of the request context) to ensure file handles are properly closed even during shutdown.
+`frsmTable.closeAll` uses a fresh 10-second timeout context (independent of the request context) to ensure file handles are properly closed even during shutdown. It calls `FileProvider.Close` with no lock of the association held.
 
 ## Tested scenarios
 

@@ -136,9 +136,12 @@ func (p *cutProxy) downstream(down *net.TCPConn, up net.Conn) {
 				if n >= 4 {
 					cut = min(n, int(binary.BigEndian.Uint16(buf[2:4])))
 				}
+				// Counted before the client can see the cut: its
+				// requests end as soon as CloseWrite is done, and the
+				// test reads cuts once they have.
+				p.cuts.Add(1)
 				_, _ = down.Write(buf[:max(1, cut/2)])
 				_ = down.CloseWrite()
-				p.cuts.Add(1)
 				_, _ = io.Copy(io.Discard, up)
 				return
 			}

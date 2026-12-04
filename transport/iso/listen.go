@@ -16,6 +16,7 @@ import (
 
 	"github.com/otfabric/go-cotp"
 	mms "github.com/otfabric/go-mms"
+	"github.com/otfabric/go-mms/internal/panicval"
 )
 
 // defaultHandshakeTimeout bounds TLS+COTP handshakes of accepted
@@ -160,7 +161,9 @@ func NewListener(ln net.Listener, opts ...Option) *Listener {
 //
 // Connections whose handshake fails or times out are closed and logged
 // (see [WithLogger]); they never cause Accept to return. Only
-// listener-level or context-level errors do.
+// listener-level or context-level errors do. Once the listener is closed,
+// also while its accept loop backs off after a temporary error of the
+// [net.Listener], Accept returns an error that matches [net.ErrClosed].
 func (l *Listener) Accept(ctx context.Context) (mms.Transport, error) {
 	l.start.Do(func() {
 		l.mu.Lock()
@@ -190,6 +193,10 @@ func (l *Listener) acceptLoop() {
 				case <-time.After(tempDelay):
 					continue
 				case <-l.closed:
+					// Closed while backing off: the loop has stopped for
+					// good, which Accept reports as a closed listener, not
+					// as the temporary error.
+					err = net.ErrClosed
 				}
 			}
 			l.err = fmt.Errorf("iso: accept: %w", err)
@@ -424,9 +431,9 @@ func (l *Listener) handshake(conn net.Conn, s *slot) {
 			_ = conn.Close()
 			if l.opts.logger != nil {
 				l.opts.logger.Error("iso: handshake callback did not return normally, closing connection",
-					"remote_addr", conn.RemoteAddr().String(), "value", r, "stack", string(debug.Stack()))
+					"remote_addr", conn.RemoteAddr().String(), "value", panicval.String(r), "stack", string(debug.Stack()))
 			}
-			l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: fmt.Errorf("iso: handshake callback did not return normally: %v", r)})
+			l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: fmt.Errorf("iso: handshake callback did not return normally: %s", panicval.String(r))})
 			return
 		}
 		if !returned {

@@ -77,6 +77,13 @@ type Client struct {
 	reports        chan *InformationReportIndication
 	reportsDone    chan struct{}
 	reportsDropped atomic.Uint64
+	// obs is the observation queue (DialOptions.ObservationQueue), nil
+	// without one. rlogger is the logger of the reader: the client's
+	// logger, or with an observation queue and a Logger one that queues
+	// its records. anomalies counts the PDUs the reader could not use.
+	obs       *obsQueue
+	rlogger   *slog.Logger
+	anomalies atomic.Uint64
 
 	// Negotiated parameters from MMS Initiate handshake.
 	maxPDUSize        int
@@ -124,6 +131,7 @@ func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 		logger = logger.With("remote_addr", remote)
 	}
 	c.logger = logger
+	c.rlogger = logger
 	c.metrics = guardMetrics(opts.Metrics, logger)
 
 	if err := c.associate(ctx); err != nil {
@@ -143,6 +151,17 @@ func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 		c.reports = make(chan *InformationReportIndication, n)
 		c.reportsDone = make(chan struct{})
 		go c.deliverReports()
+	}
+	if n := opts.ObservationQueue.Length; n > 0 {
+		c.obs = newObsQueue(n, logger)
+		if opts.Logger != nil {
+			rl := slog.New(queuedHandler{h: opts.Logger.Handler(), q: c.obs, level: opts.ObservationQueue.LogLevel}).With("role", RoleClient.String())
+			if remote != "" {
+				rl = rl.With("remote_addr", remote)
+			}
+			c.rlogger = rl
+		}
+		go c.obs.deliver()
 	}
 	readerCtx, cancel := context.WithCancel(context.Background())
 	c.readerCancel = cancel
@@ -427,7 +446,9 @@ func (c *Client) joinReaderPastBound() bool {
 			c.readerApp.abandon(m)
 			return false
 		}
-		if c.logs.inflight.Load() > 0 {
+		if c.obs == nil && c.logs.inflight.Load() > 0 {
+			// With an observation queue the reader does not call the
+			// application's handler.
 			return false
 		}
 		select {
@@ -440,10 +461,14 @@ func (c *Client) joinReaderPastBound() bool {
 
 // runningMarks are the application operations that the reader and the
 // delivery goroutine ran when Close or Abort started.
-type runningMarks struct{ reader, delivery uint64 }
+type runningMarks struct{ reader, delivery, obs uint64 }
 
 func (c *Client) runningCallbacks() runningMarks {
-	return runningMarks{reader: c.readerApp.mark(), delivery: c.deliveryApp.mark()}
+	m := runningMarks{reader: c.readerApp.mark(), delivery: c.deliveryApp.mark()}
+	if c.obs != nil {
+		m.obs = c.obs.app.mark()
+	}
+	return m
 }
 
 // waitReader waits, within ctx, for the reader goroutine to exit after
@@ -467,13 +492,36 @@ func (c *Client) waitReader(ctx context.Context, running runningMarks) (abandone
 			return "reader"
 		}
 	}
-	if c.reportsDone == nil {
+	if c.reportsDone != nil {
+		if c.deliveryApp.abandon(running.delivery) {
+			return "report delivery"
+		}
+		waitDone(ctx, c.reportsDone)
+	}
+	return c.waitObservations(ctx, running.obs)
+}
+
+// waitObservations waits, within ctx, for the delivery goroutine of the
+// observation queue to deliver what is queued and end. It does not wait
+// for a callback that was running when Close or Abort started (running):
+// the rest of the queue is then dropped, and the callback abandoned. Past
+// ctx it drops the rest too and abandons the callback in hand.
+func (c *Client) waitObservations(ctx context.Context, running uint64) (abandoned string) {
+	q := c.obs
+	if q == nil {
 		return ""
 	}
-	if c.deliveryApp.abandon(running.delivery) {
-		return "report delivery"
+	if q.app.abandon(running) {
+		q.stop.Store(true)
+		return "observation delivery"
 	}
-	waitDone(ctx, c.reportsDone)
+	if waitDone(ctx, q.done) {
+		return ""
+	}
+	q.stop.Store(true)
+	if m := q.app.mark(); m != 0 && q.app.abandon(m) {
+		return "observation delivery"
+	}
 	return ""
 }
 
@@ -1085,8 +1133,10 @@ func (c *Client) OnInformationReport(handler InformationReportHandler) {
 // negative response to a control write (IEC 61850-8-1 20.11).
 //
 // The interceptor must return quickly and must not call a confirmed
-// service of the same Client: no response is read while it runs. It may
-// call [Client.Abort]. One that does not return normally is logged at
+// service of the same Client: no response is read while it runs, in
+// every configuration (the order it gives cannot be kept otherwise). It
+// may call [Client.Abort]; Close and Abort do not wait for an interceptor
+// that was running when they were called. One that does not return normally is logged at
 // Error level with its stack and the report goes on to the handler.
 // Subsequent calls replace the previous interceptor; nil removes it.
 func (c *Client) SetInformationReportInterceptor(interceptor InformationReportInterceptor) {
@@ -1152,7 +1202,7 @@ func (c *Client) readerLoop(ctx context.Context) {
 			// called runtime.Goexit. The association cannot go on
 			// without a reader.
 			err := classify(fmt.Errorf("mms: reader: %w", errCallbackExited), ErrClosed)
-			c.logger.Error("mms: a callback called runtime.Goexit on the reader; association ended", "error", err)
+			c.rlog().Error("mms: a callback called runtime.Goexit on the reader; association ended", "error", err)
 			c.stopReader(err)
 		}
 		c.mu.Lock()
@@ -1161,9 +1211,21 @@ func (c *Client) readerLoop(ctx context.Context) {
 			err = nil // ended by Close or Abort
 		}
 		c.mu.Unlock()
-		c.readerApp.run(func() {
-			c.metricsSink().ObserveConnection(ConnectionEvent{Role: RoleClient, State: ConnectionClosed, RemoteAddr: c.remote, Err: err})
-		})
+		// Only an application's Metrics is application code: without
+		// one, the reader's exit is library work that Close and Abort
+		// join, also past their context.
+		var closed func()
+		if c.opts.Metrics != nil {
+			closed = func() {
+				c.metricsSink().ObserveConnection(ConnectionEvent{Role: RoleClient, State: ConnectionClosed, RemoteAddr: c.remote, Err: err})
+			}
+		}
+		switch {
+		case c.obs != nil:
+			c.obs.finish(closed)
+		case closed != nil:
+			c.readerApp.run(closed)
+		}
 		if c.reports != nil {
 			close(c.reports)
 		}
@@ -1173,27 +1235,29 @@ func (c *Client) readerLoop(ctx context.Context) {
 	for {
 		rawData, err := c.conn.Receive(ctx)
 		if err == nil && c.opts.RawHook != nil {
-			c.readerApp.run(func() { c.rawHook(RawHookRecv, rawData) })
+			c.recvHook(rawData)
 		}
 		if err != nil {
-			c.logger.Debug("mms: reader loop stopped", "error", err)
+			c.rlog().Debug("mms: reader loop stopped", "error", err)
 			c.stopReader(fmt.Errorf("%w: connection read: %w", ErrClosed, err))
 			return
 		}
 
 		mmsPayload, err := isostack.DecodeDataResponse(rawData)
 		if errors.Is(err, isostack.ErrPeerReleased) {
-			c.logger.Info("mms: association ended by peer", "error", err)
+			c.rlog().Info("mms: association ended by peer", "error", err)
 			c.stopReader(fmt.Errorf("%w: %w", ErrClosed, err))
 			return
 		}
 		if err != nil {
-			c.logger.Debug("mms: reader loop decode error", "error", err)
+			c.anomalies.Add(1)
+			c.rlog().Debug("mms: reader loop decode error", "error", err)
 			c.stopReader(classify(decodeErrorf("mms: %w", err), ErrClosed))
 			return
 		}
 		if err := c.checkPDUSize(mmsPayload); err != nil {
-			c.logger.Debug("mms: reader loop PDU size error", "error", err)
+			c.anomalies.Add(1)
+			c.rlog().Debug("mms: reader loop PDU size error", "error", err)
 			c.stopReader(classify(err, ErrClosed))
 			return
 		}
@@ -1203,7 +1267,8 @@ func (c *Client) readerLoop(ctx context.Context) {
 			if c.rejectMalformed(ctx, mmsPayload, err) {
 				continue
 			}
-			c.logger.Debug("mms: reader loop PDU error", "error", err)
+			c.anomalies.Add(1)
+			c.rlog().Debug("mms: reader loop PDU error", "error", err)
 			c.stopReader(classify(decodeErrorf("mms: decode PDU: %w", err), ErrClosed))
 			return
 		}
@@ -1230,7 +1295,8 @@ func (c *Client) readerLoop(ctx context.Context) {
 			closing := c.closed
 			c.mu.Unlock()
 			if !closing {
-				c.logger.Warn("mms: conclude PDU without a Conclude-Request", "kind", kind)
+				c.anomalies.Add(1)
+				c.rlog().Warn("mms: conclude PDU without a Conclude-Request", "kind", kind)
 				c.stopReader(classify(&ProtocolError{
 					Phase:   PhaseMMS,
 					Message: fmt.Sprintf("%s without a Conclude-Request", kind),
@@ -1242,7 +1308,7 @@ func (c *Client) readerLoop(ctx context.Context) {
 				// Conclude-ErrorPDU ::= ServiceError (ISO 9506-2 clause
 				// 8.4.3); Close reports it as a *ServiceError.
 				concludeErr = c.concludeError(content)
-				c.logger.Warn("mms: server rejected conclude", "error", concludeErr)
+				c.rlog().Warn("mms: server rejected conclude", "error", concludeErr)
 			}
 			select {
 			case c.concludeCh <- concludeErr:
@@ -1251,7 +1317,8 @@ func (c *Client) readerLoop(ctx context.Context) {
 			return
 
 		default:
-			c.logger.Warn("mms: reader loop unexpected PDU", "kind", kind)
+			c.anomalies.Add(1)
+			c.rlog().Warn("mms: reader loop unexpected PDU", "kind", kind)
 		}
 	}
 }
@@ -1274,9 +1341,10 @@ func (c *Client) dispatchConfirmed(kind pdu.PduKind, content []byte) {
 		closing := c.closed
 		c.mu.Unlock()
 		if closing {
-			c.logger.Debug("mms: discarding late response during shutdown", "invoke_id", invokeID)
+			c.rlog().Debug("mms: discarding late response during shutdown", "invoke_id", invokeID)
 		} else {
-			c.logger.Warn("mms: reader got response for unknown invoke ID", "invoke_id", invokeID)
+			c.anomalies.Add(1)
+			c.rlog().Warn("mms: reader got response for unknown invoke ID", "invoke_id", invokeID)
 		}
 	}
 }
@@ -1298,12 +1366,13 @@ func (c *Client) dispatchWithoutInvokeID(kind pdu.PduKind, content []byte, extra
 				return
 			}
 			rejErr := &RejectError{Type: RejectType(rj.RejectType), Reason: rj.RejectReason}
-			c.logger.Warn("mms: reject without invoke ID", "error", rejErr)
+			c.rlog().Warn("mms: reject without invoke ID", "error", rejErr)
 			c.tracker.CancelSent(rejErr)
 			return
 		}
 	}
-	c.logger.Warn("mms: reader cannot extract invoke ID", "kind", kind, "error", extractErr)
+	c.anomalies.Add(1)
+	c.rlog().Warn("mms: reader cannot extract invoke ID", "kind", kind, "error", extractErr)
 	if id, ok := c.tracker.Sole(); ok {
 		c.tracker.CompleteSent(id, invoke.Response{Err: decodeErrorf("mms: %s without a valid invoke ID: %w", kind, extractErr)})
 	}
@@ -1320,7 +1389,8 @@ func (c *Client) rejectMalformed(ctx context.Context, mmsPayload []byte, decodeE
 	if !ok {
 		return false
 	}
-	c.logger.Warn("mms: rejecting malformed PDU", "kind", kind, "invoke_id", id, "error", decodeErr)
+	c.anomalies.Add(1)
+	c.rlog().Warn("mms: rejecting malformed PDU", "kind", kind, "invoke_id", id, "error", decodeErr)
 	c.tracker.CompleteSent(id, invoke.Response{Err: decodeErrorf("mms: decode %s: %w", kind, decodeErr)})
 	rejectType := 0
 	switch kind {
@@ -1340,7 +1410,7 @@ func (c *Client) sendReject(ctx context.Context, rejectPDU []byte) {
 	sctx, cancel := context.WithTimeout(ctx, rejectSendTimeout)
 	defer cancel()
 	if err := c.send(sctx, isostack.EncodeDataRequest(rejectPDU)); err != nil {
-		c.logger.Debug("mms: send reject", "error", err)
+		c.rlog().Debug("mms: send reject", "error", err)
 	}
 }
 
@@ -1350,21 +1420,24 @@ const rejectSendTimeout = 5 * time.Second
 func (c *Client) dispatchUnconfirmed(ctx context.Context, content []byte) {
 	report, err := pdu.UnmarshalInformationReport(content)
 	if err != nil {
-		c.logger.Warn("mms: reader cannot decode InformationReport", "error", err)
+		c.anomalies.Add(1)
+		c.rlog().Warn("mms: reader cannot decode InformationReport", "error", err)
 		return
 	}
 	// A report nested deeper than the negotiated level is not delivered
 	// and is rejected (ISO 9506-2 clause 6.4; clause 8.6 unconfirmedPDU
 	// max-recursion-exceeded).
 	if limit, n := c.nestingLimit(), dataListNesting(report.Values); limit > 0 && n > limit {
-		c.logger.Warn("mms: rejecting InformationReport nested deeper than negotiated", "nesting", n, "max", limit)
+		c.anomalies.Add(1)
+		c.rlog().Warn("mms: rejecting InformationReport nested deeper than negotiated", "nesting", n, "max", limit)
 		c.sendReject(ctx, codec.MarshalRejectPDUNoInvokeID(int(RejectUnconfirmed), rejectUnconfirmedMaxRecursion))
 		return
 	}
 
 	indication, err := c.infoReportToIndication(report)
 	if err != nil {
-		c.logger.Warn("mms: reader cannot convert InformationReport", "error", err)
+		c.anomalies.Add(1)
+		c.rlog().Warn("mms: reader cannot convert InformationReport", "error", err)
 		return
 	}
 
@@ -1397,8 +1470,12 @@ func (c *Client) deliverReport(acct *appAccount, indication *InformationReportIn
 	if handler == nil {
 		return
 	}
+	logger := c.logger
+	if acct == &c.readerApp {
+		logger = c.rlog()
+	}
 	acct.run(func() {
-		_ = guard(c.logger, "InformationReportHandler", func() { handler(indication) })
+		_ = guard(logger, "InformationReportHandler", func() { handler(indication) })
 	})
 }
 
@@ -1415,7 +1492,7 @@ func (c *Client) intercept(indication *InformationReportIndication) bool {
 	}
 	consumed := false
 	c.readerApp.run(func() {
-		_ = guard(c.logger, "InformationReportInterceptor", func() { consumed = interceptor(indication) })
+		_ = guard(c.rlog(), "InformationReportInterceptor", func() { consumed = interceptor(indication) })
 	})
 	return consumed
 }
@@ -1457,11 +1534,16 @@ func (c *Client) queueReport(ctx context.Context, indication *InformationReportI
 // reportDropped counts and reports one report the full queue dropped.
 func (c *Client) reportDropped(full ReportQueueFull) {
 	n := c.reportsDropped.Add(1)
-	c.logger.Debug("mms: report queue full, report dropped", "dropped", n)
+	c.rlog().Debug("mms: report queue full, report dropped", "dropped", n)
 	if o, ok := c.metricsSink().(ReportDropObserver); ok {
-		c.readerApp.run(func() {
+		observe := func() {
 			o.ObserveReportDropped(ReportDroppedEvent{RemoteAddr: c.remote, Full: full, Dropped: n})
-		})
+		}
+		if c.obs != nil {
+			c.obs.put(observe)
+			return
+		}
+		c.readerApp.run(observe)
 	}
 }
 
@@ -1563,15 +1645,40 @@ func (c *Client) sendControl(ctx context.Context, data []byte) error {
 // attempted, with a copy of it that the hook owns. No lock of the client
 // is held.
 func (c *Client) sendHook(data []byte) {
-	if c.opts.RawHook != nil {
-		c.rawHook(RawHookSend, bytes.Clone(data))
+	if c.opts.RawHook == nil {
+		return
 	}
+	owned := bytes.Clone(data)
+	if c.obs != nil {
+		c.obs.put(func() { c.rawHook(RawHookSend, owned) })
+		return
+	}
+	c.rawHook(RawHookSend, owned)
+}
+
+// recvHook calls DialOptions.RawHook for a PDU the reader read: on the
+// reader, accounted, or through the observation queue with a copy.
+func (c *Client) recvHook(data []byte) {
+	if c.obs != nil {
+		owned := bytes.Clone(data)
+		c.obs.put(func() { c.rawHook(RawHookRecv, owned) })
+		return
+	}
+	c.readerApp.run(func() { c.rawHook(RawHookRecv, data) })
 }
 
 func (c *Client) receiveRaw(ctx context.Context) ([]byte, error) {
 	data, err := c.conn.Receive(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if c.obs != nil && c.opts.RawHook != nil {
+		// With an observation queue the client reads here only after its
+		// reader ended (the release of Close): the queue has ended, so the
+		// observation is dropped and counted, as the send-side one of the
+		// release request is.
+		c.obs.dropped.Add(1)
+		return data, nil
 	}
 	c.rawHook(RawHookRecv, data)
 	return data, nil

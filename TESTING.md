@@ -110,6 +110,46 @@ package unless a directory is given. They wait for events through channels or
 | L15 | Server shutdown | `TestServer_Shutdown`, `TestServer_Shutdown_StopsListenAndServe`, `TestShutdownWaitsForAssociatingServe`, `TestListenAndServeJoinsConnections`, `TestListener_HandshakeCapacityRefusesAtOnce`, `TestListener_CloseDoesNotWaitForABlockedAuthorizer`, `TestServerShutdown_ConnectionAuthorizerHeld` (`transport/iso`), `TestServer_Shutdown_InFlight` (`e2e`) |
 | L16 | Reconnect loop | not applicable: no reconnect loop |
 
+## Callback isolation (C1–C12)
+
+The rows of the callback regression evidence (otfabric/engineering
+standards/concurrency.md, CONC-R01 and CONC-R02) and the tests that hold
+them, adapted from otfabric/engineering `templates/gotest/callback`. Each
+callback, its goroutine and what it may call are in
+[RACE_NOTES.md](RACE_NOTES.md#application-callbacks). Tests in the root
+package unless a directory is given; they use gates and `testing/synctest`,
+not sleeps, and end with the goroutine check of `TestMain` (goleak) after
+the held callback was released.
+
+Where the client's default runs application code on its reader (see
+[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)), the safe configuration is
+opt-in: `DialOptions.ReportQueue`, `DialOptions.ObservationQueue` and
+`ServerOptions.ServeJoinTimeout`. The tests below show that each holds under
+a callback that blocks; `TestReportInlineDefault` and
+`TestReportInterceptorBeforeResponse` pin the documented default.
+
+| Row | Scenario | Tests |
+|---|---|---|
+| C1 | A callback blocks | `TestBlockedCallbackDoesNotStopOtherAssociations` (server callbacks hold only their association), `TestReportQueueSlowHandler` (`ReportQueue`), `TestObservationQueue_HeldRawHookHoldsNoResponse` (both directions), `TestObservationQueue_HeldDropObserver`, `TestClient_ObservationQueue` (`e2e`), `TestRawHookSend_HeldHookHoldsOnlyItsRequest`, `TestFileCloseAtEnd_NotUnderTableLock` (no lock across `FileProvider.Close`), `TestListener_BlockedAuthorizerGivesBackItsPlaceAtTheDeadline`, `TestListener_BlockedTLSCallbackGivesBackItsPlaceAtTheDeadline`, `TestListener_BlockedSecurityEventsGivesBackItsPlaceAtTheDeadline` (`transport/iso`) |
+| C2 | Same-API reentrancy | `TestReadCallbackRegistersHandlers`, `TestSetVariableReadWhileReading` (server), `TestObservationQueue_RawHookCallsClient` (client) |
+| C3 | Cross-API reentrancy | `TestReadCallbackRegistersHandlers` (a Read callback registers Identify and Status handlers), `TestObservationQueue_RawHookCallsClient` (a hook reads the counters and makes a request) |
+| C4 | `Close` from a callback | `TestReportHandlerEndsAssociation`, `TestReportQueueHandlerAborts`, `TestClose_FromClosedObserver`, `TestAbort_FromGoroutineOfInlineHandler` (indirect), `TestRawHookSend_AbortOrCloseFromHook`, `TestObservationQueue_CloseFromRawHook`, `TestShutdown_FromHandlerWithItsContext` (`Shutdown` with the handler's context waits for the other association, not for itself) |
+| C5 | Every reservation occupied | `TestServerLimitMaxAssociations`; `TestListener_HandshakeCapacityRefusesAtOnce`, `TestListener_HandshakePerPeerLimit`, `TestListener_AdmittedCountedApart`, `TestListener_LingeringIsBounded` (`transport/iso`); `TestObservationQueue_FullDropsCounted`, `TestObservationQueue_ClosedObservationHasItsPlace`, `TestObservationQueue_ReleaseAfterReaderDropped` (a full queue drops, counted, and holds nobody; the Closed observation keeps its place and is the last); `TestReportQueueWait` and the drop policies of `ReportQueue` |
+| C6 | Repeated timeouts | `TestListener_LingeringIsBounded` (`transport/iso`: abandoned handshake goroutines stay at most 64, new connections refused at the bound), `AbandonedRequestStaysOutstanding` (`negotiated_limits_test.go`), `TestChaos_DropsAndReconnect` (`e2e`: reconnects release every association). The client does not reconnect: an abandoned callback stays accounted in its own `Client` |
+| C7 | A late result | `TestShutdown_HeldWrite_NoWriteAfterShutdown`, `TestAbort_HeldWrite_NoWriteAfterAbort`, `TestShutdown_HeldRead_NoReadAfterShutdown`, `TestShutdown_CancelsAuthorizerContext`, `TestAuthorizer_LateAllow`, `TestListenAndServe_ServeJoinTimeout` (the late value is not written); late handshake decisions in `TestListener_Blocked*` (`transport/iso`) |
+| C8 | An observer blocks or fails | `TestObservationQueue_HeldClosedObserver` (`Done` closes, `Close` returns at its context), `TestObservationQueue_HeldDropObserver`, `TestObservationQueue_GoexitAndPanic`, `TestMetricsNotReturningNormally`, `TestRequestEvent_AfterTheWrite`. InformationReports are protocol events: their order and the drop policy are `ReportQueue`'s (`TestReportQueue*`), never the observation queue's; the interceptor stays on the reader for IEC 61850-8-1 ordering (`TestReportInterceptorBeforeResponse`) |
+| C9 | A store commits and fails | n/a: the library persists nothing. `FileProvider` and `JournalProvider` are data providers that the server reads from; no commit of the library depends on them |
+| C10 | Panic or `runtime.Goexit` | `TestGoexit_ServerCallbacks`, `TestGoexit_ClientCallbacks`, `TestServerCallbackNotReturningNormally`, `TestFileCloseAtEnd_GoexitClosesTheRest`, `TestObservationQueue_GoexitAndPanic`, `TestObservationQueue_PanickingLogHandler`, `TestCallbackPanicValue_NotFormatted` (the value of a panic is rendered without calling its methods), `TestListener_TLSCallbackGoexit` (`transport/iso`) |
+| C11 | Shutdown while a callback is abandoned | `TestClose_ObserverHeld_ReturnsAtContext`, `TestClose_RecvHookHeld_ReturnsAtContext`, `TestClose_LoggerHoldsReader_ReturnsAtContext`, `TestClose_QueuedHandlerHeld_JoinsReader`, `TestClose_NoMetrics_ReaderExitIsLibraryWork`, `TestShutdown_ListenerCloseHeld_ReturnsAtContext`, `TestListenAndServe_ServeJoinTimeout`, `TestListenAndServe_ServeJoinTimeout_ConnectionsEnded`, `TestObservationQueue_HeldRawHookHoldsNoResponse`, `TestServerShutdown_ConnectionAuthorizerHeld`, `TestListener_CloseDoesNotWaitForABlockedAuthorizer`, `TestListenAndServe_ListenerClosedDuringBackoff` (`transport/iso`) |
+| C12 | No callback configured | `TestAllocs_RequestPathUnset` |
+| log | A `slog.Handler` blocks | `TestObservationQueue_HeldLogHandler` (`Enabled` and `Handle`, with `ObservationQueue`), `TestClose_LoggerHoldsReader_ReturnsAtContext` (default), `TestObservationQueue_LogLevel`, `TestObservationQueue_LogRecordsKeepClientAttributes`, `TestSendReject_FailureLoggedOnReaderLogger` |
+
+The accept loop of `ListenAndServe` is covered by
+`TestListenAndServe_TemporaryErrorsBackOff`,
+`TestListenAndServe_ClosedDuringBackoff`,
+`TestListenAndServe_ClosedTemporaryIsTerminal` and, with an `iso.Listener`,
+`TestListenAndServe_ListenerClosedDuringBackoff` (`transport/iso`).
+
 ## Extended tier
 
 `.github/workflows/nightly.yml` runs every Fuzz target for 2 minutes, split

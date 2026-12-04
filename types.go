@@ -718,7 +718,10 @@ type InformationReportIndication struct {
 // service of the same [Client]; such a call fails when its context ends.
 // It may call [Client.Abort]; [Client.Close] returns only when its
 // context is done. With [DialOptions.ReportQueue] the handler is called
-// on a delivery goroutine instead, and responses are read while it runs.
+// on a delivery goroutine instead, and responses are read while it runs:
+// use it for a handler that may block. Calls never overlap. Close and
+// Abort do not wait for a handler that was running when they were called;
+// it is abandoned, and accounted until it returns.
 //
 // A handler that does not return normally is logged at Error level with
 // its stack; the next report is delivered as usual.

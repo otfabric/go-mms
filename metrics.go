@@ -30,7 +30,12 @@ type Metrics interface {
 	ObserveRequest(RequestEvent)
 
 	// ObserveConnection is called when an association is established,
-	// rejected or ends.
+	// rejected or ends. On a client, the end (ConnectionClosed) is
+	// reported on the reader goroutine before [Client.Done] is closed, or
+	// with [DialOptions.ObservationQueue] on the client's observation
+	// goroutine after it; the other states on the goroutine of Dial. On a
+	// server, every state is reported on the association's Serve
+	// goroutine.
 	ObserveConnection(ConnectionEvent)
 }
 
@@ -51,8 +56,9 @@ func (NopMetrics) ObserveReportDropped(ReportDroppedEvent) {}
 // InformationReports a full report queue drops ([DialOptions.ReportQueue]).
 // When the Metrics of [DialOptions.Metrics] implements it, the client
 // calls ObserveReportDropped once for every dropped report, on its reader
-// goroutine, so it should return quickly. [NopMetrics] implements it and
-// discards the event.
+// goroutine, so it should return quickly; with [DialOptions.ObservationQueue]
+// it is called on the client's observation goroutine instead.
+// [NopMetrics] implements it and discards the event.
 type ReportDropObserver interface {
 	ObserveReportDropped(ReportDroppedEvent)
 }

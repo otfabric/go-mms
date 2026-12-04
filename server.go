@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -153,9 +154,9 @@ type Server struct {
 	// serving holds every running Serve, from entry to return, with the
 	// cancel function of its context; conns only the associated ones.
 	serving map[*ServerConn]context.CancelCauseFunc
-	// servingDone is made by the first Shutdown and closed when serving
-	// is empty.
-	servingDone chan struct{}
+	// servingChanged is closed, and cleared, when a Serve returns; a
+	// waiter makes it.
+	servingChanged chan struct{}
 	// associations counts the Serve calls that hold an association slot;
 	// maxAssociations is ServerOptions.MaxAssociations resolved (< 0
 	// refuses every association).
@@ -168,6 +169,8 @@ type Server struct {
 	// waiting for a handshake callback (it keeps its place in the
 	// listener).
 	abandoned atomic.Uint64
+	// serveJoinTimeout is ServerOptions.ServeJoinTimeout.
+	serveJoinTimeout time.Duration
 }
 
 // ServerConn represents an active server-side MMS association. It can
@@ -221,19 +224,20 @@ func NewServer(opts ServerOptions) *Server {
 	}
 	logger = logger.With("role", RoleServer.String())
 	return &Server{
-		logger:          logger,
-		mmsOpts:         opts.MMS.withDefaults(),
-		registry:        servermodel.NewRegistry(),
-		limits:          opts.limits(),
-		maxAssociations: limitOrDefault(opts.MaxAssociations, defaultMaxAssociations),
-		authenticator:   opts.Authenticate,
-		authorizer:      opts.Authorize,
-		securityEvents:  opts.SecurityEvents,
-		fileProvider:    opts.FileProvider,
-		journalProvider: opts.JournalProvider,
-		metrics:         guardMetrics(opts.Metrics, logger),
-		legacyUnknown:   opts.LegacyServiceUnknown,
-		assocTimeout:    assocTimeout,
+		logger:           logger,
+		mmsOpts:          opts.MMS.withDefaults(),
+		registry:         servermodel.NewRegistry(),
+		limits:           opts.limits(),
+		maxAssociations:  limitOrDefault(opts.MaxAssociations, defaultMaxAssociations),
+		authenticator:    opts.Authenticate,
+		authorizer:       opts.Authorize,
+		securityEvents:   opts.SecurityEvents,
+		fileProvider:     opts.FileProvider,
+		journalProvider:  opts.JournalProvider,
+		metrics:          guardMetrics(opts.Metrics, logger),
+		legacyUnknown:    opts.LegacyServiceUnknown,
+		serveJoinTimeout: opts.ServeJoinTimeout,
+		assocTimeout:     assocTimeout,
 		assocOpts: serverconn.MMSOptions{
 			ServicesSupportedCalled: servicesSupportedCalled(opts.FileProvider != nil, opts.JournalProvider != nil),
 			ParameterCBB:            serverconn.DefaultParameterCBB,
@@ -468,12 +472,13 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 	logger.Info("mms: association established")
 	s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionEstablished, RemoteAddr: remote, AssociationID: sc.id})
 	s.observeConn(sc, SecurityEvent{Kind: SecurityAssociationAccepted})
-	defer func() {
-		if s.fileProvider != nil {
-			sc.frsmTable.closeAll(logger, s.fileProvider)
-		}
-		s.unregisterConn(sc)
-	}()
+	// Deferred apart, so that the association is unregistered even when a
+	// FileProvider.Close at its end calls runtime.Goexit. The handles are
+	// closed first.
+	defer s.unregisterConn(sc)
+	if s.fileProvider != nil {
+		defer sc.frsmTable.closeAll(logger, s.fileProvider)
+	}
 
 	err = c.Serve(svcCtx)
 	if err != nil {
@@ -787,8 +792,35 @@ func (s *Server) untrackServe(sc *ServerConn) {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
 	delete(s.serving, sc)
-	if s.servingDone != nil && len(s.serving) == 0 {
-		close(s.servingDone)
+	if s.servingChanged != nil {
+		close(s.servingChanged)
+		s.servingChanged = nil
+	}
+}
+
+// waitServing waits, within ctx, until every Serve has returned except
+// that of own (nil for none).
+func (s *Server) waitServing(ctx context.Context, own *ServerConn) {
+	for {
+		s.connsMu.Lock()
+		n := len(s.serving)
+		if _, ok := s.serving[own]; ok && own != nil {
+			n--
+		}
+		if n == 0 {
+			s.connsMu.Unlock()
+			return
+		}
+		if s.servingChanged == nil {
+			s.servingChanged = make(chan struct{})
+		}
+		changed := s.servingChanged
+		s.connsMu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -814,25 +846,37 @@ func (s *Server) untrackServe(sc *ServerConn) {
 // Close waits for a handshake callback (a connection authorizer or a TLS
 // callback of transport/iso) is left to finish it, and Shutdown returns
 // ctx.Err().
+//
+// A handler, Variable, provider or Authorizer may call Shutdown with the
+// context it was given, or one derived from it. Shutdown then does not
+// wait for the request it is called from, nor for that association's
+// Serve to return: it waits for the other associations as above, then
+// aborts the caller's association, whose request gets no response, and
+// returns. Called from a handler with another context (such as
+// context.Background()), Shutdown cannot tell that it waits for its own
+// caller, and waits for that request until ctx is done.
 // After Shutdown, [Server.Serve] and [Server.ListenAndServe] return
 // [ErrServerClosed]. Shutdown is safe to call more than once.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.connsMu.Lock()
 	s.shutdown = true
-	if s.servingDone == nil {
-		s.servingDone = make(chan struct{})
-		if len(s.serving) == 0 {
-			close(s.servingDone)
-		}
-	}
-	servingDone := s.servingDone
 	lns := make([]TransportListener, 0, len(s.listeners))
 	for ln := range s.listeners {
 		lns = append(lns, ln)
 	}
+	// own is the association whose handler calls Shutdown with its
+	// context: Shutdown does not wait for its own caller.
+	var own *ServerConn
+	if sc := serverConnFromCtx(ctx); sc != nil {
+		if _, ok := s.conns[sc]; ok {
+			own = sc
+		}
+	}
 	conns := make([]*ServerConn, 0, len(s.conns))
 	for sc := range s.conns {
-		conns = append(conns, sc)
+		if sc != own {
+			conns = append(conns, sc)
+		}
 	}
 	var associating []context.CancelCauseFunc
 	for sc, cancel := range s.serving {
@@ -886,10 +930,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}(sc)
 	}
 	wg.Wait()
-	select {
-	case <-servingDone:
-	case <-ctx.Done():
-	}
+	s.waitServing(ctx, own)
 	select {
 	case <-lnsClosed:
 	default:
@@ -900,8 +941,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			s.logger.Warn("mms: shutdown stopped waiting for a listener to close", "error", ctx.Err())
 		}
 	}
+	err := ctx.Err()
+	if own != nil {
+		// The caller's association is aborted last: its handlers' context,
+		// which may be ctx, ends now.
+		own.endService(ErrServerClosed)
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		_ = own.Abort(abortCtx)
+		cancel()
+		conns = append(conns, own)
+	}
 	s.logger.Info("mms: server shut down", "aborted", len(conns))
-	return ctx.Err()
+	return err
 }
 
 func (s *Server) unregisterConn(sc *ServerConn) {
@@ -1266,11 +1317,18 @@ func infoReportRequestToWire(req *InformationReportRequest) (*pdu.InformationRep
 // Each accepted connection is handled by [Server.Serve] in its own
 // goroutine. Connection-level serve errors are logged but do not stop
 // the accept loop. Temporary accept errors (e.g. transient network
-// issues) are logged and retried. Fatal accept errors stop the server:
-// the connections it accepted are ended as by a cancelled ctx.
+// issues) are retried after a delay that starts at 5ms, doubles up to
+// 1s and starts again after a successful Accept; they are logged at
+// Warn at most once per second, with the number of errors not logged
+// since. An error matching [net.ErrClosed] and other fatal accept
+// errors stop the server: the connections it accepted are ended as by a
+// cancelled ctx.
 //
 // ListenAndServe returns when every Serve goroutine it started has
-// returned; after a [Server.Shutdown], when Shutdown has ended them.
+// returned; after a [Server.Shutdown], when Shutdown has ended them. A
+// Serve goroutine still inside application code (a handler, Variable or
+// provider that does not return) keeps ListenAndServe waiting, unless
+// [ServerOptions.ServeJoinTimeout] bounds the wait.
 func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error {
 	s.connsMu.Lock()
 	if s.shutdown {
@@ -1285,8 +1343,8 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 	// connection goroutines are waited for.
 	connCtx, cancelConns := context.WithCancel(ctx)
 	defer cancelConns()
-	var conns sync.WaitGroup
-	defer conns.Wait()
+	var conns serveSet
+	defer s.joinServes(&conns)
 	defer func() {
 		s.connsMu.Lock()
 		delete(s.listeners, ln)
@@ -1295,6 +1353,7 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 	}()
 
 	s.logger.Info("mms: server listening", "addr", ln.Addr().String())
+	var retry acceptRetry
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
@@ -1304,19 +1363,130 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 			if s.isShutdown() {
 				return ErrServerClosed
 			}
-			if isTemporary(err) {
-				s.logger.Warn("mms: temporary accept error, retrying", "error", err)
+			if isTemporary(err) && !errors.Is(err, net.ErrClosed) {
+				if !retry.wait(ctx, s.logger, err) {
+					return ctx.Err()
+				}
 				continue
 			}
 			cancelConns()
 			return fmt.Errorf("mms: accept: %w", err)
 		}
+		retry.reset()
 
-		conns.Go(func() {
+		conns.start(func() {
 			defer func() { _ = conn.Close() }()
 			// Serve logs and reports the outcome itself.
 			_ = s.Serve(connCtx, conn)
 		})
+	}
+}
+
+// acceptRetry is the delay after a temporary accept error of
+// ListenAndServe and the rate limit of its log line.
+type acceptRetry struct {
+	delay      time.Duration
+	lastLog    time.Time
+	suppressed int
+}
+
+const (
+	acceptRetryMin   = 5 * time.Millisecond
+	acceptRetryMax   = time.Second
+	acceptLogPerSpan = time.Second
+)
+
+// wait logs err, rate-limited, and waits the next delay; it reports false
+// when ctx ended first.
+func (r *acceptRetry) wait(ctx context.Context, logger *slog.Logger, err error) bool {
+	r.delay = min(max(2*r.delay, acceptRetryMin), acceptRetryMax)
+	now := time.Now()
+	if r.lastLog.IsZero() || now.Sub(r.lastLog) >= acceptLogPerSpan {
+		logger.Warn("mms: temporary accept error, retrying", "error", err, "delay", r.delay, "suppressed", r.suppressed)
+		r.lastLog = now
+		r.suppressed = 0
+	} else {
+		r.suppressed++
+	}
+	t := time.NewTimer(r.delay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// reset starts the delay again after a successful Accept.
+func (r *acceptRetry) reset() { r.delay = 0 }
+
+// serveSet counts the Serve goroutines of one ListenAndServe and tells
+// when the last has returned after the accept loop stopped. It needs no
+// goroutine of its own to wait.
+type serveSet struct {
+	mu      sync.Mutex
+	running int
+	stopped bool
+	done    chan struct{}
+}
+
+func (w *serveSet) start(fn func()) {
+	w.mu.Lock()
+	w.running++
+	w.mu.Unlock()
+	go func() {
+		defer w.finish()
+		fn()
+	}()
+}
+
+func (w *serveSet) finish() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.running--
+	if w.stopped && w.running == 0 {
+		close(w.done)
+	}
+}
+
+// stop marks the accept loop stopped; it returns a channel closed when
+// every Serve goroutine has returned, and how many still run.
+func (w *serveSet) stop() (<-chan struct{}, int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stopped = true
+	w.done = make(chan struct{})
+	if w.running == 0 {
+		close(w.done)
+	}
+	return w.done, w.running
+}
+
+// joinServes waits for the Serve goroutines of a ListenAndServe whose
+// accept loop has stopped: without ServerOptions.ServeJoinTimeout until
+// they have all returned; with it, at most that long, and then it counts
+// and logs the goroutines that still run (they are inside application
+// code: each keeps its association's MaxAssociations slot until it
+// returns).
+func (s *Server) joinServes(w *serveSet) {
+	done, _ := w.stop()
+	if s.serveJoinTimeout <= 0 {
+		<-done
+		return
+	}
+	t := time.NewTimer(s.serveJoinTimeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		w.mu.Lock()
+		n := w.running
+		w.mu.Unlock()
+		if n > 0 {
+			s.abandoned.Add(uint64(n))
+			s.logger.Warn("mms: ListenAndServe stopped waiting for connections inside application code", "connections", n, "timeout", s.serveJoinTimeout)
+		}
 	}
 }
 

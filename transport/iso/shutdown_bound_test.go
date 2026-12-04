@@ -5,6 +5,7 @@ package iso_test
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -70,4 +71,59 @@ func TestServerShutdown_ConnectionAuthorizerHeld(t *testing.T) {
 		t.Errorf("Lingering = %d, want the held authorizer's goroutine", n)
 	}
 	close(release)
+}
+
+// alwaysTemp is a net.Listener whose Accept always fails with a temporary
+// error, as on resource exhaustion (EMFILE).
+type alwaysTemp struct {
+	mu      sync.Mutex
+	calls   int
+	backoff chan struct{} // closed at the second Accept: the loop backs off
+}
+
+type temporaryErr struct{}
+
+func (temporaryErr) Error() string   { return "temporary" }
+func (temporaryErr) Timeout() bool   { return false }
+func (temporaryErr) Temporary() bool { return true }
+
+func (l *alwaysTemp) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	l.calls++
+	if l.calls == 2 {
+		close(l.backoff)
+	}
+	l.mu.Unlock()
+	return nil, temporaryErr{}
+}
+
+func (l *alwaysTemp) Close() error   { return nil }
+func (l *alwaysTemp) Addr() net.Addr { return &net.TCPAddr{} }
+
+// Closing an iso.Listener while its accept loop backs off after a
+// temporary error makes Server.ListenAndServe return: Accept then reports
+// a closed listener (net.ErrClosed), which ends the accept loop of
+// ListenAndServe, instead of the temporary error, which it retried.
+func TestListenAndServe_ListenerClosedDuringBackoff(t *testing.T) {
+	inner := &alwaysTemp{backoff: make(chan struct{})}
+	ln := iso.NewListener(inner)
+	srv := mms.NewServer(mms.ServerOptions{})
+	lsErr := make(chan error, 1)
+	go func() { lsErr <- srv.ListenAndServe(context.Background(), ln) }()
+	select {
+	case <-inner.backoff:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the listener's accept loop did not run")
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	select {
+	case err := <-lsErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Errorf("ListenAndServe = %v, want an error matching net.ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ListenAndServe did not return after the listener was closed during its backoff")
+	}
 }

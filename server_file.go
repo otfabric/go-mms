@@ -69,18 +69,42 @@ func (t *frsmTable) remove(id int32) (*frsm, bool) {
 	return f, ok
 }
 
-// closeAll closes every handle still open when the association ends. A
-// Close that does not return normally is logged; the others are closed.
+// closeAll closes every handle still open when the association ends. The
+// handles are taken out of the table under its lock and closed after it
+// is released, so no FileProvider.Close runs under the lock. A Close that
+// panics is logged and the others are closed; one that calls
+// runtime.Goexit is logged by the association's end, and the others are
+// still closed before the goroutine ends.
 func (t *frsmTable) closeAll(logger *slog.Logger, provider FileProvider) {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	handles := make([]FileHandle, 0, len(t.entries))
 	for _, f := range t.entries {
-		_ = guard(logger, "FileProvider.Close", func() { _ = provider.Close(cleanupCtx, f.handle) })
+		handles = append(handles, f.handle)
 	}
 	t.entries = nil
+	t.mu.Unlock()
+
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	closeHandles(cleanupCtx, logger, provider, handles)
+}
+
+// closeHandles calls provider.Close for each handle in order. When one
+// call does not return (runtime.Goexit), a deferred call closes the
+// handles after it before the goroutine ends.
+func closeHandles(ctx context.Context, logger *slog.Logger, provider FileProvider, handles []FileHandle) {
+	for i, h := range handles {
+		returned := false
+		func() {
+			defer func() {
+				if !returned {
+					closeHandles(ctx, logger, provider, handles[i+1:])
+				}
+			}()
+			_ = guard(logger, "FileProvider.Close", func() { _ = provider.Close(ctx, h) })
+			returned = true
+		}()
+	}
 }
 
 // serverConnCtxKey is used internally to propagate the per-connection

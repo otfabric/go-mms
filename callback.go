@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+
+	"github.com/otfabric/go-mms/internal/panicval"
 )
 
 // callbackError is the error reported for an application callback that
@@ -16,16 +18,18 @@ type callbackError struct {
 }
 
 func (e *callbackError) Error() string {
-	return fmt.Sprintf("mms: %s did not return normally: %v", e.callback, e.value)
+	return fmt.Sprintf("mms: %s did not return normally: %s", e.callback, panicval.String(e.value))
 }
 
 func (e *callbackError) Unwrap() error { return ErrCallbackFailed }
 
 // callbackFailed logs a callback that did not return normally, with the
 // value it raised and the stack of the goroutine, and returns the error
-// that reports it. attrs are added to the log record.
+// that reports it. attrs are added to the log record. The value is
+// rendered without calling a method of an application type
+// (internal/panicval): its String, Error or LogValue is application code.
 func callbackFailed(logger *slog.Logger, callback string, value any, attrs ...any) error {
-	attrs = append(attrs, "callback", callback, "value", value, "stack", string(debug.Stack()))
+	attrs = append(attrs, "callback", callback, "value", panicval.String(value), "stack", string(debug.Stack()))
 	logger.Error("mms: callback did not return normally", attrs...)
 	return &callbackError{callback: callback, value: value}
 }
