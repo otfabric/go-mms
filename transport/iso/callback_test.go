@@ -77,14 +77,27 @@ func TestListenerTLSCallbackNotReturningNormally(t *testing.T) {
 	if err := <-accepted; err != nil {
 		t.Fatalf("Accept = %v", err)
 	}
-	for _, want := range []string{
+	// The listener closes the connection before it logs, so the next
+	// dial can complete before the record is written: wait for it.
+	wants := []string{
 		`level=ERROR msg="iso: handshake callback did not return normally, closing connection"`,
 		`value="certificate store unavailable"`,
 		"remote_addr=127.0.0.1:",
 		"stack=",
-	} {
-		if !strings.Contains(logs.String(), want) {
-			t.Fatalf("log lacks %s: %q", want, logs.String())
+	}
+	logged := func() bool {
+		for _, want := range wants {
+			if !strings.Contains(logs.String(), want) {
+				return false
+			}
+		}
+		return true
+	}
+	for !logged() {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("log lacks %q: %q", wants, logs.String())
+		case <-time.After(time.Millisecond):
 		}
 	}
 }
