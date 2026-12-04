@@ -1673,8 +1673,11 @@ func (c *Client) receiveRaw(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	if c.obs != nil && c.opts.RawHook != nil {
-		owned := bytes.Clone(data)
-		c.obs.put(func() { c.rawHook(RawHookRecv, owned) })
+		// With an observation queue the client reads here only after its
+		// reader ended (the release of Close): the queue has ended, so the
+		// observation is dropped and counted, as the send-side one of the
+		// release request is.
+		c.obs.dropped.Add(1)
 		return data, nil
 	}
 	c.rawHook(RawHookRecv, data)

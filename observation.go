@@ -41,7 +41,10 @@ import (
 //     client without calling the handler's Enabled; the delivery goroutine
 //     then calls Enabled and Handle.
 //   - The ConnectionClosed observation is delivered after [Client.Done]
-//     is closed, possibly after Close or Abort returned.
+//     is closed, possibly after Close or Abort returned. It is the last
+//     one: the RawHook observations of the release that Close makes once
+//     the reader has ended (the RLRQ and its RLRE) are dropped and counted
+//     in [ObservationStats.Dropped].
 //   - A callback that panics is recovered (a panicking log handler is
 //     counted as dropped); one that calls runtime.Goexit ends only the
 //     delivery goroutine, which the client restarts, and is counted in

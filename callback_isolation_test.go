@@ -602,6 +602,39 @@ func TestSendReject_FailureLoggedOnReaderLogger(t *testing.T) {
 	}
 }
 
+// With an observation queue, the ConnectionClosed observation is the last
+// one: the RawHook observations of the release Close makes after the
+// reader ended (the RLRQ and the RLRE) are dropped and counted.
+func TestObservationQueue_ReleaseAfterReaderDropped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []string
+		c, served := obsDial(t, identifyServer(t), 16, DialOptions{RawHook: func(d string, _ []byte) {
+			mu.Lock()
+			seen = append(seen, d)
+			mu.Unlock()
+		}})
+		if _, err := c.Identify(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		<-c.obs.done
+		_ = waitServe(t, served)
+		st := c.ObservationStats()
+		if st.Dropped != 2 {
+			t.Errorf("Dropped = %d, want 2 (the RLRQ and the RLRE)", st.Dropped)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		// The AARQ and AARE are seen during Dial, before the queue exists.
+		if uint64(len(seen)) != st.Delivered+2 {
+			t.Errorf("RawHook saw %d PDUs, Delivered = %d, want Delivered + 2 (the association)", len(seen), st.Delivered)
+		}
+	})
+}
+
 // --- Server ---
 
 // C4 (MMS-8): a Write callback that calls Shutdown with its own context
