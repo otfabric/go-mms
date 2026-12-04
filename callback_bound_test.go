@@ -311,9 +311,11 @@ func TestRawHookSend_AbortOrCloseFromHook(t *testing.T) {
 				var served <-chan error
 				c, served = serveLoopback(t, srv, DialOptions{RawHook: hook})
 				armed.Store(true)
-				_, err := c.Identify(context.Background())
-				if !errors.Is(err, ErrClosed) {
-					t.Errorf("Identify = %v, want ErrClosed (%s from the hook ended it)", err, call)
+				// The hook runs after the write: the request is on the wire,
+				// and its response may complete it before the hook's call
+				// fails the outstanding requests.
+				if _, err := c.Identify(context.Background()); err != nil && !errors.Is(err, ErrClosed) {
+					t.Errorf("Identify = %v, want its result or ErrClosed (%s from the hook ended the client)", err, call)
 				}
 				if err := <-ended; err != nil {
 					t.Errorf("%s from the hook = %v", call, err)
