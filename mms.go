@@ -64,8 +64,8 @@ type Client struct {
 	reportHandler     InformationReportHandler
 	reportInterceptor InformationReportInterceptor
 	// deliveryApp accounts the application code that the report delivery
-	// goroutine runs: Close and Abort do not wait for an operation that
-	// was running when they started. The reader runs no application code.
+	// goroutine runs: Abort does not wait for an operation that was
+	// running when it started; Close waits for it within its bounds. The reader runs no application code.
 	deliveryApp appAccount
 	// watches are the open ReportWatch values; the reader matches each
 	// report against them without running application code.
@@ -382,14 +382,25 @@ func isoAPTitle(title APTitle, aeq int, def APTitle) (APTitle, int) {
 // [Client.Done] is closed when the reader has ended, which may be after
 // Close returned when it stopped waiting for the reader.
 //
-// Close does not wait for application code that the delivery goroutines
-// were already running when Close was called (a report handler or
-// interceptor, the [DialOptions.RawHook], a [Metrics] method, a log
-// handler): that callback may be the one calling Close, directly or
-// through a goroutine it waits for. Such a callback is abandoned: its
-// goroutine ends when it returns, what is queued behind it is discarded,
-// and nothing it returns changes the closed association. The records that
-// Close logs go through the observation queue: Close never calls the
+// A callback that the delivery goroutines are running (a report handler
+// or interceptor, the [DialOptions.RawHook], a [Metrics] method, a log
+// handler) is waited for within the same bounds, and what is queued
+// behind it is then delivered. One still running at the bound is
+// abandoned: its goroutine ends when it returns, what is still queued is
+// discarded, both counted in [Client.CloseStats], and nothing it returns
+// changes the closed association. Close called from such a callback
+// (of this client or of another one) does not wait for it: Close returns
+// once the association is released, the callback running then on each
+// delivery goroutine is counted as abandoned, and the observations queued
+// behind it are still delivered after it returns, within the same bounds
+// (counted when discarded past them). Close recognises that it is called
+// from a callback by a frame of the library on its goroutine's stack; when
+// it does not (a callback that waits for another goroutine calling Close,
+// for example), it waits for the callback as above and returns at its
+// bounds. Before v1.21.0 Close did not wait for a callback that was
+// running when it was called, and discarded what was queued behind it at
+// once. The records that Close
+// logs go through the observation queue: Close never calls the
 // application's slog.Handler on its own goroutine.
 //
 // Close is idempotent: the first call performs the conclude handshake;
@@ -403,7 +414,7 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	c.closed = true
 	c.mu.Unlock()
-	running := c.runningCallbacks()
+	self := onCallbackGoroutine()
 	own := c.holdCloseRecords()
 	c.reports.discard()
 
@@ -414,7 +425,9 @@ func (c *Client) Close(ctx context.Context) error {
 	c.endRelease(held)
 
 	c.readerCancel()
-	closeErr := c.finishShutdown(ctx, running, false, own, "mms: closed")
+	// Close waits for a running callback within its bounds (no marks),
+	// unless it is called from one (self).
+	closeErr := c.finishShutdown(ctx, runningMarks{}, false, own, self, "mms: closed")
 	if err == nil {
 		err = closeErr
 	}
@@ -435,9 +448,9 @@ func (c *Client) Close(ctx context.Context) error {
 // [CloseStats], and the InformationReports queued for the handler
 // (counted in [ReportStats.Discarded]); it still delivers the
 // ConnectionClosed observation and its own record. It waits for the
-// client's goroutines as [Client.Close] does: within ctx and
-// [DialOptions.DrainTimeout], never for application code that was running
-// when it was called. Abort may be called from an
+// client's goroutines within ctx and [DialOptions.DrainTimeout], but,
+// unlike [Client.Close], never for application code that was running
+// when it was called: that callback is abandoned at once. Abort may be called from an
 // [InformationReportHandler], the [DialOptions.RawHook] or a [Metrics]
 // method.
 func (c *Client) Abort(ctx context.Context) error {
@@ -465,11 +478,11 @@ func (c *Client) Abort(ctx context.Context) error {
 
 	c.tracker.Close(ErrClosed)
 	c.readerCancel()
-	return c.finishShutdown(ctx, running, true, own, "mms: aborted")
+	return c.finishShutdown(ctx, running, true, own, false, "mms: aborted")
 }
 
 // runningMarks are the application operations that the delivery
-// goroutines ran when Close or Abort started.
+// goroutines ran when Abort started; Close passes none.
 type runningMarks struct{ delivery, obs uint64 }
 
 func (c *Client) runningCallbacks() runningMarks {
@@ -492,11 +505,15 @@ func (c *Client) holdCloseRecords() bool {
 // observation delivery goroutine, each within ctx and the drain bound
 // (DialOptions.DrainTimeout), discards what is still queued when it
 // stops waiting and abandons, accounted, a goroutine that still runs. It
-// does not wait for application code that was running when Close or Abort
-// started (running). abort discards the optional observations first. own
-// tells whether Close or Abort holds the place of its log record, which
-// carries msg. It returns the transport's Close error.
-func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort, own bool, msg string) error {
+// does not wait for application code that was running when Abort started
+// (running; Close passes none). self is set when Close is called from
+// application code that a delivery goroutine runs: it then waits for
+// neither delivery goroutine, abandons the operation each runs now, and
+// lets the observation queue drain in the background within the same
+// bounds (drainInBackground). abort discards the optional observations
+// first. own tells whether Close or Abort holds the place of its log
+// record, which carries msg. It returns the transport's Close error.
+func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort, own, self bool, msg string) error {
 	bound, cancel := context.WithTimeout(ctx, c.drainTimeout())
 	defer cancel()
 	var abandoned []string
@@ -521,6 +538,12 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 	switch {
 	case c.deliveryApp.abandon(running.delivery):
 		abandoned = append(abandoned, "report delivery")
+	case self:
+		// The handler running now may be the caller: it is abandoned,
+		// counted, and not waited for.
+		if m := c.deliveryApp.mark(); m != 0 && c.deliveryApp.abandon(m) {
+			abandoned = append(abandoned, "report delivery")
+		}
 	case !waitDone(bound, c.reports.done):
 		if m := c.deliveryApp.mark(); m != 0 && c.deliveryApp.abandon(m) {
 			abandoned = append(abandoned, "report delivery")
@@ -538,11 +561,20 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 			stopped = true
 			abandoned = append(abandoned, "observation delivery")
 		}
+		if self {
+			// The callback running now may be the caller: it is
+			// abandoned, counted, and the queue drains behind it.
+			if m := q.app.mark(); m != 0 && q.app.abandon(m) {
+				abandoned = append(abandoned, "observation delivery")
+			}
+		}
 		if own {
 			c.logShutdown(msg, abandoned)
 			q.releaseOwn()
 		}
-		if !stopped && !waitDone(bound, q.done) {
+		if self {
+			c.drainInBackground(ctx, q)
+		} else if !stopped && !waitDone(bound, q.done) {
 			// Its record is queued already: what runs now is accounted
 			// in CloseStats.
 			q.halt()
@@ -555,6 +587,30 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 		return nil
 	}
 	return c.connCloseErr
+}
+
+// drainInBackground lets the observation queue deliver what it holds
+// after Close, called from a callback, returned: until ctx's deadline and
+// at most DialOptions.DrainTimeout from now (at once when ctx is
+// cancelled already), on a goroutine of the library that then discards
+// what is still queued and abandons a callback still running, both
+// counted, as Close does when it waits.
+func (c *Client) drainInBackground(ctx context.Context, q *obsQueue) {
+	deadline := time.Now().Add(c.drainTimeout())
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if ctx.Err() != nil {
+		deadline = time.Now()
+	}
+	go func() {
+		bound, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		if !waitDone(bound, q.done) {
+			q.halt()
+			q.app.abandon(q.app.mark())
+		}
+	}()
 }
 
 // logShutdown logs the record of Close or Abort through the observation
@@ -1267,9 +1323,9 @@ func (c *Client) OnInformationReport(handler InformationReportHandler) {
 //
 // One that does not return normally is logged at Error level with its
 // stack and consumes nothing. It may call any method of the client;
-// Close and Abort do not wait for an interceptor that was running when
-// they were called. Subsequent calls replace the previous interceptor;
-// nil removes it.
+// Close waits for an interceptor that is running within its bounds;
+// Abort does not wait for one that was running when it was called.
+// Subsequent calls replace the previous interceptor; nil removes it.
 //
 // Deprecated: an interceptor no longer gives the order it gave before
 // v1.19.0. For reports whose order against a confirmed response matters,

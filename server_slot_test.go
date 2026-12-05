@@ -221,3 +221,97 @@ func TestServer_SecurityEventsGoexitAndPanicOnTheirGoroutine(t *testing.T) {
 		_ = c.Close(context.Background())
 	})
 }
+
+// heldMetrics holds every ObserveRequest, or every ObserveConnection of
+// state, at its gate.
+type heldMetrics struct {
+	NopMetrics
+	onRequest bool
+	state     ConnectionState
+	g         *gate
+}
+
+func (m *heldMetrics) hold() { m.g.hold() }
+
+func (m *heldMetrics) ObserveRequest(RequestEvent) {
+	if m.onRequest {
+		m.hold()
+	}
+}
+
+func (m *heldMetrics) ObserveConnection(ev ConnectionEvent) {
+	if !m.onRequest && ev.State == m.state {
+		m.hold()
+	}
+}
+
+// A Metrics method that blocks holds no association and no
+// MaxAssociations slot: with MaxAssociations 2 and every ObserveRequest
+// (or ObserveConnection of an established association) held, more peers
+// than the limit each associate, send a request and end, one after the
+// other, and one more peer is still served. Before v1.20.0 the server
+// called Metrics on the association's goroutine: each held call kept its
+// association, and its slot, and the peers beyond the limit were refused.
+func TestServer_HeldMetricsHoldsNoAssociation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		m    func(*gate) *heldMetrics
+	}{
+		{"ObserveRequest", func(g *gate) *heldMetrics { return &heldMetrics{onRequest: true, g: g} }},
+		{"ObserveConnection established", func(g *gate) *heldMetrics { return &heldMetrics{state: ConnectionEstablished, g: g} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := newGate()
+				defer close(g.open)
+				const limit = 2
+				srv := NewServer(ServerOptions{MaxAssociations: limit, Metrics: tc.m(g)})
+				srv.HandleIdentify(func(context.Context, IdentifyRequest) (*ServerIdentity, error) {
+					return &ServerIdentity{Vendor: "v", Model: "m", Revision: "r"}, nil
+				})
+				for i := range limit + 2 {
+					c, _, err := dialServer(t, srv, DialOptions{})
+					if err != nil {
+						t.Errorf("peer %d of %d with MaxAssociations %d while Metrics calls are held: %v", i+1, limit+2, limit, err)
+						continue
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					_, err = c.Identify(ctx)
+					cancel()
+					if err != nil {
+						t.Errorf("peer %d: Identify while Metrics calls are held: %v", i+1, err)
+					}
+					_ = c.Abort(context.Background())
+					synctest.Wait()
+				}
+				<-g.entered
+			})
+		})
+	}
+}
+
+// A Metrics method that calls runtime.Goexit or panics loses its event,
+// counted in DroppedMetricsEvents or logged, and the association goes on.
+// Before v1.20.0 a Goexit in it ended the association.
+func TestServer_MetricsGoexitOnItsGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewServer(ServerOptions{Metrics: &exitMetrics{onReq: true}})
+		srv.HandleIdentify(func(context.Context, IdentifyRequest) (*ServerIdentity, error) {
+			return &ServerIdentity{Vendor: "v", Model: "m", Revision: "r"}, nil
+		})
+		c, _, err := dialServer(t, srv, DialOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if _, err := c.Identify(context.Background()); err != nil {
+				t.Fatalf("Identify: %v", err)
+			}
+		}
+		srv.flushLanes()
+		if d := srv.DroppedMetricsEvents(); d != 1 {
+			t.Errorf("DroppedMetricsEvents = %d, want 1 (the Goexit)", d)
+		}
+		_ = c.Close(context.Background())
+	})
+}

@@ -308,6 +308,7 @@ func (raisingMetrics) ObserveConnection(ConnectionEvent) { panic(raised) }
 func TestMetricsNotReturningNormally(t *testing.T) {
 	var srvLogs, cliLogs lockedBuffer
 	srv := NewServer(ServerOptions{Logger: srvLogs.logger(), Metrics: raisingMetrics{}})
+	srvLogs.srv.Store(srv)
 	if err := srv.RegisterDomain("LD"); err != nil {
 		t.Fatal(err)
 	}

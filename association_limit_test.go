@@ -131,6 +131,7 @@ func TestServerLimitMaxAssociations(t *testing.T) {
 					if !errors.Is(serr, ErrLimitReached) || !errors.Is(serr, ErrAssociationFailed) {
 						t.Fatalf("Serve = %v, want ErrLimitReached and ErrAssociationFailed", serr)
 					}
+					srv.flushLanes()
 					if srvLog.count(ConnectionRejected) != 1 || !strings.Contains(logs.String(), "limit=MaxAssociations") {
 						t.Fatalf("refusal not reported: %d rejected events, log %q", srvLog.count(ConnectionRejected), logs.String())
 					}

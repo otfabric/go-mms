@@ -29,16 +29,18 @@ func sendReport(t *testing.T, srv *Server) {
 // C4, L10: a report handler may end the association. Since v1.18.0 the
 // handler runs on the report delivery goroutine, so the reader reads the
 // Conclude-Response and Close from the handler succeeds at once, as Abort
-// does; nothing is left behind. At v1.17.0, with the default options, the
-// handler ran on the reader and Close ended only at its context.
+// does; Close recognises that it is called from the handler and does not
+// wait for it. At v1.17.0, with the default options, the handler ran on
+// the reader and Close ended only at its context.
 func TestReportHandlerEndsAssociation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		end     func(*Client, context.Context) error
 		wantErr error
+		took    time.Duration
 	}{
-		{"Abort", (*Client).Abort, nil},
-		{"Close", (*Client).Close, nil},
+		{"Abort", (*Client).Abort, nil, 0},
+		{"Close", (*Client).Close, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -68,8 +70,8 @@ func TestReportHandlerEndsAssociation(t *testing.T) {
 				if tc.wantErr == nil && r.err != nil || tc.wantErr != nil && !errors.Is(r.err, tc.wantErr) {
 					t.Errorf("%s = %v, want %v", tc.name, r.err, tc.wantErr)
 				}
-				if r.elapsed > time.Second {
-					t.Errorf("%s took %v, its context %v", tc.name, r.elapsed, time.Second)
+				if r.elapsed != tc.took {
+					t.Errorf("%s took %v, want %v", tc.name, r.elapsed, tc.took)
 				}
 				<-c.Done()
 				_ = waitServe(t, served)

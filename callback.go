@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"runtime/debug"
 
+	"github.com/otfabric/go-mms/internal/lane"
+
 	"github.com/otfabric/go-mms/internal/panicval"
 )
 
@@ -76,4 +78,21 @@ func (g guardedMetrics) ObserveReportDropped(ev ReportDroppedEvent) {
 	if o, ok := g.m.(ReportDropObserver); ok {
 		_ = guard(g.logger, "ReportDropObserver.ObserveReportDropped", func() { o.ObserveReportDropped(ev) })
 	}
+}
+
+// laneMetrics hands the events of a server's [Metrics] to the
+// application on the server's metrics lane: no goroutine of the server,
+// none that serves an association or holds a MaxAssociations slot in
+// particular, calls it. m is guarded: a method that panics is logged.
+type laneMetrics struct {
+	m    Metrics
+	lane *lane.Lane
+}
+
+func (l laneMetrics) ObserveRequest(ev RequestEvent) {
+	l.lane.Put(func() { l.m.ObserveRequest(ev) })
+}
+
+func (l laneMetrics) ObserveConnection(ev ConnectionEvent) {
+	l.lane.Put(func() { l.m.ObserveConnection(ev) })
 }

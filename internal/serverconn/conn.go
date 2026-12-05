@@ -127,6 +127,13 @@ type MMSOptions struct {
 	// negative value disables the limit.
 	WriteTimeout time.Duration
 
+	// IdleTimeout, when positive, bounds the wait for the peer's next PDU
+	// once the association is established: Serve then aborts the
+	// association (ABRT within idleAbortTimeout, then transport close)
+	// and returns an error matching ErrIdle. Zero or a negative value
+	// sets no limit.
+	IdleTimeout time.Duration
+
 	// RespondingAPTitle / RespondingAEQualifier are sent in the AARE
 	// when the AP-title is non-empty (ISO 8650-1).
 	RespondingAPTitle     []int
@@ -163,7 +170,7 @@ func New(t Transport, logger *slog.Logger, handler ServiceHandler, opts MMSOptio
 // or an unrecoverable error occurs.
 func (c *Conn) Serve(ctx context.Context) error {
 	for {
-		data, err := c.transport.Receive(ctx)
+		data, err := c.receive(ctx)
 		if err != nil {
 			return fmt.Errorf("serverconn: receive: %w", err)
 		}
@@ -183,6 +190,47 @@ func (c *Conn) Serve(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// ErrIdle is the cause of a receive that MMSOptions.IdleTimeout ended. It
+// matches context.DeadlineExceeded.
+var ErrIdle = fmt.Errorf("serverconn: association idle: %w", context.DeadlineExceeded)
+
+// idleAbortTimeout bounds the ABRT the server sends to an idle peer.
+const idleAbortTimeout = time.Second
+
+// receive waits for the peer's next PDU, at most MMSOptions.IdleTimeout
+// when it is positive: the association is then aborted, the transport
+// closed (which also ends a Receive that does not watch its context), and
+// the error matches ErrIdle.
+func (c *Conn) receive(ctx context.Context) ([]byte, error) {
+	if c.mmsOpts.IdleTimeout <= 0 {
+		return c.transport.Receive(ctx)
+	}
+	rctx, cancel := context.WithTimeoutCause(ctx, c.mmsOpts.IdleTimeout, ErrIdle)
+	defer cancel()
+	aborted := make(chan struct{})
+	stop := context.AfterFunc(rctx, func() {
+		defer close(aborted)
+		if !errors.Is(context.Cause(rctx), ErrIdle) {
+			return
+		}
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), idleAbortTimeout)
+		defer cancel()
+		_ = c.SendAbort(actx)
+		_ = c.transport.Close()
+	})
+	data, err := c.transport.Receive(rctx)
+	if !stop() {
+		<-aborted
+	}
+	if errors.Is(context.Cause(rctx), ErrIdle) {
+		if err == nil {
+			err = errors.New("PDU read as the association was aborted")
+		}
+		return nil, errors.Join(ErrIdle, err)
+	}
+	return data, err
 }
 
 // errConcluded ends Serve after a Conclude exchange.
