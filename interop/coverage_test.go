@@ -90,6 +90,7 @@ var interopAPIExempt = map[string]string{
 	"Client.FlushObservations":     "waits for the client's observation goroutine; no wire behaviour",
 	"Server.Abandoned":             "server-local count of ListenAndServe's abandoned Serve goroutines; no wire behaviour",
 	"Server.AbandonedRunning":      "server-local count of abandoned goroutines still running; no wire behaviour",
+	"Server.AuthorizerStats":       "server-local counts of Authorizer calls past AuthorizeTimeout; no wire behaviour",
 	"Server.DroppedLogRecords":     "server-local count of log records not handed to the handler; no wire behaviour",
 	"Server.DroppedSecurityEvents": "server-local count of security events not handed to the application; no wire behaviour",
 	"Server.DroppedMetricsEvents":  "server-local count of metrics events not handed to the application; no wire behaviour",
