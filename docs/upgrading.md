@@ -4,7 +4,8 @@ What to check before an upgrade. [RELEASE.md](../RELEASE.md) has every change; t
 page has the changes that can stop a working installation, and what to do about them.
 
 The library stays on v1. Changes that contain what one peer or one callback can hold
-are in minor releases, and have no option to restore the behaviour before.
+are in minor releases, and have no option to restore the behaviour before unless the
+section names one.
 
 ## To v1.22.0
 
