@@ -223,8 +223,8 @@ func obsDial(t *testing.T, srv *Server, n int, opts DialOptions) (*Client, <-cha
 
 // C1: with an observation queue, a RawHook that blocks holds no response:
 // requests complete while it is held in either direction. Close called
-// while it is held does not wait for it (C4/C11), Done is closed, and the
-// hook stays accounted as abandoned until it returns.
+// while it is held waits for it only within its bound (C4/C11), Done is
+// closed, and the hook stays accounted as abandoned until it returns.
 func TestObservationQueue_HeldRawHookHoldsNoResponse(t *testing.T) {
 	for _, dir := range []string{RawHookRecv, RawHookSend} {
 		t.Run(dir, func(t *testing.T) {

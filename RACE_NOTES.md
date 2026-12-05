@@ -101,7 +101,7 @@ on it.
 | `Authenticate` | authorization, synchronous on the association's `Serve` | across associations | server methods, `Shutdown` with its context | `AssociationTimeout` | `MaxAssociations`: refused with AARE rejected-transient before it runs | not waited for past `Shutdown`'s context; a late accept is refused |
 | `Authorize`, `Variable.Read`/`Write`, `HandleIdentify`/`HandleStatus`, `FileProvider`, `JournalProvider` | authorization, data provider: synchronous on the association's `Serve`, one request at a time per association | across associations | any server method; `Shutdown` with the context it was given (does not wait for its own request) | the request's context: ends at `Shutdown`'s bound (cause `ErrServerClosed`) or `ServerConn.Abort` (`ErrServerConnClosed`); no further callback after that | `MaxAssociations` | `Shutdown` waits within its context and `ServerOptions.DrainTimeout` (5 s by default, since v1.19.0), then cancels and abandons it (counted, `Server.Abandoned`); the association keeps its slot until it returns; `ListenAndServe` waits for it at most `ServeJoinTimeout` (5 s by default since v1.18.0), then abandons it (counted) |
 | `FileProvider.Close` at the end of an association | persistence cleanup, on `Serve` during teardown | no | any server method | 10 s | n/a | as the row above |
-| Server `Metrics` | observational, synchronous on the association's `Serve` or the caller; the end of an association and a refusal are reported after its `MaxAssociations` slot was given back (since v1.20.0) | across associations | server methods | none | `MaxAssociations` while the association is open | as the row above |
+| Server `Metrics` (since v1.21.0) | observational, one metrics goroutine of the server, bounded queue (256) | no | server methods | none | dropped, counted (`Server.DroppedMetricsEvents`) | not waited for |
 | Every record of the server (since v1.20.0; the accept loop, the join and `Shutdown` since v1.19.0) | observational, one log goroutine of the server, bounded queue (256) | no | n/a | none | dropped, counted (`Server.DroppedLogRecords`) | not waited for |
 | Server `SecurityEvents` (since v1.20.0) | observational, one events goroutine of the server, bounded queue (256) | no | server methods | none | dropped, counted (`Server.DroppedSecurityEvents`) | not waited for |
 | `iso.WithConnectionAuthorizer`, `tls.Config` callbacks | authorization: the listener's handshake goroutine | across connections | listener and server methods | the handshake deadline | 64 handshake places, 8 per peer: refused at once | `Listener.Close` does not wait; the goroutine lingers, counted (`ListenerStats.Lingering`), with its peer's share and no handshake place (since v1.20.0) |
@@ -136,12 +136,13 @@ on it.
   context it waits for its own request until `DrainTimeout`, then aborts
   it like any other.
 - **Lanes** (`internal/lane`): every record of the server, its
-  `SecurityEvents`, and the records and security events of an
+  `SecurityEvents` and `Metrics`, and the records and security events of an
   `iso.Listener` go into bounded queues (256) that a goroutine, started
   while something is queued, hands to the application; `Enabled`,
   `WithAttrs` and `WithGroup` of the handler run there too. A full queue,
   a panic or a Goexit drops the item, counted (`Server.DroppedLogRecords`,
-  `Server.DroppedSecurityEvents`, `ListenerStats.DroppedEvents`).
+  `Server.DroppedSecurityEvents`, `Server.DroppedMetricsEvents`,
+  `ListenerStats.DroppedEvents`).
 - **ListenAndServe**: counts its `Serve` goroutines (`serveSet`, no
   waiter goroutine) and stops waiting for them at
   `ServerOptions.ServeJoinTimeout` (5 s by default); the ones left are

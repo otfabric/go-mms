@@ -164,6 +164,11 @@ type Server struct {
 	// refuses every association).
 	associations    int
 	maxAssociations int
+	// perSource counts the slots held per source (ServerConn.source);
+	// maxPerSource is ServerOptions.MaxAssociationsPerSource (<= 0: no
+	// limit).
+	perSource    map[string]int
+	maxPerSource int
 
 	// abandoned counts the waits that Shutdown ended at its context while
 	// application code still ran: a request handler (its association keeps
@@ -182,9 +187,10 @@ type Server struct {
 	// work waits for, calls the handler.
 	logs lane.Lane
 
-	// events carries the calls of ServerOptions.SecurityEvents, for the
-	// same reason.
-	events lane.Lane
+	// events carries the calls of ServerOptions.SecurityEvents, and
+	// metricsLane those of ServerOptions.Metrics, for the same reason.
+	events      lane.Lane
+	metricsLane lane.Lane
 }
 
 // ServerConn represents an active server-side MMS association. It can
@@ -203,7 +209,8 @@ type ServerConn struct {
 	conn      *serverconn.Conn
 	authToken any
 	frsmTable *frsmTable
-	slot      bool // holds one of the MaxAssociations slots; owned by Serve
+	slot      bool   // holds one of the MaxAssociations slots; owned by Serve
+	source    string // the host of remote, counted per source; "" for none
 
 	id      uint64       // ID(): the number of this Serve call
 	authCtx *AuthContext // what the Authenticator saw, without the password
@@ -258,15 +265,21 @@ func NewServer(opts ServerOptions) *Server {
 			ParameterCBB:            serverconn.DefaultParameterCBB,
 			ReleaseTimeout:          opts.ReleaseTimeout,
 			WriteTimeout:            opts.WriteTimeout,
+			IdleTimeout:             opts.IdleTimeout,
 			RespondingAPTitle:       append(APTitle(nil), opts.RespondingAPTitle...),
 			RespondingAEQualifier:   opts.RespondingAEQualifier,
 		},
-		conns:     make(map[*ServerConn]struct{}),
-		listeners: make(map[TransportListener]struct{}),
-		serving:   make(map[*ServerConn]context.CancelCauseFunc),
+		conns:        make(map[*ServerConn]struct{}),
+		perSource:    make(map[string]int),
+		maxPerSource: opts.MaxAssociationsPerSource,
+		listeners:    make(map[TransportListener]struct{}),
+		serving:      make(map[*ServerConn]context.CancelCauseFunc),
 	}
 	if opts.Logger != nil {
 		s.logger = slog.New(lane.NewHandler(logger.Handler(), &s.logs))
+	}
+	if opts.Metrics != nil {
+		s.metrics = laneMetrics{m: guardMetrics(opts.Metrics, s.logger), lane: &s.metricsLane}
 	}
 	return s
 }
@@ -418,7 +431,7 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 	if remote != "" {
 		logger = logger.With("remote_addr", remote)
 	}
-	sc := &ServerConn{busy: make(chan struct{}, 1), remote: remote, frsmTable: newFRSMTable(), id: associationIDs.Add(1)}
+	sc := &ServerConn{busy: make(chan struct{}, 1), remote: remote, source: sourceOf(remote), frsmTable: newFRSMTable(), id: associationIDs.Add(1)}
 
 	// A callback on this goroutine that calls runtime.Goexit ends it
 	// without Serve returning: the deferred functions of serve release
@@ -510,6 +523,9 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 		if ctx.Err() != nil {
 			err = errors.Join(ctx.Err(), err)
 		}
+		if errors.Is(err, serverconn.ErrIdle) {
+			logger.Info("mms: association idle", "idle_timeout", s.assocOpts.IdleTimeout)
+		}
 		logger.Info("mms: association ended", "error", err)
 	} else {
 		logger.Info("mms: association ended")
@@ -546,9 +562,9 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 		return nil, classify(fmt.Errorf("mms: receive association: %w", err), ErrAssociationFailed)
 	}
 
-	if !s.takeSlot(sc) {
-		logger.Warn("mms: limit reached", "limit", "MaxAssociations", "max", s.maxAssociations)
-		limErr := fmt.Errorf("mms: association refused by ServerOptions.MaxAssociations (%d)", s.maxAssociations)
+	if limit, value := s.takeSlot(sc); limit != "" {
+		logger.Warn("mms: limit reached", "limit", limit, "max", value)
+		limErr := fmt.Errorf("mms: association refused by ServerOptions.%s (%d)", limit, value)
 		return nil, classify(errors.Join(limErr, c.RejectAssociationLimit(actx)), ErrAssociationFailed, ErrLimitReached)
 	}
 
@@ -774,18 +790,35 @@ func (s *Server) registerConn(sc *ServerConn) error {
 	return nil
 }
 
-// takeSlot takes one of the ServerOptions.MaxAssociations slots for sc;
-// it reports false when they are all taken, and always for a negative
-// limit.
-func (s *Server) takeSlot(sc *ServerConn) bool {
+// takeSlot takes one of the ServerOptions.MaxAssociations slots for sc,
+// also counted for its source. When it cannot, it returns the name of the
+// option that refuses it and its value: MaxAssociations when they are all
+// taken (always for a negative limit), MaxAssociationsPerSource when its
+// source holds that many.
+func (s *Server) takeSlot(sc *ServerConn) (limit string, value int) {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
 	if s.associations >= s.maxAssociations {
-		return false
+		return "MaxAssociations", s.maxAssociations
+	}
+	if s.maxPerSource > 0 && sc.source != "" && s.perSource[sc.source] >= s.maxPerSource {
+		return "MaxAssociationsPerSource", s.maxPerSource
 	}
 	s.associations++
+	if sc.source != "" {
+		s.perSource[sc.source]++
+	}
 	sc.slot = true
-	return true
+	return "", 0
+}
+
+// sourceOf returns the source of a remote address that associations are
+// counted per: its host, or the whole address when it has no port.
+func sourceOf(remote string) string {
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		return host
+	}
+	return remote
 }
 
 // releaseSlot gives back the slot sc took, if any.
@@ -796,6 +829,11 @@ func (s *Server) releaseSlot(sc *ServerConn) {
 		return
 	}
 	s.associations--
+	if sc.source != "" {
+		if s.perSource[sc.source]--; s.perSource[sc.source] <= 0 {
+			delete(s.perSource, sc.source)
+		}
+	}
 	sc.slot = false
 }
 
@@ -1021,6 +1059,13 @@ func (s *Server) Abandoned() uint64 {
 // panicked or called runtime.Goexit.
 func (s *Server) DroppedLogRecords() uint64 {
 	return s.logs.Dropped()
+}
+
+// DroppedMetricsEvents returns how many request and connection events
+// were not handed to [ServerOptions.Metrics]: the queue was full, or the
+// method called runtime.Goexit. Since v1.21.0.
+func (s *Server) DroppedMetricsEvents() uint64 {
+	return s.metricsLane.Dropped()
 }
 
 // DroppedSecurityEvents returns how many events were not handed to

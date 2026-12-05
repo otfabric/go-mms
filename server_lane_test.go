@@ -42,5 +42,6 @@ func TestServer_DroppedLogRecords_PanickingHandler(t *testing.T) {
 // are logged.
 func (s *Server) flushLanes() {
 	<-s.events.Flush()
+	<-s.metricsLane.Flush()
 	<-s.logs.Flush()
 }

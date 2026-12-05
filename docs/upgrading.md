@@ -6,6 +6,19 @@ page has the changes that can stop a working installation, and what to do about 
 The library stays on v1. Changes that contain what one peer or one callback can hold
 are in minor releases, and have no option to restore the behaviour before.
 
+## To v1.21.0
+
+No server `Metrics` method runs on an association's goroutine; `Close` drains
+what is queued within its bounds, also behind a callback that is running; two
+optional server limits (off by default). No option restores the behaviour
+before.
+
+| Change | Who notices | What to do |
+|---|---|---|
+| The server's `Metrics` methods are called on a goroutine of their own, after the event, in order; one that calls `runtime.Goexit` loses its event (`Server.DroppedMetricsEvents`) and no longer ends the association. The client's `Metrics` is unchanged | Code that read server metrics synchronously after a request or an association, or relied on the call running on the association's goroutine | Wait for the event |
+| `Client.Close` waits within its context and `DialOptions.DrainTimeout` for an observation or report callback that is running when it is called, and delivers what is queued behind it; only past that bound is the rest discarded and the callback abandoned (`Client.CloseStats`). Before, Close discarded the queue at once behind any callback that was still running after the release. Called from a callback, Close recognises it and does not wait for it: it returns at once, the callback is counted as abandoned, and the queue drains behind it within the same bound | Programs whose observation or report callbacks are slow and that call `Close` from another goroutine: `Close` may now take up to `DrainTimeout` | Give `Close` a context with the deadline you accept, or call `Abort`, which does not wait for a running callback |
+| New `ServerOptions.MaxAssociationsPerSource` and `ServerOptions.IdleTimeout`, both off by default | Nobody unless set | Set them where one source must not take every `MaxAssociations` slot, or idle associations must end (see LIMITS.md) |
+
 ## To v1.20.0
 
 No application log handler or security-events function runs while a handshake

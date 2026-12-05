@@ -164,16 +164,6 @@ func TestGoexit_ServerCallbacks(t *testing.T) {
 			},
 			effects: []string{"Journals.ListJournals"},
 		},
-		"Metrics.ObserveRequest": {
-			metrics:  &exitMetrics{onReq: true},
-			call:     read,
-			effects:  []string{"V.Read"},
-			answered: true,
-		},
-		"Metrics.ObserveConnection": {
-			metrics: &exitMetrics{onState: ConnectionEstablished},
-			assoc:   true,
-		},
 	}
 	for name, k := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -237,6 +227,7 @@ func TestGoexit_ServerCallbacks(t *testing.T) {
 			}
 
 			// The end is reported.
+			srv.flushLanes()
 			ev.mu.Lock()
 			conns := slices.Clone(ev.conns)
 			ev.mu.Unlock()
@@ -244,7 +235,6 @@ func TestGoexit_ServerCallbacks(t *testing.T) {
 			if !errors.Is(last.Err, ErrCallbackExited) || !errors.Is(last.Err, ErrCallbackFailed) || last.AssociationID == 0 {
 				t.Fatalf("last connection event = %+v", last)
 			}
-			srv.flushLanes()
 			if e := sec.of(SecurityCallbackExited); len(e) != 1 || !errors.Is(e[0].Err, ErrCallbackExited) {
 				t.Fatalf("callback-exited events = %+v (kinds %v)", e, sec.kinds())
 			}

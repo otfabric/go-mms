@@ -157,6 +157,29 @@ type ServerOptions struct {
 	// math.MaxInt keeps that behaviour.
 	MaxAssociations int
 
+	// MaxAssociationsPerSource, when positive, bounds the associations
+	// that one source holds at a time, counted like MaxAssociations
+	// (from the AARQ until [Server.Serve] returns) and refused the same
+	// way, logged with limit "MaxAssociationsPerSource". The source is
+	// the host of the transport's remote address (its IP address for
+	// TCP); a transport that reports no remote address is not counted.
+	// Zero or a negative value sets no limit per source (the default):
+	// without an Authenticator, one source can then take every
+	// MaxAssociations slot (see LIMITS.md).
+	MaxAssociationsPerSource int
+
+	// IdleTimeout, when positive, bounds how long an established
+	// association may stay without receiving a PDU from its peer: the
+	// server then aborts it (ACSE ABRT, sent within 1s, and transport
+	// close) and its Serve returns an error that matches
+	// [context.DeadlineExceeded] and [ErrClosed], logged at Info level
+	// ("mms: association idle"). Only the wait for the peer's next PDU
+	// counts: a request the server is handling, and its unsolicited
+	// sends, do not. Zero or a negative value sets no limit (the
+	// default): an idle association keeps its MaxAssociations slot until
+	// the peer ends it (see LIMITS.md).
+	IdleTimeout time.Duration
+
 	// ServeJoinTimeout bounds how long [Server.ListenAndServe] waits,
 	// once its accept loop has stopped (after [Server.Shutdown], a
 	// cancelled context or a fatal accept error), for the [Server.Serve]

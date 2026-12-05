@@ -804,11 +804,13 @@ func TestRequestEvent_AfterTheWrite(t *testing.T) {
 	if _, _, _, err := h(ctx, 4, asn1util.TagNumIdentify, nil); err != nil {
 		t.Fatal(err)
 	}
+	srv.flushLanes()
 	if len(ev.requests) != 0 {
 		t.Fatal("request reported before the answer was written")
 	}
 	r(4, failSend)
 	r(4, nil) // no request in progress: nothing more
+	srv.flushLanes()
 	if len(ev.requests) != 1 || !errors.Is(ev.requests[0].Err, failSend) || ev.requests[0].AssociationID != 77 || ev.requests[0].InvokeID != 4 {
 		t.Fatalf("requests = %+v", ev.requests)
 	}

@@ -178,10 +178,11 @@ type DialOptions struct {
 // without waiting for a handler in progress, counted in
 // [ReportStats.Discarded] and [CloseStats.DiscardedReports]. Close and
 // Abort wait for the delivery goroutine within their context and
-// [DialOptions.DrainTimeout], except for a handler that was running when
-// they were called (so that the handler can call them): the delivery
-// goroutine then stops after the handler returns, accounted in
-// [CloseStats] until it does.
+// [DialOptions.DrainTimeout]; Abort does not wait for a handler that was
+// running when it was called (so that the handler can call it): the
+// delivery goroutine then stops after the handler returns, accounted in
+// [CloseStats] until it does. Close waits for that handler within its
+// bounds, and abandons it, accounted, past them.
 //
 // # Saturation
 //

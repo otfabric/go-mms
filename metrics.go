@@ -17,9 +17,12 @@ import (
 // library of your choice (Prometheus, OpenTelemetry, expvar, ...); see
 // OBSERVABILITY.md for a Prometheus example.
 //
-// Methods are called synchronously on the goroutine that completed the
-// operation, so implementations must be safe for concurrent use and should
-// return quickly. Embed [NopMetrics] in your implementation so that methods
+// On a client, methods are called synchronously on the goroutine that
+// completed the operation; on a server, on a goroutine of the server's
+// own, in order, after the operation (since v1.21.0): at most 256 events
+// wait, and one beyond, or one whose method calls runtime.Goexit, is
+// dropped and counted in [Server.DroppedMetricsEvents]. Implementations
+// must be safe for concurrent use and should return quickly. Embed [NopMetrics] in your implementation so that methods
 // added to this interface in later minor releases do not break your build.
 type Metrics interface {
 	// ObserveRequest is called once per confirmed service request: by the
@@ -34,8 +37,10 @@ type Metrics interface {
 	// reported on the reader goroutine before [Client.Done] is closed, or
 	// with [DialOptions.ObservationQueue] on the client's observation
 	// goroutine after it; the other states on the goroutine of Dial. On a
-	// server, every state is reported on the association's Serve
-	// goroutine.
+	// server, every state is reported on the server's metrics goroutine,
+	// after the association's MaxAssociations slot was given back for
+	// ConnectionRejected and ConnectionClosed (since v1.21.0; before, on
+	// the association's Serve goroutine).
 	ObserveConnection(ConnectionEvent)
 }
 

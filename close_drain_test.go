@@ -394,7 +394,7 @@ func TestClose_HandlerStartedLateAbandonedAtBound(t *testing.T) {
 		c.readerCancel()
 		// As if the handler had not run yet when Close looked.
 		start := time.Now()
-		_ = c.finishShutdown(context.Background(), runningMarks{}, false, false, "mms: closed")
+		_ = c.finishShutdown(context.Background(), runningMarks{}, false, false, false, "mms: closed")
 		if d := time.Since(start); d != 100*time.Millisecond {
 			t.Errorf("finishShutdown took %v, want the drain bound", d)
 		}

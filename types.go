@@ -728,9 +728,10 @@ type InformationReportIndication struct {
 // services included. Calls never overlap, and reports are delivered in
 // the order they arrived. While the handler holds the delivery goroutine
 // the queue fills, and a full queue loses reports; the next delivered
-// report says how many ([InformationReportIndication.LostBefore]). Close
-// and Abort do not wait for a handler that was running when they were
-// called; it is abandoned, and accounted until it returns.
+// report says how many ([InformationReportIndication.LostBefore]). Abort
+// does not wait for a handler that was running when it was called, and
+// Close waits for it at most within its bounds; a handler still running
+// then is abandoned, and accounted until it returns.
 //
 // A handler that does not return normally is logged at Error level with
 // its stack; the next report is delivered as usual.
