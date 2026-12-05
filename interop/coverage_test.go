@@ -94,6 +94,7 @@ var interopAPIExempt = map[string]string{
 	"Server.DroppedSecurityEvents": "server-local count of security events not handed to the application; no wire behaviour",
 	"Server.DroppedMetricsEvents":  "server-local count of metrics events not handed to the application; no wire behaviour",
 	"Client.CloseStats":            "client-local accounting of Close and Abort; no wire behaviour",
+	"Client.AbandonedRequestStats": "client-local counts of abandoned requests; no wire behaviour of its own",
 	"Server.Connections":           "server-local accessor; no wire behaviour",
 	"Server.Serve":                 "exercised on every connection through ListenAndServe",
 	"Server.SetVariableRead":       "swaps a local read handler; the wire path is RegisterVariable's",

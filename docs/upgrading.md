@@ -7,6 +7,58 @@ The library stays on v1. Changes that contain what one peer or one callback can 
 are in minor releases, and have no option to restore the behaviour before unless the
 section names one.
 
+## To v1.24.0
+
+A request whose caller gave up after it was sent holds its outstanding-request slot
+at most `MMSOptions.AbandonedRequestTimeout`, 30 s by default: if the server has not
+answered it by then, the association ends. A negative value of
+`AbandonedRequestTimeout`, `ServerOptions.AssociationTimeout`,
+`ServerOptions.WriteTimeout` or `iso.WithHandshakeTimeout` is an error at the
+earliest call that can return one; zero means the default. A large
+`AbandonedRequestTimeout`, such as 24 hours, comes closest to the behaviour before; no
+value means no bound.
+
+| Change | Who notices | What to do |
+|---|---|---|
+| `MMSOptions.AbandonedRequestTimeout` zero means 30 s. A request whose caller gave up (its context ended, or `RequestTimeout`) after it was sent, and that the server has not answered 30 s later, ends the association: `Done` is closed, the pending requests fail with `ErrClosed`, `Err` matches `ErrClosed` and `ErrInvokeTimeout`, and the log has `mms: ending association: abandoned request unanswered`. `Client.AbandonedRequestStats` counts these requests. Before, zero kept such a request outstanding, and its slot taken, until the server answered | Clients whose requests time out against a server that answers more than 30 s after the caller gave up, or never: the association now ends where it went on before, and a program that reconnects on `Done` reconnects | Set `AbandonedRequestTimeout` to the longest late answer you accept (example below); read `AbandonedRequestStats` and `Err` |
+| A negative `MMSOptions.AbandonedRequestTimeout` is refused: `NewClient` and `iso.Dial` return an error matching `ErrInvalidArgument` before anything is sent or dialled. Before, it kept such a request outstanding without a bound | Programs that set it negative | Use a large value; no value means no bound |
+| A negative `ServerOptions.AssociationTimeout` or `WriteTimeout` is refused: `NewServer` keeps the error, and `Serve` and `ListenAndServe` return it, matching `ErrInvalidArgument`, before they read or accept anything (`ListenAndServe` closes the listener). In v1.23.0 a negative value meant the default; before, it disabled the bound | Servers built with a negative value: they serve nothing | Use zero for the default or the longest wait you accept; check with `ServerOptions.Validate` where the options are built |
+| A negative `iso.WithHandshakeTimeout` is refused: `iso.Listen`, `iso.Dial` and `iso.DialTCP` return an error matching `mms.ErrInvalidArgument` before they bind or dial, and a `Listener` of `iso.NewListener` accepts nothing (`Accept` returns the error; `Close` closes the `net.Listener`). In v1.23.0 it meant 10 s; before, it disabled the bound | Programs that pass a negative value | Use zero for the default or a positive value; check with `iso.ValidateOptions` |
+
+Checking options where they are built, since `NewServer` and `iso.NewListener` return
+no error:
+
+```go
+opts := mms.ServerOptions{AssociationTimeout: assocTimeout, WriteTimeout: writeTimeout}
+if err := opts.Validate(); err != nil {
+	return err // matches mms.ErrInvalidArgument
+}
+isoOpts := []iso.Option{iso.WithHandshakeTimeout(handshakeTimeout)}
+if err := iso.ValidateOptions(isoOpts...); err != nil {
+	return err
+}
+srv := mms.NewServer(opts)
+ln := iso.NewListener(tcpListener, isoOpts...)
+```
+
+Coming closest to the behaviour before for abandoned requests, and seeing what they
+cost:
+
+```go
+var opts mms.DialOptions
+// Before v1.24.0 zero (or a negative value) waited for a late answer without a
+// bound; no value does now. A day is the closest.
+opts.MMS.AbandonedRequestTimeout = 24 * time.Hour
+c, err := iso.Dial(ctx, addr, iso.WithClientDialOptions(opts))
+if err != nil {
+	return err
+}
+// ...
+st := c.AbandonedRequestStats()
+log.Printf("abandoned %d, answered late %d, unanswered %d, holding a slot %d, ended at the bound %v",
+	st.Abandoned, st.AnsweredLate, st.Unanswered, st.Outstanding, st.TimedOut)
+```
+
 ## To v1.23.0
 
 `Server.Shutdown` and `iso.Listener.Close` end the queues of the application's

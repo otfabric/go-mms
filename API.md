@@ -1025,8 +1025,12 @@ var ErrDecisionEnded error
   place (since v1.20.0). `Listener.Close` hands over what is queued within the
   handshake timeout, then discards the rest (`DroppedEvents`) and counts a call still
   running (`ListenerStats.AbandonedEvents`, `AbandonedEventsRunning`; since v1.23.0).
-- `WithHandshakeTimeout`: zero or a negative value means 10 s (since v1.23.0; before,
-  a negative value disabled the bound).
+- `WithHandshakeTimeout`: zero means 10 s. A negative value is refused (since
+  v1.24.0): `Listen`, `Dial` and `DialTCP` return an error matching
+  `mms.ErrInvalidArgument` before they bind or dial, and a `Listener` of
+  `NewListener` accepts nothing (`Accept` returns the error, `Close` closes the
+  `net.Listener`). In v1.23.0 a negative value meant 10 s; before, it disabled the
+  bound. `ValidateOptions(opts...)` checks options where they are built.
 
 ---
 
@@ -1146,9 +1150,29 @@ type MMSOptions struct {
     MaxOutstandingCalled      int  // default 5 (negotiated only; the client serves no requests)
     DataStructureNestingLevel int  // default 10; the negotiated value bounds sent and received data
     FailFastOutstanding       bool // fail with ErrMaxOutstanding instead of waiting at the limit
-    AbandonedRequestTimeout   time.Duration // > 0: end the association when a request whose caller gave up stays unanswered this long
+    AbandonedRequestTimeout   time.Duration // end the association when a request whose caller gave up stays unanswered this long; 0 → 30s, < 0 refused (since v1.24.0; before, 0 or < 0 kept it outstanding without a bound)
 }
 ```
+
+`Client.AbandonedRequestStats()` counts the requests whose caller gave up after they
+were sent: `Abandoned`, `AnsweredLate`, `Unanswered` (still unanswered when the
+association ended), `Outstanding` and `TimedOut` (the association ended at
+`AbandonedRequestTimeout`; since v1.24.0).
+
+### Negative timeouts
+
+A negative value of the four timeouts below is an error at the earliest call that can
+return one; zero means the default (since v1.24.0):
+
+| Option | Default | Refused by | `Validate` |
+|---|---:|---|---|
+| `MMSOptions.AbandonedRequestTimeout` | 30 s | `NewClient`, `iso.Dial` (before dialling) | `DialOptions.Validate` |
+| `ServerOptions.AssociationTimeout` | 30 s | `Server.Serve`, `Server.ListenAndServe` (before reading or accepting) | `ServerOptions.Validate` |
+| `ServerOptions.WriteTimeout` | 10 s | `Server.Serve`, `Server.ListenAndServe` (before reading or accepting) | `ServerOptions.Validate` |
+| `iso.WithHandshakeTimeout` | 10 s | `iso.Listen`, `iso.Dial`, `iso.DialTCP`; `Listener.Accept` of `iso.NewListener` | `iso.ValidateOptions` |
+
+The errors match `ErrInvalidArgument`. `NewServer` and `iso.NewListener` return no
+error: they keep it, and the server or listener then serves and accepts nothing.
 
 ### ServerOptions
 
@@ -1163,9 +1187,9 @@ type ServerOptions struct {
     JournalProvider JournalProvider
     Metrics         Metrics       // nil → no metrics
     LegacyServiceUnknown bool     // since v1.14.0; true: InitializeJournal and GetDomainAttributes request events report ServiceUnknown, as before v1.13.0
-    AssociationTimeout time.Duration // AARQ → Authenticate → AARE; 0 or < 0 → 30s (< 0 disabled it before v1.23.0)
+    AssociationTimeout time.Duration // AARQ → Authenticate → AARE; 0 → 30s, < 0 refused (see Negative timeouts)
     ReleaseTimeout     time.Duration // wait for FINISH after Conclude; 0 → 2s, < 0 does not wait
-    WriteTimeout       time.Duration // every server write; 0 or < 0 → 10s (< 0 disabled it before v1.23.0)
+    WriteTimeout       time.Duration // every server write; 0 → 10s, < 0 refused (see Negative timeouts)
     RespondingAPTitle     APTitle    // non-empty: sent in the AARE with RespondingAEQualifier
     RespondingAEQualifier int
     MaxPeerNVLs        int // peer-defined VMD/domain NVLs per server; 0 → 4096, < 0 refuses them

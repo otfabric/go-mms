@@ -421,6 +421,33 @@ type APTitle = asn1.ObjectIdentifier
 
 APTitle is an ISO Application Process title (OBJECT IDENTIFIER). It is a type alias for [asn1.ObjectIdentifier](https://pkg.go.dev/encoding/asn1#ObjectIdentifier) so that values can be marshaled directly by encoding/asn1 without conversion.
 
+### type AbandonedRequestStats
+
+```go
+type AbandonedRequestStats struct {
+	// Abandoned is the number of confirmed requests sent whose caller's
+	// context ended before the response arrived. Each keeps its invoke ID
+	// and its max-services-outstanding-calling slot until it is answered
+	// or the association ends.
+	Abandoned uint64
+	// AnsweredLate is the number of them the server answered later. The
+	// response freed the slot and was discarded.
+	AnsweredLate uint64
+	// Unanswered is the number of them still unanswered when the
+	// association ended, at AbandonedRequestTimeout or otherwise. A
+	// response to them that arrives later is never delivered.
+	Unanswered uint64
+	// Outstanding is the number of them that hold a slot now.
+	Outstanding int
+	// TimedOut reports whether the association ended because one of them
+	// was unanswered at AbandonedRequestTimeout; [Client.Err] then
+	// matches [ErrClosed] and [ErrInvokeTimeout].
+	TimedOut bool
+}
+```
+
+AbandonedRequestStats counts the confirmed requests whose caller gave up after they were sent ([MMSOptions.AbandonedRequestTimeout](#func-mmsoptions-abandonedrequesttimeout)). See [Client.AbandonedRequestStats](#func-client-abandonedrequeststats). Since v1.24.0.
+
 ### type AccessResult
 
 ```go
@@ -1001,6 +1028,9 @@ type Client struct {
 	// logger, or with an observation queue and a Logger one that queues
 	// its records. anomalies counts the PDUs the reader could not use.
 
+	// abandonedTimedOut is set when AbandonedRequestTimeout ended the
+	// association (AbandonedRequestStats.TimedOut).
+
 	// closeLogger logs the records of Close and Abort through the
 	// observation queue, in the place they hold there (nil without a
 	// Logger).
@@ -1039,7 +1069,15 @@ func NewClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 
 NewClient creates a Client using an already-established [Transport](#type-transport) connection. This is the low-level entry point for creating clients with custom or pre-established transports.
 
-NewClient performs the full ISO upper-layer association and MMS Initiate handshake over the provided transport.
+NewClient performs the full ISO upper-layer association and MMS Initiate handshake over the provided transport. Options that [DialOptions.Validate](#func-dialoptions-validate) refuses fail it before anything is sent, with an error matching ErrInvalidArgument; the transport is closed then, as when the association fails.
+
+#### func (Client) AbandonedRequestStats
+
+```go
+func (c *Client) AbandonedRequestStats() AbandonedRequestStats
+```
+
+AbandonedRequestStats returns the counts of the abandoned requests of the association. It can be read at any time. Since v1.24.0.
 
 #### func (Client) Abort
 
@@ -1850,6 +1888,14 @@ DialOptions configures the MMS client connection.
 
 Options are grouped by protocol layer to avoid a flat, cross-layer catch-all struct. The exact grouping may evolve, but separation by responsibility is maintained.
 
+#### func (DialOptions) Validate
+
+```go
+func (o DialOptions) Validate() error
+```
+
+Validate reports the timeouts of o that [NewClient](#func-newclient) refuses, with an error matching ErrInvalidArgument: a negative [MMSOptions.AbandonedRequestTimeout](#func-mmsoptions-abandonedrequesttimeout). A timeout of zero means its default. Call it to check options where they are built, before a connection exists. Since v1.24.0.
+
 ### type DomainID
 
 ```go
@@ -2412,18 +2458,27 @@ type MMSOptions struct {
 	// is sent then.
 	FailFastOutstanding bool
 
-	// AbandonedRequestTimeout, when positive, ends the association when
-	// a confirmed request that was sent, and whose caller gave up (its
-	// context ended), is still unanswered this long afterwards. Such a
-	// request keeps its invoke ID and its max-services-outstanding-calling
-	// slot until the server answers it, so a server that never does would
-	// otherwise hold the slot until the association ends; with a small
-	// negotiated limit every later request waits for it. The association
-	// ends as when the connection is lost: [Client.Done] is closed, the
-	// pending requests fail with [ErrClosed], and [Client.Err] matches
-	// [ErrClosed] and [ErrInvokeTimeout]. Zero (the default) or a negative
-	// value keeps such a request outstanding until it is answered. The
-	// client sends no Cancel-RequestPDU.
+	// AbandonedRequestTimeout ends the association when a confirmed
+	// request that was sent, and whose caller gave up (its context
+	// ended), is still unanswered this long afterwards. Such a request
+	// keeps its invoke ID and its max-services-outstanding-calling slot
+	// until the server answers it: the server still counts it, so the
+	// client neither reuses the invoke ID nor sends a request in its
+	// place. A server that never answers would otherwise hold the slot
+	// for as long as the association lasts; with a small negotiated limit
+	// every later request would wait for it. The association ends as when
+	// the connection is lost: [Client.Done] is closed, the pending
+	// requests fail with [ErrClosed], and [Client.Err] matches [ErrClosed]
+	// and [ErrInvokeTimeout]. A response read after that is never
+	// delivered. [Client.AbandonedRequestStats] counts the abandoned
+	// requests and how they ended. The client sends no
+	// Cancel-RequestPDU.
+	//
+	// Zero means 30s. A negative value is an error of [NewClient] (and
+	// [DialOptions.Validate]); no value keeps such a request outstanding
+	// without a bound. Before v1.24.0 zero and a negative value kept it
+	// outstanding until it was answered; a large value such as 24h comes
+	// closest to that.
 	AbandonedRequestTimeout time.Duration
 }
 ```
@@ -3266,6 +3321,9 @@ String returns the kind's name, for example "decision".
 
 ```go
 type Server struct {
+	// invalid is the error of ServerOptions.Validate for the options
+	// NewServer was given: Serve and ListenAndServe return it at once.
+
 	// mu guards identifyHandler and statusHandler. It is never held
 	// while a handler, callback or provider runs: they may call back
 	// into the Server.
@@ -3321,6 +3379,8 @@ func NewServer(opts ServerOptions) *Server
 ```
 
 NewServer creates a new MMS server with the given options.
+
+Options that [ServerOptions.Validate](#func-serveroptions-validate) refuses are kept as that error: the server then never serves, and [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) return the error, matching ErrInvalidArgument, before they read or accept anything. Call Validate first to check the options where they are built.
 
 #### func (Server) Abandoned
 
@@ -3419,6 +3479,8 @@ Each accepted connection is handled by [Server.Serve](#func-server-serve) in its
 
 ListenAndServe returns when every Serve goroutine it started has returned; after a [Server.Shutdown](#func-server-shutdown), when Shutdown has ended them. It waits at most [ServerOptions.ServeJoinTimeout](#func-serveroptions-servejointimeout) (5s by default) for a Serve goroutine still inside application code (a handler, Variable or provider that does not return), and then returns without it.
 
+A Server whose options [ServerOptions.Validate](#func-serveroptions-validate) refuses accepts nothing: ListenAndServe closes ln and returns that error at once.
+
 #### func (Server) RegisterDomain
 
 ```go
@@ -3458,6 +3520,8 @@ The corresponding [ServerConn](#type-serverconn) is registered for the duration 
 The caller owns the transport, with five exceptions in which Serve closes it to unblock a pending read or write: ctx is cancelled (Serve then returns an error matching ctx.Err()), the association is not established within [ServerOptions.AssociationTimeout](#func-serveroptions-associationtimeout), [Server.Shutdown](#func-server-shutdown) aborts the association, a write fails or is cut by [ServerOptions.WriteTimeout](#func-serveroptions-writetimeout) (Serve then returns an error matching context.DeadlineExceeded), or an application callback Serve called ended its goroutine with runtime.Goexit (Serve then does not return: the event and the close are reported with ErrCallbackExited). [Server.ListenAndServe](#func-server-listenandserve) closes every accepted transport when its Serve returns.
 
 Serve blocks until the connection is complete. For serving multiple connections, call Serve in a goroutine per accepted transport.
+
+A Server whose options [ServerOptions.Validate](#func-serveroptions-validate) refuses serves nothing: Serve returns that error at once, without reading from or writing to conn, and leaves conn to the caller.
 
 #### func (Server) SetVariableRead
 
@@ -3709,8 +3773,9 @@ type ServerOptions struct {
 	// connection to complete the association (AARQ received,
 	// Authenticate run, AARE sent). A peer that connects and stays silent
 	// is disconnected after it, and an Authenticator that has not
-	// returned then is counted in [Server.Abandoned]. Zero or a negative
-	// value means 30s. Before v1.23.0 a negative value disabled the limit.
+	// returned then is counted in [Server.Abandoned]. Zero means 30s; a
+	// negative value is refused ([ServerOptions.Validate]). In v1.23.0 a
+	// negative value meant 30s, and before it disabled the limit.
 	AssociationTimeout time.Duration
 
 	// ReleaseTimeout bounds how long Serve waits, after answering a
@@ -3728,9 +3793,10 @@ type ServerOptions struct {
 	// of ctx, the unsolicited sends ([ServerConn.SendInformationReport],
 	// [ServerConn.SendUnsolicitedStatus], [Server.Broadcast]). A peer that
 	// stops reading cannot hold the association's writer longer: a write
-	// it cuts closes the transport and ends the association. Zero or a
-	// negative value means 10s. Before v1.23.0 a negative value disabled
-	// the limit.
+	// it cuts closes the transport and ends the association. Zero means
+	// 10s; a negative value is refused ([ServerOptions.Validate]). In
+	// v1.23.0 a negative value meant 10s, and before it disabled the
+	// limit.
 	WriteTimeout time.Duration
 
 	// RespondingAPTitle and RespondingAEQualifier, when the AP-title is
@@ -3840,6 +3906,14 @@ type ServerOptions struct {
 ```
 
 ServerOptions configures the MMS server.
+
+#### func (ServerOptions) Validate
+
+```go
+func (o ServerOptions) Validate() error
+```
+
+Validate reports the timeouts of o that the [Server](#type-server) refuses, with an error matching ErrInvalidArgument: a negative [ServerOptions.AssociationTimeout](#func-serveroptions-associationtimeout) or [ServerOptions.WriteTimeout](#func-serveroptions-writetimeout). A timeout of zero means its default. [NewServer](#func-newserver) keeps the error of the options it was given, and [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) then return it at once, before they read or accept anything. Call Validate to check options where they are built. Since v1.24.0.
 
 ### type ServerStatus
 

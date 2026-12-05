@@ -89,8 +89,9 @@ type ServerOptions struct {
 	// connection to complete the association (AARQ received,
 	// Authenticate run, AARE sent). A peer that connects and stays silent
 	// is disconnected after it, and an Authenticator that has not
-	// returned then is counted in [Server.Abandoned]. Zero or a negative
-	// value means 30s. Before v1.23.0 a negative value disabled the limit.
+	// returned then is counted in [Server.Abandoned]. Zero means 30s; a
+	// negative value is refused ([ServerOptions.Validate]). In v1.23.0 a
+	// negative value meant 30s, and before it disabled the limit.
 	AssociationTimeout time.Duration
 
 	// ReleaseTimeout bounds how long Serve waits, after answering a
@@ -108,9 +109,10 @@ type ServerOptions struct {
 	// of ctx, the unsolicited sends ([ServerConn.SendInformationReport],
 	// [ServerConn.SendUnsolicitedStatus], [Server.Broadcast]). A peer that
 	// stops reading cannot hold the association's writer longer: a write
-	// it cuts closes the transport and ends the association. Zero or a
-	// negative value means 10s. Before v1.23.0 a negative value disabled
-	// the limit.
+	// it cuts closes the transport and ends the association. Zero means
+	// 10s; a negative value is refused ([ServerOptions.Validate]). In
+	// v1.23.0 a negative value meant 10s, and before it disabled the
+	// limit.
 	WriteTimeout time.Duration
 
 	// RespondingAPTitle and RespondingAEQualifier, when the AP-title is

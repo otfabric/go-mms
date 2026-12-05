@@ -15,7 +15,7 @@ import (
 // Shutdown ends a connection that is not associated yet and returns only
 // after its Serve returned, whatever the association timeout.
 func TestShutdownWaitsForAssociatingServe(t *testing.T) {
-	for _, timeout := range []time.Duration{0, -1, time.Hour} {
+	for _, timeout := range []time.Duration{0, time.Hour} {
 		t.Run(timeout.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				srv := NewServer(ServerOptions{AssociationTimeout: timeout})

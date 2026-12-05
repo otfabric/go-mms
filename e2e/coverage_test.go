@@ -39,6 +39,7 @@ var apiCoverage = map[string][]string{
 	"Client.GetVariableAccessAttributes":     {"TestClient_GetVariableAccessAttributes", "TestValues_RoundTrip"},
 	"Client.Identify":                        {"TestClient_Identify", "TestServer_HandleIdentify_HandleStatus"},
 	"Client.Negotiated":                      {"TestClient_Negotiated", "TestClient_NewClient"},
+	"Client.AbandonedRequestStats":           {"TestClient_RequestTimeout"},
 	"Client.CloseStats":                      {"TestClient_CloseStats"},
 	"Client.FlushObservations":               {"TestClient_ObservationQueue"},
 	"Client.ObservationStats":                {"TestClient_ObservationQueue"},

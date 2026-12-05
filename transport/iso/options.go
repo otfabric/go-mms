@@ -160,6 +160,24 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
+// ValidateOptions reports the options that [Listen], [Dial] and
+// [DialTCP] refuse, and with which a [Listener] of [NewListener] accepts
+// nothing, with an error matching [mms.ErrInvalidArgument]: a negative
+// [WithHandshakeTimeout]. A timeout of zero means its default. It does
+// not check which options belong to a client or a listener. Call it to
+// check options where they are built. Since v1.24.0.
+func ValidateOptions(opts ...Option) error {
+	return applyOptions(opts).validate()
+}
+
+// validate is ValidateOptions for applied options.
+func (o Options) validate() error {
+	if o.handshakeTimeout < 0 {
+		return fmt.Errorf("iso: WithHandshakeTimeout %s is negative; zero means the default (10s): %w", o.handshakeTimeout, mms.ErrInvalidArgument)
+	}
+	return nil
+}
+
 func applyOptions(opts []Option) Options {
 	var o Options
 	for _, fn := range opts {
@@ -209,9 +227,11 @@ func WithDialer(dial func(ctx context.Context, network, addr string) (net.Conn, 
 // tls.Config callbacks included; a peer that does not complete them in
 // time is disconnected, and the connection's handshake place is given
 // back at the deadline even while a callback still runs (see [Listener]).
-// Zero or a negative value means 10s; before v1.23.0 a negative value
-// disabled the limit, and with it the bound on how long a connection
-// holds its place. Handshakes run
+// Zero means 10s. A negative value is refused (see [ValidateOptions]):
+// [Listen], [Dial] and [DialTCP] return the error, and a Listener of
+// [NewListener] accepts nothing. In v1.23.0 a negative value meant 10s;
+// before it disabled the limit, and with it the bound on how long a
+// connection holds its place. Handshakes run
 // concurrently, so a slow peer never delays other connections. For
 // clients, bound the handshake with the context passed to [DialTCP] or
 // [Dial].

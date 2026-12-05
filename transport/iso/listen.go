@@ -125,6 +125,9 @@ type ListenerStats struct {
 type Listener struct {
 	ln   net.Listener
 	opts Options
+	// invalid is the error of ValidateOptions for opts: Accept returns
+	// it and never starts the accept loop.
+	invalid error
 
 	start     sync.Once
 	ready     chan mms.Transport // handshaken transports, handed to Accept
@@ -154,6 +157,9 @@ type Listener struct {
 // Listen creates a new [Listener] bound to the given TCP address.
 // addr follows [net.Listen] conventions (e.g. ":102", "0.0.0.0:102").
 func Listen(addr string, opts ...Option) (*Listener, error) {
+	if err := ValidateOptions(opts...); err != nil {
+		return nil, err // nothing is bound
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("iso: listen %s: %w", addr, err)
@@ -164,10 +170,17 @@ func Listen(addr string, opts ...Option) (*Listener, error) {
 // NewListener wraps an existing [net.Listener] with COTP handshake support.
 // This is useful when the caller manages the TCP listener directly (e.g.
 // for testing, custom bind logic, or fault injection).
+//
+// Options that [ValidateOptions] refuses are kept as that error: the
+// Listener then accepts nothing from ln, [Listener.Accept] returns the
+// error, matching [mms.ErrInvalidArgument], and [Listener.Close] closes
+// ln.
 func NewListener(ln net.Listener, opts ...Option) *Listener {
+	o := applyOptions(opts)
 	l := &Listener{
 		ln:       ln,
-		opts:     applyOptions(opts),
+		opts:     o,
+		invalid:  o.validate(),
 		ready:    make(chan mms.Transport),
 		pending:  make(chan struct{}, maxPendingHandshakes),
 		admitted: make(chan struct{}, maxAdmitted),
@@ -193,7 +206,12 @@ func NewListener(ln net.Listener, opts ...Option) *Listener {
 // listener-level or context-level errors do. Once the listener is closed,
 // also while its accept loop backs off after a temporary error of the
 // [net.Listener], Accept returns an error that matches [net.ErrClosed].
+// A Listener whose options [ValidateOptions] refuses returns that error
+// and accepts nothing.
 func (l *Listener) Accept(ctx context.Context) (mms.Transport, error) {
+	if l.invalid != nil {
+		return nil, l.invalid
+	}
 	l.start.Do(func() {
 		l.mu.Lock()
 		l.started = true

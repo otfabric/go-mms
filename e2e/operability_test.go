@@ -430,6 +430,12 @@ func TestClient_RequestTimeout(t *testing.T) {
 	if _, err := c.Identify(context.Background()); err != nil {
 		t.Fatalf("Identify after a timed-out request: %v", err)
 	}
+	// The timed-out request was abandoned; its late answer freed its slot
+	// and was discarded.
+	eventually(t, "the late answer counted", func() bool {
+		st := c.AbandonedRequestStats()
+		return st == mms.AbandonedRequestStats{Abandoned: 1, AnsweredLate: 1}
+	})
 }
 
 // A peer that connects but never sends the AARQ is dropped.

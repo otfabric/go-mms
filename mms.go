@@ -82,6 +82,9 @@ type Client struct {
 	obs       *obsQueue
 	rlogger   *slog.Logger
 	anomalies atomic.Uint64
+	// abandonedTimedOut is set when AbandonedRequestTimeout ended the
+	// association (AbandonedRequestStats.TimedOut).
+	abandonedTimedOut atomic.Bool
 	// closeLogger logs the records of Close and Abort through the
 	// observation queue, in the place they hold there (nil without a
 	// Logger).
@@ -116,12 +119,21 @@ type Client struct {
 // with custom or pre-established transports.
 //
 // NewClient performs the full ISO upper-layer association and MMS
-// Initiate handshake over the provided transport.
+// Initiate handshake over the provided transport. Options that
+// [DialOptions.Validate] refuses fail it before anything is sent, with
+// an error matching [ErrInvalidArgument]; the transport is closed then,
+// as when the association fails.
 func NewClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, error) {
 	return newClient(ctx, conn, opts)
 }
 
 func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, error) {
+	if err := opts.Validate(); err != nil {
+		// Nothing was sent; the transport is closed as when the
+		// association fails.
+		_ = conn.Close()
+		return nil, err
+	}
 	remote := remoteAddrOf(conn)
 	c := &Client{
 		opts:       opts,
@@ -1001,9 +1013,10 @@ func (c *Client) doConfirmed(ctx context.Context, invokeID codec.InvokeID, mmsPd
 	return c.processConfirmedPDU(invokeID, pdu.PduKind(resp.Kind), resp.Data)
 }
 
-// watchAbandoned starts the AbandonedRequestTimeout of a request that
-// was sent and whose caller gave up. When the server has not answered it
-// by then, the association ends: its slot would otherwise stay taken
+// watchAbandoned starts the AbandonedRequestTimeout (30s by default) of
+// a request that was sent and whose caller gave up, and counts it in
+// AbandonedRequestStats. When the server has not answered it by then,
+// the association ends: its slot would otherwise stay taken
 // until the association ends anyway (ISO 9506-2 clause 6.3.1), and with
 // a small negotiated max-services-outstanding-calling every later
 // request would wait for it. A response that arrives in time removes the
@@ -1012,15 +1025,16 @@ func (c *Client) doConfirmed(ctx context.Context, invokeID codec.InvokeID, mmsPd
 // records it before it frees any slot, so no waiting request is written
 // on the ending association.
 func (c *Client) watchAbandoned(invokeID codec.InvokeID) {
-	d := c.opts.MMS.AbandonedRequestTimeout
-	if d <= 0 {
-		return
+	if !c.tracker.Abandon(invokeID) {
+		return // answered or ended already
 	}
+	d := c.abandonedRequestTimeout()
 	time.AfterFunc(d, func() {
 		err := classify(fmt.Errorf("mms: invoke %d unanswered %s after its caller gave up: %w", invokeID, d, ErrInvokeTimeout), ErrClosed)
 		if !c.tracker.SentPending(invokeID) {
 			return
 		}
+		c.abandonedTimedOut.Store(true)
 		c.stopReader(err)
 		c.readerCancel() // a read that does not end when the transport closes
 		// Logged through the observation queue, after the association
