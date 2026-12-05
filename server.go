@@ -171,12 +171,12 @@ type Server struct {
 	perSource    map[string]int
 	maxPerSource int
 
-	// abandoned counts the waits that Shutdown ended at its context while
-	// application code still ran: a request handler (its association keeps
-	// its MaxAssociations slot until it returns) or a listener Close
-	// waiting for a handshake callback (it keeps its place in the
-	// listener).
-	abandoned atomic.Uint64
+	// abandoned counts the waits for application code that the server
+	// gave up (Server.Abandoned); abandonedServes is the number of
+	// abandoned Serve calls that have not returned yet (counted once per
+	// Serve, ServerConn.abandonedServe).
+	abandoned       atomic.Uint64
+	abandonedServes atomic.Int64
 	// serveJoinTimeout is ServerOptions.ServeJoinTimeout.
 	serveJoinTimeout time.Duration
 	// drainTimeout is ServerOptions.DrainTimeout.
@@ -216,6 +216,9 @@ type ServerConn struct {
 	id      uint64       // ID(): the number of this Serve call
 	authCtx *AuthContext // what the Authenticator saw, without the password
 	aborted atomic.Bool  // Abort was called
+	// abandonedServe is set when the server stopped waiting for this
+	// Serve while it ran (abandonServe); set and read under connsMu.
+	abandonedServe bool
 	// endService cancels the context of the association's handlers, with
 	// its cause; set before the association is registered.
 	endService context.CancelCauseFunc
@@ -241,7 +244,7 @@ func NewServer(opts ServerOptions) *Server {
 		logger = slog.New(discardHandler{})
 	}
 	assocTimeout := opts.AssociationTimeout
-	if assocTimeout == 0 {
+	if assocTimeout <= 0 {
 		assocTimeout = defaultAssociationTimeout
 	}
 	logger = logger.With("role", RoleServer.String())
@@ -546,14 +549,10 @@ const defaultAssociationTimeout = 30 * time.Second
 // the authenticator runs.
 func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, logger *slog.Logger) (any, error) {
 	c := sc.conn
-	actx := ctx
-	if s.assocTimeout > 0 {
-		var cancel context.CancelFunc
-		actx, cancel = context.WithTimeout(ctx, s.assocTimeout)
-		defer cancel()
-		stop := context.AfterFunc(actx, func() { _ = conn.Close() })
-		defer stop()
-	}
+	actx, cancel := context.WithTimeout(ctx, s.assocTimeout)
+	defer cancel()
+	stop := context.AfterFunc(actx, func() { _ = conn.Close() })
+	defer stop()
 
 	authInfo, err := c.ReceiveAssociation(actx)
 	if err != nil {
@@ -574,7 +573,16 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 	if s.authenticator != nil {
 		var result AuthResult
 		var authErr error
+		// An Authenticator that has not returned at the association
+		// timeout is abandoned then, counted; its peer was disconnected
+		// and a late accept refuses.
+		stopMiss := context.AfterFunc(actx, func() {
+			if errors.Is(actx.Err(), context.DeadlineExceeded) && s.abandonServe(sc) {
+				logger.Warn("mms: authenticator did not return within the association timeout", "association_timeout", s.assocTimeout)
+			}
+		})
 		cbErr := guard(logger, "Authenticator", func() { result, authErr = s.authenticator(actx, authCtx) })
+		stopMiss()
 		if cbErr != nil {
 			authErr = cbErr
 		}
@@ -886,6 +894,9 @@ func (s *Server) untrackServe(sc *ServerConn) {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
 	delete(s.serving, sc)
+	if sc.abandonedServe {
+		s.abandonedServes.Add(-1)
+	}
 	if s.servingChanged != nil {
 		close(s.servingChanged)
 		s.servingChanged = nil
@@ -893,7 +904,8 @@ func (s *Server) untrackServe(sc *ServerConn) {
 }
 
 // waitServing waits, within ctx, until every Serve has returned except
-// that of own (nil for none).
+// that of own (nil for none). When ctx ends first, every Serve still
+// running except own's is abandoned, counted (abandonServe).
 func (s *Server) waitServing(ctx context.Context, own *ServerConn) {
 	for {
 		s.connsMu.Lock()
@@ -905,6 +917,16 @@ func (s *Server) waitServing(ctx context.Context, own *ServerConn) {
 			s.connsMu.Unlock()
 			return
 		}
+		if ctx.Err() != nil {
+			for sc := range s.serving {
+				if sc != own {
+					s.abandonServeLocked(sc)
+				}
+			}
+			s.connsMu.Unlock()
+			s.logger.Warn("mms: shutdown stopped waiting for connections", "connections", n, "error", ctx.Err())
+			return
+		}
 		if s.servingChanged == nil {
 			s.servingChanged = make(chan struct{})
 		}
@@ -913,9 +935,28 @@ func (s *Server) waitServing(ctx context.Context, own *ServerConn) {
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			return
 		}
 	}
+}
+
+// abandonServe records that the server stopped waiting for the Serve of
+// sc while it runs: it is counted once in Abandoned, and in
+// AbandonedRunning until it returns. It reports whether it counted it
+// now; a Serve that has returned is not counted.
+func (s *Server) abandonServe(sc *ServerConn) bool {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	return s.abandonServeLocked(sc)
+}
+
+func (s *Server) abandonServeLocked(sc *ServerConn) bool {
+	if _, ok := s.serving[sc]; !ok || sc.abandonedServe {
+		return false
+	}
+	sc.abandonedServe = true
+	s.abandoned.Add(1)
+	s.abandonedServes.Add(1)
+	return true
 }
 
 // Shutdown stops the server gracefully: it closes the listeners of every
@@ -938,8 +979,21 @@ func (s *Server) waitServing(ctx context.Context, own *ServerConn) {
 // [ErrServerClosed], and the server calls no further Variable, provider
 // or Authorizer for it: a multi-variable Write stops before the next
 // variable. Its goroutine returns when the application code returns, it
-// is counted in [Server.Abandoned], and the association keeps its
-// MaxAssociations slot until then.
+// is counted in [Server.Abandoned] and [Server.AbandonedRunning], and
+// the association keeps its MaxAssociations slot until then. So is a
+// Serve that is still inside other application code at the bound, such
+// as a [FileProvider]'s Close of the handles its association left open
+// (since v1.23.0).
+//
+// Last, Shutdown hands what is queued for the [ServerOptions.Logger],
+// [ServerOptions.SecurityEvents] and [ServerOptions.Metrics] to the
+// application, within the same bound. What is still queued then is
+// discarded, counted in [Server.DroppedLogRecords],
+// [Server.DroppedSecurityEvents] and [Server.DroppedMetricsEvents], and a
+// call still running is counted in Abandoned and AbandonedRunning until
+// it returns. Nothing queued is handed over after Shutdown returned;
+// records and events after Shutdown are dropped, counted (since
+// v1.23.0).
 //
 // The listeners are closed without waiting past that bound: a listener
 // whose Close waits for a handshake callback (a connection authorizer or
@@ -955,8 +1009,8 @@ func (s *Server) waitServing(ctx context.Context, own *ServerConn) {
 // caller: it waits for that request until the bound ends, then aborts
 // the association as above.
 //
-// Shutdown does not call the application's slog.Handler: its records
-// are handed to the handler on another goroutine.
+// Shutdown does not call the application's slog.Handler, Metrics or
+// SecurityEvents: they run on goroutines of the server.
 // After Shutdown, [Server.Serve] and [Server.ListenAndServe] return
 // [ErrServerClosed]. Shutdown is safe to call more than once.
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -1027,7 +1081,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			case <-bound.Done():
 				// A request is still handled: its context ends now, so
 				// the handler calls no further application code.
-				s.abandoned.Add(1)
+				s.abandonServe(sc)
 				sc.endService(ErrServerClosed)
 			}
 			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
@@ -1059,7 +1113,26 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		conns = append(conns, own)
 	}
 	s.logger.Info("mms: server shut down", "aborted", len(conns))
+	s.stopLanes(bound)
 	return err
+}
+
+// stopLanes ends the lanes of the Logger, the SecurityEvents and the
+// Metrics, each within bound: what they hold is delivered until then;
+// what is still queued at bound is discarded, counted in the lane's
+// Dropped counter, and a call still running is abandoned, counted in
+// Abandoned and in AbandonedRunning until it returns. Records and events
+// of the server after this are dropped, counted.
+func (s *Server) stopLanes(bound context.Context) {
+	var wg sync.WaitGroup
+	for _, l := range []*lane.Lane{&s.logs, &s.events, &s.metricsLane} {
+		wg.Go(func() {
+			if _, abandoned := l.Stop(bound); abandoned {
+				s.abandoned.Add(1)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func (s *Server) unregisterConn(sc *ServerConn) {
@@ -1073,13 +1146,38 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 }
 
 // Abandoned returns how many waits for application code the server gave
-// up so far: a request handler that [Server.Shutdown] stopped waiting for
-// at its context, a listener Close that Shutdown stopped waiting for, and
-// a [Server.Serve] goroutine that [Server.ListenAndServe] left inside
-// application code after [ServerOptions.ServeJoinTimeout]. Each abandoned
-// handler keeps its association's MaxAssociations slot until it returns.
+// up so far. It only grows. It counts:
+//   - each [Server.Serve] that [Server.Shutdown] stopped waiting for at
+//     its bound: one handling a request, or one still inside other
+//     application code, such as a [FileProvider]'s Close of the handles
+//     its association left open, or a custom [Transport];
+//   - each Serve whose [Authenticator] had not returned at
+//     [ServerOptions.AssociationTimeout], counted then (since v1.23.0);
+//   - a call of the [ServerOptions.Logger], [ServerOptions.SecurityEvents]
+//     or [ServerOptions.Metrics] that Shutdown stopped waiting for
+//     (since v1.23.0);
+//   - a listener Close that Shutdown stopped waiting for;
+//   - each Serve goroutine that [Server.ListenAndServe] left inside
+//     application code after [ServerOptions.ServeJoinTimeout].
+//
+// Shutdown and the AssociationTimeout count a Serve once between them;
+// the join of ListenAndServe is a wait of its own and counts its
+// goroutines again. Each abandoned Serve keeps its association's MaxAssociations slot until it
+// returns. Before v1.23.0, a Serve outside a request and the calls on
+// the lanes were not counted.
 func (s *Server) Abandoned() uint64 {
 	return s.abandoned.Load()
+}
+
+// AbandonedRunning returns how many of the Serve calls and lane calls
+// counted in [Server.Abandoned] are still running now; it goes down as
+// each one returns. Since v1.23.0.
+func (s *Server) AbandonedRunning() int {
+	n := int(s.abandonedServes.Load())
+	for _, l := range []*lane.Lane{&s.logs, &s.events, &s.metricsLane} {
+		n += l.Running()
+	}
+	return n
 }
 
 // DroppedLogRecords returns how many records of the server were not

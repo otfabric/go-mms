@@ -182,15 +182,39 @@ func TestListener_HandshakeTimeoutLogged(t *testing.T) {
 		}
 	})
 }
-func TestListener_NoHandshakeTimeout(t *testing.T) {
-	_, addr := startTestListener(t, WithHandshakeTimeout(-1))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	tr, err := DialTCP(ctx, addr)
-	if err != nil {
-		t.Fatalf("DialTCP: %v", err)
-	}
-	_ = tr.Close()
+
+// A negative handshake timeout means the default (10s): a silent peer is
+// disconnected at it and its place given back. Before v1.23.0 a negative
+// value disabled the limit, and the peer kept its place for good.
+func TestListener_NegativeHandshakeTimeoutMeansTheDefault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pl := newPipeListener(2)
+		ln := NewListener(pl, WithHandshakeTimeout(-1))
+		defer func() { _ = ln.Close() }()
+		startAcceptLoop(ln)
+		silent := silentPeers(t, pl, 1, peerAt("192.0.2.7"))[0]
+		start := time.Now()
+		after := make(chan time.Duration, 1)
+		go func() {
+			_, _ = silent.Read(make([]byte, 1))
+			after <- time.Since(start)
+		}()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		select {
+		case d := <-after:
+			if d != defaultHandshakeTimeout {
+				t.Errorf("silent peer disconnected after %v, want the default handshake timeout %v", d, defaultHandshakeTimeout)
+			}
+		default:
+			_ = silent.Close()
+			<-after
+			t.Fatal("a silent peer was not disconnected an hour after it connected (handshake timeout -1)")
+		}
+		if st := ln.Stats(); st.Handshaking != 0 {
+			t.Errorf("%+v; want the silent peer's place given back", st)
+		}
+	})
 }
 
 // tempErr is a net.Error that reports itself as temporary.

@@ -1,5 +1,47 @@
 # go-mms Releases
 
+## v1.23.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.22.0
+
+`Server.Shutdown` and `iso.Listener.Close` end the queues of the application's log handler, security events and metrics within their bound, and count what they stop waiting for. `Shutdown` counts every `Serve` it stops waiting for, also one outside a request. `Close` called from a callback leaves no goroutine of the library behind. No timeout option of the server or the listener can be set to wait for a peer without a bound (otfabric/engineering ADR-0021; CONC-R01). Minor: goroutines, counters and the timing of `Shutdown` and `Listener.Close` change, with no option that restores the behaviour before (see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1230)). New `Server.AbandonedRunning`, `iso.ListenerStats.AbandonedEvents` and `AbandonedEventsRunning`.
+
+### Breaking
+
+- **`Server.Shutdown` ends the queues of `Logger`, `SecurityEvents` and `Metrics`** within its bound (its context and `DrainTimeout`). It hands over what they hold until then. What is still queued at the bound is discarded, counted in `DroppedLogRecords`, `DroppedSecurityEvents` and `DroppedMetricsEvents`, and a call still running is counted in `Abandoned` and `AbandonedRunning` until it returns. Nothing queued is handed to the application after `Shutdown` returned; records and events after it are dropped, counted. Before, `Shutdown` did not touch these queues: a call held on one was not counted, and what was queued behind it ran whenever it returned. `Shutdown` may now take up to its bound when one of these callbacks is slow or blocks.
+- **`Server.Shutdown` counts every `Serve` it stops waiting for** in `Abandoned`, once, and in `AbandonedRunning` until it returns: one handling a request, as before, and one inside other application code, such as a `FileProvider`'s `Close` of the handles its association left open or a custom `Transport`. It logs `mms: shutdown stopped waiting for connections`. Before, such a `Serve` was not counted.
+- **An `Authenticator` that has not returned at `ServerOptions.AssociationTimeout` is counted then** in `Abandoned` and `AbandonedRunning`, and logged (`mms: authenticator did not return within the association timeout`). Its peer is disconnected and a late accept is refused, as before. `Shutdown` does not count that `Serve` again.
+- **`iso.Listener.Close` ends the queue of its log records and security events** within the handshake timeout: what is still queued then is discarded (`ListenerStats.DroppedEvents`) and a call still running counted (`AbandonedEvents`, `AbandonedEventsRunning`). Records and events after `Close` are dropped, counted, among them the refusal of a connection authorizer that returns after `Close`. Before, `Close` did not touch the queue.
+- **A negative `ServerOptions.AssociationTimeout`, `ServerOptions.WriteTimeout` or `iso.WithHandshakeTimeout` means the default** (30 s, 10 s and 10 s). Before, a negative value disabled the bound, so an association could wait for its peer, and a connection keep its handshake place, without one.
+- **`Client.Close` called from a callback** no longer starts a goroutine that waits for the drain bound after `Close` returned. The delivery goroutine the callback runs on drains the queue behind it, and a timer ends the drain at the same bound, discarding what is still queued and abandoning a callback still running, both counted in `CloseStats` as before.
+
+### Consumers
+
+go-iec61850, iec61850-explorer, iec61850ctl, go-mms-trace and iec61850-interop (`own/go-iec61850`) build unchanged: no exported identifier is removed or changed. None of them sets a negative `AssociationTimeout`, `WriteTimeout` or `iso.WithHandshakeTimeout` (searched across the organisation's code: the only `WithHandshakeTimeout` use outside go-mms is a positive value in a go-iec61850 test). Their servers' `Shutdown` may take up to `DrainTimeout` when their log handler or metrics block, and records after `Shutdown` are dropped, counted.
+
+### Added
+
+- `Server.AbandonedRunning`: how many of the calls counted in `Server.Abandoned` still run.
+- `iso.ListenerStats.AbandonedEvents` and `AbandonedEventsRunning`.
+- `make test-noinline`: the self-recognition tests of `Close` (`TestOnCallbackGoroutine`, `TestRunAppNotInlined`, `TestClose_From*`) built with `-gcflags=all=-l`, under `-race`. CI runs it in the quality job.
+
+### Documentation
+
+docs/upgrading.md (To v1.23.0, with examples; examples added to To v1.21.0 and To v1.20.0), TIMEOUT_AND_CLOSE.md (Shutdown step 6, the listener's `Close`, the timeouts), LIMITS.md, OBSERVABILITY.md (two new Warn records), API.md, KNOWN_LIMITATIONS.md, TESTING.md (C4, C11; the new target), CONTRIBUTING.md, the documentation of `Server.Shutdown`, `Server.Abandoned`, `ServerOptions.Logger`, `SecurityEvents`, `Metrics`, `AssociationTimeout`, `WriteTimeout`, `iso.WithHandshakeTimeout`, `iso.Listener.Close`, `iso.ListenerStats`, `Client.Close`; docs/api. Two test comments named v1.20.0 where v1.21.0 was meant (`TestServer_HeldMetricsHoldsNoAssociation`, `TestServer_MetricsGoexitOnItsGoroutine`).
+
+### Testing
+
+Deterministic with gates and `testing/synctest`. Each of these fails at v1.22.0 and passes now:
+
+- `TestServer_ShutdownBoundsAndAccountsTheLanes` (`Metrics`, `Logger`, `SecurityEvents`: a held call is counted, and nothing queued behind it runs after `Shutdown` returned), `TestServer_ShutdownCountsAServeHeldOutsideARequest`, `TestServer_AuthenticatorPastAssociationTimeoutCounted`, `TestServer_NegativeAssociationTimeoutMeansTheDefault`.
+- `TestClose_FromTheCallbackLeavesNoLibraryGoroutine`.
+- `TestListener_CloseBoundsAndAccountsABlockedLogHandler`, `TestListener_CloseDeliversQueuedRecords`, `TestListener_NegativeHandshakeTimeoutMeansTheDefault` (`transport/iso`), `TestWriteTimeoutDefaultAndNegative` (`internal/serverconn`).
+
+New: `TestServer_ShutdownDeliversWhatTheLanesHold`, `TestServer_AuthenticatorInTimeNotCounted`, `TestClose_FromADeepCallbackStack`, `TestClose_FromAGoroutineTheCallbackWaitsForIsBoundedAndCounted`, `TestLane_Stop*` (`internal/lane`). Changed: `TestConnectionAuthorizer_FailureNeverGrants` (the refusal after `Close` is dropped, counted), `TestListener_BlockedLogHandlerHoldsNoPlace` (releases the handler before `Close`), `TestServer_Shutdown_DrainTimeout` (`e2e`: `AbandonedRunning`), tests that set a negative handshake or association timeout to mean "no bound" use a long one. `TestListener_NoHandshakeTimeout` is replaced by `TestListener_NegativeHandshakeTimeoutMeansTheDefault`.
+
+---
+
 ## v1.22.0
 
 **Date:** 2026-12-05

@@ -101,7 +101,7 @@ func TestListener_HandshakeCapacityRefusesAtOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const n = maxPendingHandshakes + 2
 		pl := newPipeListener(n + 1)
-		l := NewListener(pl, WithHandshakeTimeout(-1))
+		l := NewListener(pl, WithHandshakeTimeout(time.Hour))
 		startAcceptLoop(l)
 		// The two connections beyond capacity come from a TCP peer: their
 		// refusal gives that peer's places back as well.
@@ -150,7 +150,7 @@ func TestListener_HandshakeCapacityRefusesAtOnce(t *testing.T) {
 func TestListener_HandshakePerPeerLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pl := newPipeListener(maxPendingPerPeer + 2)
-		l := NewListener(pl, WithHandshakeTimeout(-1))
+		l := NewListener(pl, WithHandshakeTimeout(time.Hour))
 		defer func() { _ = l.Close() }()
 		startAcceptLoop(l)
 		hostile := silentPeers(t, pl, maxPendingPerPeer+1, peerAt("192.0.2.1"))

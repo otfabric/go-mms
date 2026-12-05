@@ -249,7 +249,7 @@ func (m *heldMetrics) ObserveConnection(ev ConnectionEvent) {
 // MaxAssociations slot: with MaxAssociations 2 and every ObserveRequest
 // (or ObserveConnection of an established association) held, more peers
 // than the limit each associate, send a request and end, one after the
-// other, and one more peer is still served. Before v1.20.0 the server
+// other, and one more peer is still served. Before v1.21.0 the server
 // called Metrics on the association's goroutine: each held call kept its
 // association, and its slot, and the peers beyond the limit were refused.
 func TestServer_HeldMetricsHoldsNoAssociation(t *testing.T) {
@@ -292,7 +292,7 @@ func TestServer_HeldMetricsHoldsNoAssociation(t *testing.T) {
 
 // A Metrics method that calls runtime.Goexit or panics loses its event,
 // counted in DroppedMetricsEvents or logged, and the association goes on.
-// Before v1.20.0 a Goexit in it ended the association.
+// Before v1.21.0 a Goexit in it ended the association.
 func TestServer_MetricsGoexitOnItsGoroutine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := NewServer(ServerOptions{Metrics: &exitMetrics{onReq: true}})

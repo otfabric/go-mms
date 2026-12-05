@@ -260,7 +260,8 @@ func TestServer_Shutdown_InFlight(t *testing.T) {
 }
 
 // Without a deadline on its context, Shutdown waits for a request in
-// progress at most ServerOptions.DrainTimeout.
+// progress at most ServerOptions.DrainTimeout. The abandoned handler is
+// counted in AbandonedRunning until it returns.
 func TestServer_Shutdown_DrainTimeout(t *testing.T) {
 	srv := mms.NewServer(mms.ServerOptions{DrainTimeout: 50 * time.Millisecond})
 	release := make(chan struct{})
@@ -279,7 +280,17 @@ func TestServer_Shutdown_DrainTimeout(t *testing.T) {
 	if n := srv.Abandoned(); n != 1 {
 		t.Errorf("Abandoned = %d, want 1 (the stuck handler)", n)
 	}
+	if n := srv.AbandonedRunning(); n != 1 {
+		t.Errorf("AbandonedRunning = %d, want 1 (the stuck handler)", n)
+	}
 	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.AbandonedRunning() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("AbandonedRunning = %d after the handler returned, want 0", srv.AbandonedRunning())
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // panicHandler is a slog.Handler whose Handle panics on the record of

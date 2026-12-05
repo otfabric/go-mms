@@ -81,8 +81,17 @@ type ListenerStats struct {
 	// DroppedEvents counts the log records and [SecurityEvent]s of the
 	// listener that were not handed to the application: 256 were queued,
 	// or the handler or function called runtime.Goexit or a log handler
-	// panicked. Since v1.20.0.
+	// panicked. Since v1.20.0. Since v1.23.0 it also counts those that
+	// [Listener.Close] discarded when it stopped waiting for them, and
+	// those after Close.
 	DroppedEvents uint64
+	// AbandonedEvents counts the calls of the log handler or of the
+	// SecurityEvents function that [Listener.Close] stopped waiting for
+	// while they ran. It only grows. Since v1.23.0.
+	AbandonedEvents uint64
+	// AbandonedEventsRunning is the number of the calls counted in
+	// AbandonedEvents that still run now (zero or one). Since v1.23.0.
+	AbandonedEventsRunning int
 }
 
 // Listener accepts TCP connections, performs the TP0 handshake for each,
@@ -415,6 +424,9 @@ func (l *Listener) Stats() ListenerStats {
 		TimedOut:        l.timedOut.Load(),
 		Lingering:       int(l.lingering.Load()),
 		DroppedEvents:   l.events.Dropped(),
+
+		AbandonedEvents:        l.events.Abandoned(),
+		AbandonedEventsRunning: l.events.Running(),
 	}
 }
 
@@ -458,17 +470,10 @@ func (l *Listener) handshake(conn net.Conn, s *slot) {
 // handshakeServe hands conn to Accept once it is handshaken; it gives
 // back the handshake place when the opening has ended.
 func (l *Listener) handshakeServe(conn net.Conn, s *slot) {
-	timeout := l.opts.handshakeTimeout
-	if timeout == 0 {
-		timeout = defaultHandshakeTimeout
-	}
-	ctx, cancel := context.WithCancel(context.Background())
+	timeout := l.handshakeTimeout()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 	stop := context.AfterFunc(ctx, func() {
 		// Unblock handshake reads that do not watch ctx.
 		_ = conn.SetDeadline(time.Unix(1, 0))
@@ -580,7 +585,14 @@ func (l *Listener) logWarn(msg string, conn net.Conn, err error) {
 // not wait for application code still running on them (a connection
 // authorizer, a tls.Config callback); [ListenerStats.Lingering] counts
 // them until they return. A blocked [Listener.Accept] returns an error.
-// Close is idempotent.
+//
+// Close then hands the queued log records and SecurityEvents to the
+// application within the handshake timeout ([WithHandshakeTimeout]).
+// What is still queued then is discarded, counted in
+// [ListenerStats.DroppedEvents], and a call still running is abandoned,
+// counted in [ListenerStats.AbandonedEvents]; nothing queued is handed
+// over after Close returned (since v1.23.0). Records and events after
+// Close are dropped, counted. Close is idempotent.
 func (l *Listener) Close() error {
 	err := net.ErrClosed
 	l.closeOnce.Do(func() {
@@ -595,11 +607,22 @@ func (l *Listener) Close() error {
 			<-l.done
 		}
 		l.handshakes.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), l.handshakeTimeout())
+		defer cancel()
+		l.events.Stop(ctx)
 	})
 	if errors.Is(err, net.ErrClosed) {
 		return nil
 	}
 	return err
+}
+
+// handshakeTimeout is WithHandshakeTimeout resolved.
+func (l *Listener) handshakeTimeout() time.Duration {
+	if l.opts.handshakeTimeout <= 0 {
+		return defaultHandshakeTimeout
+	}
+	return l.opts.handshakeTimeout
 }
 
 // Addr returns the listener's network address.

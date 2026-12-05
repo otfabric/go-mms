@@ -123,8 +123,8 @@ type MMSOptions struct {
 	// WriteTimeout bounds every server write: a confirmed response,
 	// Reject, ServiceError, refusal, abort or release response, and
 	// (together with the caller's deadline) an unconfirmed send. A write
-	// it cuts closes the transport. Zero means DefaultWriteTimeout; a
-	// negative value disables the limit.
+	// it cuts closes the transport. Zero or a negative value means
+	// DefaultWriteTimeout.
 	WriteTimeout time.Duration
 
 	// IdleTimeout, when positive, bounds the wait for the peer's next PDU
@@ -384,16 +384,13 @@ func (c *Conn) sendError(ctx context.Context, invokeID codec.InvokeID, errorClas
 }
 
 // DefaultWriteTimeout bounds a server write when MMSOptions.WriteTimeout
-// is zero.
+// is not positive.
 const DefaultWriteTimeout = 10 * time.Second
 
 // writeContext returns ctx bounded by the write timeout.
 func (c *Conn) writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	timeout := c.mmsOpts.WriteTimeout
-	if timeout < 0 {
-		return context.WithCancel(ctx)
-	}
-	if timeout == 0 {
+	if timeout <= 0 {
 		timeout = DefaultWriteTimeout
 	}
 	return context.WithTimeout(ctx, timeout)

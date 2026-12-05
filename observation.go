@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // ObservationQueueOptions configures [DialOptions.ObservationQueue].
@@ -223,6 +224,8 @@ type obsQueue struct {
 
 	app  appAccount
 	done chan struct{} // closed when the delivery goroutine ends
+	// bound is the timer of drainBehind, stopped when the queue ends.
+	bound *time.Timer
 }
 
 // obsItem is one queued observation: fn, which owns size octets of
@@ -468,6 +471,26 @@ func (q *obsQueue) discardOptional() {
 	q.countDiscarded(n)
 }
 
+// boundBy records the timer that ends the queue at its bound
+// (drainBehind), to be stopped when the queue ends first.
+func (q *obsQueue) boundBy(t *time.Timer) {
+	q.mu.Lock()
+	q.bound = t
+	q.mu.Unlock()
+}
+
+// stopAtBound ends a queue that has not ended at its bound: it halts it
+// and abandons the callback running now, if any, both counted.
+func (q *obsQueue) stopAtBound() {
+	select {
+	case <-q.done:
+		return
+	default:
+	}
+	q.halt()
+	q.app.abandon(q.app.mark())
+}
+
 // halt is called when Close or Abort stops waiting for the queue: every
 // observation queued now, the ConnectionClosed observation included, and
 // every one queued later is discarded and counted, at once and without
@@ -569,6 +592,11 @@ func (q *obsQueue) deliver() {
 	returned := false
 	defer func() {
 		if returned {
+			q.mu.Lock()
+			if q.bound != nil {
+				q.bound.Stop()
+			}
+			q.mu.Unlock()
 			close(q.done)
 			return
 		}

@@ -7,6 +7,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -333,5 +335,154 @@ func TestClose_FromTheCallbackDrainBoundedByItsContext(t *testing.T) {
 			}
 			_ = waitServe(t, served)
 		})
+	})
+}
+
+// goroutineStacks returns the stack of every goroutine, one per element.
+func goroutineStacks() []string {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Split(string(buf[:n]), "\n\n")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// libraryGoroutines returns the goroutines running code of the client
+// other than those whose stack contains one of the except fragments.
+func libraryGoroutines(except ...string) []string {
+	var out []string
+next:
+	for _, g := range goroutineStacks() {
+		if !strings.Contains(g, "go-mms.(*Client)") {
+			continue
+		}
+		for _, e := range except {
+			if strings.Contains(g, e) {
+				continue next
+			}
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+// C11: Close called from a callback that goes on after Close returned
+// leaves no goroutine of the library behind besides the callback's own,
+// while the drain behind the callback is bounded: a timer ends it at
+// DrainTimeout. Before v1.23.0 a library goroutine waited for that bound
+// after Close returned.
+func TestClose_FromTheCallbackLeavesNoLibraryGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 2 * time.Second
+		g := newGate()
+		var client atomic.Pointer[Client]
+		var once atomic.Bool
+		returned := make(chan struct{})
+		c, served := obsDial(t, identifyServer(t), 64, DialOptions{DrainTimeout: bound, RawHook: func(string, []byte) {
+			if cl := client.Load(); cl != nil && once.CompareAndSwap(false, true) {
+				_ = cl.Close(context.Background())
+				close(returned)
+				g.hold() // the callback goes on after Close returned
+			}
+		}})
+		client.Store(c)
+		_, _ = c.Identify(context.Background())
+		<-returned
+		<-g.entered
+		_ = waitServe(t, served)
+		synctest.Wait()
+		if lib := libraryGoroutines("(*gate).hold", "go-mms.Test"); len(lib) > 0 {
+			t.Errorf("after Close returned from the callback, %d goroutines of the client remain besides the callback's:\n%s", len(lib), lib[0])
+		}
+		if st := c.CloseStats(); st.Abandoned != 1 || st.Running != 1 {
+			t.Errorf("CloseStats = %+v, want the calling callback abandoned and running", st)
+		}
+		time.Sleep(bound)
+		synctest.Wait()
+		close(g.open)
+		<-c.obs.done
+		if st := c.CloseStats(); st.Running != 0 {
+			t.Errorf("CloseStats = %+v after the callback returned, want nothing running", st)
+		}
+	})
+}
+
+// C4: a callback that calls Close through a goroutine it waits for is not
+// recognised (runApp is not on the closing goroutine). Close then waits
+// for the callback only within DrainTimeout and counts it as abandoned:
+// a false negative of the self-recognition is bounded and counted.
+func TestClose_FromAGoroutineTheCallbackWaitsForIsBoundedAndCounted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 300 * time.Millisecond
+		var client atomic.Pointer[Client]
+		var once atomic.Bool
+		took := make(chan time.Duration, 1)
+		c, served := obsDial(t, identifyServer(t), 64, DialOptions{DrainTimeout: bound, RawHook: func(string, []byte) {
+			cl := client.Load()
+			if cl == nil || !once.CompareAndSwap(false, true) {
+				return
+			}
+			done := make(chan struct{})
+			go func() {
+				start := time.Now()
+				_ = cl.Close(context.Background())
+				took <- time.Since(start)
+				close(done)
+			}()
+			<-done // the callback waits for the goroutine that closes
+		}})
+		client.Store(c)
+		_, _ = c.Identify(context.Background())
+		if d := <-took; d != bound {
+			t.Errorf("Close from a goroutine the callback waits for returned after %v, want the drain bound %v", d, bound)
+		}
+		if st := c.CloseStats(); st.Abandoned < 1 {
+			t.Errorf("CloseStats = %+v: the callback Close waited for is not counted as abandoned", st)
+		}
+		<-c.obs.done
+		synctest.Wait()
+		if st := c.CloseStats(); st.Running != 0 {
+			t.Errorf("CloseStats after the callback returned = %+v, want none running", st)
+		}
+		_ = waitServe(t, served)
+	})
+}
+
+// C4: Close called from a callback 2000 frames deep is recognised: the
+// walk of the stack goes on until the stack ends. Close returns at once
+// and counts the calling callback as abandoned.
+func TestClose_FromADeepCallbackStack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var client atomic.Pointer[Client]
+		var once atomic.Bool
+		took := make(chan time.Duration, 1)
+		var deep func(n int, cl *Client)
+		deep = func(n int, cl *Client) {
+			if n > 0 {
+				deep(n-1, cl)
+				return
+			}
+			start := time.Now()
+			_ = cl.Close(context.Background())
+			took <- time.Since(start)
+		}
+		c, served := obsDial(t, identifyServer(t), 64, DialOptions{DrainTimeout: time.Hour, RawHook: func(string, []byte) {
+			if cl := client.Load(); cl != nil && once.CompareAndSwap(false, true) {
+				deep(2000, cl)
+			}
+		}})
+		client.Store(c)
+		_, _ = c.Identify(context.Background())
+		if d := <-took; d != 0 {
+			t.Errorf("Close from a callback 2000 frames deep returned after %v, want at once", d)
+		}
+		<-c.obs.done
+		if st := c.CloseStats(); st.Abandoned != 1 || st.Running != 0 {
+			t.Errorf("CloseStats = %+v, want the calling callback abandoned once", st)
+		}
+		_ = waitServe(t, served)
 	})
 }

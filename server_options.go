@@ -25,7 +25,8 @@ type ServerOptions struct {
 	// association, no MaxAssociations slot, no accepting and no
 	// Shutdown. Enabled, WithAttrs and WithGroup of the handler are also
 	// called there. Before v1.20.0 the records of an association were
-	// written on that association's goroutine.
+	// written on that association's goroutine. [Server.Shutdown] ends
+	// this queue within its bound (since v1.23.0).
 	Logger *slog.Logger
 
 	// Authenticate is called during association establishment to
@@ -53,6 +54,7 @@ type ServerOptions struct {
 	// in it is logged and changes nothing the server does; the event is
 	// a copy. Since v1.13.0; before v1.20.0 it was called on the
 	// association's goroutine, and a Goexit in it ended the association.
+	// [Server.Shutdown] ends this queue within its bound (since v1.23.0).
 	SecurityEvents func(SecurityEvent)
 
 	// FileProvider, if set, enables MMS file services (FileOpen,
@@ -66,7 +68,8 @@ type ServerOptions struct {
 	JournalProvider JournalProvider
 
 	// Metrics, when non-nil, receives request and connection events (see
-	// [Metrics]). Nil means no metrics.
+	// [Metrics]). Nil means no metrics. [Server.Shutdown] ends the queue of
+	// the server's events within its bound (since v1.23.0).
 	Metrics Metrics
 
 	// LegacyServiceUnknown, when true, reports InitializeJournal and
@@ -85,8 +88,9 @@ type ServerOptions struct {
 	// AssociationTimeout bounds the time [Server.Serve] waits for a new
 	// connection to complete the association (AARQ received,
 	// Authenticate run, AARE sent). A peer that connects and stays silent
-	// is disconnected after it. Zero means 30s; a negative value disables
-	// the limit.
+	// is disconnected after it, and an Authenticator that has not
+	// returned then is counted in [Server.Abandoned]. Zero or a negative
+	// value means 30s. Before v1.23.0 a negative value disabled the limit.
 	AssociationTimeout time.Duration
 
 	// ReleaseTimeout bounds how long Serve waits, after answering a
@@ -104,8 +108,9 @@ type ServerOptions struct {
 	// of ctx, the unsolicited sends ([ServerConn.SendInformationReport],
 	// [ServerConn.SendUnsolicitedStatus], [Server.Broadcast]). A peer that
 	// stops reading cannot hold the association's writer longer: a write
-	// it cuts closes the transport and ends the association. Zero means
-	// 10s; a negative value disables the limit.
+	// it cuts closes the transport and ends the association. Zero or a
+	// negative value means 10s. Before v1.23.0 a negative value disabled
+	// the limit.
 	WriteTimeout time.Duration
 
 	// RespondingAPTitle and RespondingAEQualifier, when the AP-title is

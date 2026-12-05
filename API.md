@@ -62,7 +62,8 @@ methods are idempotent. Both then drain the client's goroutines within `ctx` and
 delivered, and past the bound discarded at once; application code still running is
 abandoned. `Close` waits for a callback that is running within that bound (since
 v1.21.0), unless it is called from that callback: it then returns, counts the
-callback as abandoned, and the queue drains behind it. Abort discards the optional
+callback as abandoned, and the queue drains behind it on its own delivery
+goroutine within the same bound, which a timer enforces. Abort discards the optional
 observations at once and does not wait for a callback that was running when it was
 called. `CloseStats` accounts
 what they discarded and abandoned; it can be read at any time.
@@ -298,6 +299,7 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 func (s *Server) Serve(ctx context.Context, conn Transport) error
 func (s *Server) Shutdown(ctx context.Context) error
 func (s *Server) Abandoned() uint64
+func (s *Server) AbandonedRunning() int     // since v1.23.0
 func (s *Server) DroppedLogRecords() uint64 // since v1.19.0
 
 // Model registration.
@@ -1020,7 +1022,11 @@ var ErrDecisionEnded error
   order, with the listener's log records (since v1.20.0; before, synchronously on the
   handshake goroutine). At most 256 wait; `ListenerStats.DroppedEvents` counts those
   dropped. A handshake goroutine that lingers past its deadline keeps no handshake
-  place (since v1.20.0).
+  place (since v1.20.0). `Listener.Close` hands over what is queued within the
+  handshake timeout, then discards the rest (`DroppedEvents`) and counts a call still
+  running (`ListenerStats.AbandonedEvents`, `AbandonedEventsRunning`; since v1.23.0).
+- `WithHandshakeTimeout`: zero or a negative value means 10 s (since v1.23.0; before,
+  a negative value disabled the bound).
 
 ---
 
@@ -1157,9 +1163,9 @@ type ServerOptions struct {
     JournalProvider JournalProvider
     Metrics         Metrics       // nil → no metrics
     LegacyServiceUnknown bool     // since v1.14.0; true: InitializeJournal and GetDomainAttributes request events report ServiceUnknown, as before v1.13.0
-    AssociationTimeout time.Duration // AARQ → Authenticate → AARE; 0 → 30s, < 0 disables
+    AssociationTimeout time.Duration // AARQ → Authenticate → AARE; 0 or < 0 → 30s (< 0 disabled it before v1.23.0)
     ReleaseTimeout     time.Duration // wait for FINISH after Conclude; 0 → 2s, < 0 does not wait
-    WriteTimeout       time.Duration // every server write; 0 → 10s, < 0 disables
+    WriteTimeout       time.Duration // every server write; 0 or < 0 → 10s (< 0 disabled it before v1.23.0)
     RespondingAPTitle     APTitle    // non-empty: sent in the AARE with RespondingAEQualifier
     RespondingAEQualifier int
     MaxPeerNVLs        int // peer-defined VMD/domain NVLs per server; 0 → 4096, < 0 refuses them
@@ -1182,7 +1188,11 @@ ended and no further callback is called for it. Zero or a negative value means
 5 s; since v1.18.0 no value waits without a bound. `DrainTimeout` bounds
 `Shutdown`'s waits in the same way, also when its context has no deadline (since
 v1.19.0). `Server.Abandoned()` (since v1.18.0) counts the waits for application code
-that `Shutdown` and `ListenAndServe` gave up. Every record of the server goes to the
+that `Shutdown` and `ListenAndServe` gave up; since v1.23.0 also a `Serve` that
+`Shutdown` stopped waiting for outside a request, an `Authenticator` still running
+at `AssociationTimeout`, and a `Logger`, `SecurityEvents` or `Metrics` call still
+running when `Shutdown` ended their queues. `Server.AbandonedRunning()` (since
+v1.23.0) is how many of them still run. Every record of the server goes to the
 `Logger`'s handler on a goroutine of its own (since v1.20.0; v1.19.0 did so for the
 accept loop, the join and `Shutdown`); `Server.DroppedLogRecords()` (since v1.19.0)
 counts those it could not hand over. An association gives its `MaxAssociations` slot

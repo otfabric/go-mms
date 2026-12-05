@@ -142,7 +142,10 @@ func TestConnectionAuthorizer_LibraryChecksFirst(t *testing.T) {
 
 // TestConnectionAuthorizer_FailureNeverGrants: a panic, a
 // runtime.Goexit and an accept after the listener was closed refuse; the
-// listener goes on and gives the handshake place back.
+// listener goes on and gives the handshake place back. The refusal of an
+// accept after Close comes after Close ended the listener's events: it
+// is dropped, counted (since v1.23.0; before, it was delivered after
+// Close returned).
 func TestConnectionAuthorizer_FailureNeverGrants(t *testing.T) {
 	for _, name := range []string{"panic", "goexit", "late"} {
 		t.Run(name, func(t *testing.T) {
@@ -180,17 +183,28 @@ func TestConnectionAuthorizer_FailureNeverGrants(t *testing.T) {
 				_ = tr.Close()
 				t.Fatal("dial succeeded")
 			}
+			if name == "late" {
+				deadline := time.Now().Add(5 * time.Second)
+				for ln.Stats().DroppedEvents == 0 {
+					if time.Now().After(deadline) {
+						t.Fatalf("%+v: the refusal after Close was neither delivered nor counted", ln.Stats())
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				ev.mu.Lock()
+				n := len(ev.events)
+				ev.mu.Unlock()
+				if n != 0 {
+					t.Errorf("%d events delivered after Close, want none", n)
+				}
+				return
+			}
 			e := ev.wait(t, 1)[0]
 			switch name {
 			case "goexit":
 				if e.Kind != iso.CallbackExited {
 					t.Fatalf("event = %+v", e)
 				}
-			case "late":
-				if e.Kind != iso.ConnectionRefused || !errors.Is(e.Err, iso.ErrDecisionEnded) {
-					t.Fatalf("event = %+v", e)
-				}
-				return
 			default:
 				if e.Kind != iso.ConnectionRefused {
 					t.Fatalf("event = %+v", e)
@@ -222,7 +236,7 @@ func TestListener_TLSCallbackGoexit(t *testing.T) {
 		}
 		return &serverCert, nil
 	}}
-	ln, err := iso.Listen("127.0.0.1:0", iso.WithTLSConfig(serverTLS), iso.WithHandshakeTimeout(-1),
+	ln, err := iso.Listen("127.0.0.1:0", iso.WithTLSConfig(serverTLS), iso.WithHandshakeTimeout(time.Hour),
 		iso.WithSecurityEvents(func(e iso.SecurityEvent) { ev.observe(e); panic("observer panicked") }),
 		iso.WithLogger(slog.New(slog.DiscardHandler)))
 	if err != nil {

@@ -218,7 +218,9 @@ Addr returns the listener's network address.
 func (l *Listener) Close() error
 ```
 
-Close closes the underlying TCP listener and any connection still handshaking or waiting for Accept, and returns when the goroutines of the listener have stopped, except handshake goroutines whose opening had not ended: Close ends their opening as the deadline does and does not wait for application code still running on them (a connection authorizer, a tls.Config callback); [ListenerStats.Lingering](#func-listenerstats-lingering) counts them until they return. A blocked [Listener.Accept](#func-listener-accept) returns an error. Close is idempotent.
+Close closes the underlying TCP listener and any connection still handshaking or waiting for Accept, and returns when the goroutines of the listener have stopped, except handshake goroutines whose opening had not ended: Close ends their opening as the deadline does and does not wait for application code still running on them (a connection authorizer, a tls.Config callback); [ListenerStats.Lingering](#func-listenerstats-lingering) counts them until they return. A blocked [Listener.Accept](#func-listener-accept) returns an error.
+
+Close then hands the queued log records and SecurityEvents to the application within the handshake timeout ([WithHandshakeTimeout](#func-withhandshaketimeout)). What is still queued then is discarded, counted in [ListenerStats.DroppedEvents](#func-listenerstats-droppedevents), and a call still running is abandoned, counted in [ListenerStats.AbandonedEvents](#func-listenerstats-abandonedevents); nothing queued is handed over after Close returned (since v1.23.0). Records and events after Close are dropped, counted. Close is idempotent.
 
 #### func (Listener) Stats
 
@@ -266,8 +268,17 @@ type ListenerStats struct {
 	// DroppedEvents counts the log records and [SecurityEvent]s of the
 	// listener that were not handed to the application: 256 were queued,
 	// or the handler or function called runtime.Goexit or a log handler
-	// panicked. Since v1.20.0.
+	// panicked. Since v1.20.0. Since v1.23.0 it also counts those that
+	// [Listener.Close] discarded when it stopped waiting for them, and
+	// those after Close.
 	DroppedEvents uint64
+	// AbandonedEvents counts the calls of the log handler or of the
+	// SecurityEvents function that [Listener.Close] stopped waiting for
+	// while they ran. It only grows. Since v1.23.0.
+	AbandonedEvents uint64
+	// AbandonedEventsRunning is the number of the calls counted in
+	// AbandonedEvents that still run now (zero or one). Since v1.23.0.
+	AbandonedEventsRunning int
 }
 ```
 
@@ -339,7 +350,7 @@ It is called once per attempt (see [WithRetry](#func-withretry)) with network "t
 func WithHandshakeTimeout(d time.Duration) Option
 ```
 
-WithHandshakeTimeout bounds the TLS and COTP handshakes of each connection accepted by a [Listener](#type-listener), the connection authorizer and the tls.Config callbacks included; a peer that does not complete them in time is disconnected, and the connection's handshake place is given back at the deadline even while a callback still runs (see [Listener](#type-listener)). Zero means 10s; a negative value disables the limit, and with it the bound on how long a connection holds its place. Handshakes run concurrently, so a slow peer never delays other connections. For clients, bound the handshake with the context passed to [DialTCP](#func-dialtcp) or [Dial](#func-dial).
+WithHandshakeTimeout bounds the TLS and COTP handshakes of each connection accepted by a [Listener](#type-listener), the connection authorizer and the tls.Config callbacks included; a peer that does not complete them in time is disconnected, and the connection's handshake place is given back at the deadline even while a callback still runs (see [Listener](#type-listener)). Zero or a negative value means 10s; before v1.23.0 a negative value disabled the limit, and with it the bound on how long a connection holds its place. Handshakes run concurrently, so a slow peer never delays other connections. For clients, bound the handshake with the context passed to [DialTCP](#func-dialtcp) or [Dial](#func-dial).
 
 #### func WithLogger
 
