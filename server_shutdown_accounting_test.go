@@ -298,35 +298,3 @@ func TestServer_AuthenticatorInTimeNotCounted(t *testing.T) {
 		}
 	})
 }
-
-// A negative AssociationTimeout means the default (30s): a peer that
-// connects and stays silent is disconnected then. Before v1.23.0 a
-// negative value disabled the limit and Serve waited for good.
-func TestServer_NegativeAssociationTimeoutMeansTheDefault(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		srv := NewServer(ServerOptions{AssociationTimeout: -1})
-		cl, sv := loopbackPair()
-		type result struct {
-			err  error
-			took time.Duration
-		}
-		served := make(chan result, 1)
-		start := time.Now()
-		go func() {
-			err := srv.Serve(context.Background(), sv)
-			served <- result{err, time.Since(start)}
-		}()
-		time.Sleep(time.Hour)
-		synctest.Wait()
-		select {
-		case r := <-served:
-			if !errors.Is(r.err, context.DeadlineExceeded) || r.took != defaultAssociationTimeout {
-				t.Errorf("Serve = %v after %v, want DeadlineExceeded at %v", r.err, r.took, defaultAssociationTimeout)
-			}
-		default:
-			_ = cl.Close()
-			<-served
-			t.Fatal("Serve still waited for a silent peer an hour later (AssociationTimeout -1)")
-		}
-	})
-}

@@ -1,5 +1,45 @@
 # go-mms Releases
 
+## v1.24.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.23.0
+
+A server that does not answer a request whose caller gave up holds the client's request window for at most `MMSOptions.AbandonedRequestTimeout`, now 30 s by default: if the request is still unanswered then, the association ends, counted. One rule for four timeout options: a negative value is an error at the earliest call that can return one, and zero means the default. No value of them disables the bound (otfabric/engineering ADR-0021; CONC-R01). Minor: a default changes, and so does what four options accept. A large `AbandonedRequestTimeout`, such as 24 h, comes closest to the behaviour before (see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1240)). New `Client.AbandonedRequestStats`, `DialOptions.Validate`, `ServerOptions.Validate` and `iso.ValidateOptions`.
+
+### Breaking
+
+- **`MMSOptions.AbandonedRequestTimeout` zero means 30 s.** Before: zero kept a sent request whose caller gave up outstanding, holding its invoke ID and its max-services-outstanding-calling slot, until the server answered it. A server that never answered held the slot for as long as the association lasted, and with a small negotiated limit every later request waited for it. Now: when such a request is still unanswered 30 s after its caller gave up, the association ends as when the connection is lost. `Done` is closed, the pending requests fail with `ErrClosed`, `Err` matches `ErrClosed` and `ErrInvokeTimeout`, and the client logs `mms: ending association: abandoned request unanswered`. `Client.AbandonedRequestStats` counts the request `Unanswered` and reports `TimedOut`. The client never reuses the invoke ID on that association and never sends more than the negotiated limit, and a response after the bound is never delivered. Who notices: clients whose requests time out (their context, or `RequestTimeout`) against a server that answers more than 30 s later or never; their association now ends where it went on before. Migration: set `AbandonedRequestTimeout` to the longest late answer you accept; 24 h comes closest to the behaviour before, and no value means no bound.
+- **A negative `MMSOptions.AbandonedRequestTimeout` is refused.** Before: it kept such a request outstanding without a bound, as zero did. Now: `NewClient` returns an error matching `ErrInvalidArgument` before it sends anything, and closes the transport as when the association fails; `iso.Dial` returns it before it dials. Who notices: programs that set it negative. Migration: a large positive value.
+- **A negative `ServerOptions.AssociationTimeout` or `WriteTimeout` is refused.** Before: in v1.23.0 it meant the default (30 s, 10 s), and earlier it disabled the bound. Now: `NewServer` keeps the error, and the server serves nothing. `Serve` returns the error, matching `ErrInvalidArgument`, before it reads from or writes to the transport, which stays the caller's. `ListenAndServe` returns it before it accepts anything, and closes the listener. Who notices: servers built with a negative value; they no longer serve. Migration: zero for the default, or the longest wait you accept; `ServerOptions.Validate` checks the options where they are built.
+- **A negative `iso.WithHandshakeTimeout` is refused.** Before: in v1.23.0 it meant 10 s, and earlier it disabled the bound. Now: `iso.Listen` returns an error matching `mms.ErrInvalidArgument` before it binds, and `iso.Dial` and `iso.DialTCP` return it before they dial. A `Listener` of `iso.NewListener` accepts nothing from its `net.Listener`: `Accept` returns the error, and `Close` closes the `net.Listener` and returns nil. Who notices: programs that pass a negative value. Migration: zero for the default or a positive value; `iso.ValidateOptions` checks the options where they are built.
+
+### Consumers
+
+go-iec61850 (v1.32.0), iec61850-explorer, iec61850ctl, go-mms-trace and iec61850-interop (`own/go-iec61850`) build unchanged: no exported identifier is removed or changed. None of them sets one of the four options to a negative value (searched across their code: the only use is a `WithHandshakeTimeout` mention in go-iec61850's documentation of `DialOptions.ISO`). go-iec61850 passes `DialOptions.MMS`, `ServerOptions.MMS` and `DialOptions.ISO` through to go-mms unchanged, so the new 30 s default and the refusals reach its own users. It therefore needs a minor of its own when it moves to this release, with these Breaking entries in its terms. Its `NewServer` returns an error and can refuse a negative value at construction with `ServerOptions.Validate`. Consumers still below v1.22.0 should move at least to v1.22.0, which fixes [GHSA-xw5f-m965-5xg8](https://github.com/otfabric/go-mms/security/advisories/GHSA-xw5f-m965-5xg8).
+
+### Added
+
+- `Client.AbandonedRequestStats` (`AbandonedRequestStats`): the requests whose caller gave up after they were sent, the ones answered late, the ones still unanswered when the association ended, the ones holding a slot now, and whether `AbandonedRequestTimeout` ended the association.
+- `DialOptions.Validate`, `ServerOptions.Validate`, `iso.ValidateOptions`: the refusal of a negative timeout, to check options where they are built.
+
+### Documentation
+
+docs/upgrading.md (To v1.24.0, with examples), TIMEOUT_AND_CLOSE.md (Negative timeouts, Late responses, tested scenarios), API.md (Negative timeouts, `MMSOptions`, `ServerOptions`, `WithHandshakeTimeout`), LIMITS.md, KNOWN_LIMITATIONS.md, OBSERVABILITY.md, TESTING.md (L12, C6, C7), the documentation of `MMSOptions.AbandonedRequestTimeout`, `ServerOptions.AssociationTimeout`, `WriteTimeout`, `NewClient`, `NewServer`, `Server.Serve`, `ListenAndServe`, `iso.WithHandshakeTimeout`, `iso.NewListener`, `Listener.Accept`; docs/api.
+
+### Testing
+
+Deterministic with `testing/synctest`. Each of these fails at v1.23.0 and passes now:
+
+- `TestAbandonedRequest_SilentServerHoldsTheWindowOnlyUntilTheBound`: with the default, the association ends exactly 30 s after the caller gave up. The request waiting for the slot fails with `ErrClosed`, nothing more is sent, and `Err` gives the reason.
+- `TestAbandonedRequest_LateAnswerNeverCompletesANewerRequest`: a response after the bound completes no request, and a request with the same invoke ID on a fresh association gets only its own answer.
+- `TestAbandonedRequest_OutstandingNeverExceedsTheNegotiatedLimit`: never more than the negotiated limit is outstanding, at the client and at the server, while abandoned requests hold every slot and right after the bound.
+- `TestServer_NegativeTimeoutServesNothing`, `TestServer_NegativeTimeoutAcceptsNothing`, `TestNewClient_NegativeAbandonedRequestTimeoutRefused`; `TestListener_NegativeHandshakeTimeoutAcceptsNothing`, `TestValidateOptions_NegativeRefusedBeforeAnyConnection` (`transport/iso`).
+
+New: `TestServerOptions_Validate`, `TestDialOptions_Validate`, `TestAbandonedRequest_AnsweredBeforeTheGiveUpIsNotWatched`, `TestAbandon_Accounting` (`internal/invoke`). Changed: `TestAbandonedRequestTimeoutEndsAssociation` and `TestAbandonedRequestTimeoutAnsweredInTime` check `AbandonedRequestStats`; `TestClient_RequestTimeout` (`e2e`) checks the late answer is counted; `TestShutdownWaitsForAssociatingServe` no longer runs with a negative timeout. `TestServer_NegativeAssociationTimeoutMeansTheDefault` and `TestListener_NegativeHandshakeTimeoutMeansTheDefault` (v1.23.0) are replaced by the tests of the refusal.
+
+---
+
 ## v1.23.0
 
 **Date:** 2026-12-05

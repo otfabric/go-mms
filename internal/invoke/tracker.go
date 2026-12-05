@@ -48,12 +48,18 @@ type Tracker struct {
 	maxPending int
 	waiters    []*waiter // FIFO of Reserve calls waiting for a slot
 	closeErr   error     // non-nil after Close
+
+	// The requests marked abandoned (Abandon), and how they ended: a PDU
+	// read from the peer answered them (CompleteSent), or they were
+	// removed unanswered (Cancel, CancelSent, CancelAll, Close).
+	abandoned, answeredLate, unanswered uint64
 }
 
 // entry is one pending request.
 type entry struct {
-	ch   chan<- Response
-	sent bool // the request PDU is (being) written; see MarkSent
+	ch        chan<- Response
+	sent      bool // the request PDU is (being) written; see MarkSent
+	abandoned bool // its caller gave up; see Abandon
 }
 
 // waiter is a Reserve call queued for a slot. ready receives nil when the
@@ -242,6 +248,13 @@ func (t *Tracker) complete(id codec.InvokeID, resp Response, sentOnly bool) bool
 	}
 	if ok {
 		delete(t.pending, id)
+		if e.abandoned {
+			if sentOnly {
+				t.answeredLate++
+			} else {
+				t.unanswered++
+			}
+		}
 		t.grant()
 	}
 	t.mu.Unlock()
@@ -276,6 +289,49 @@ func (t *Tracker) Cancel(id codec.InvokeID, err error) bool {
 	return t.Complete(id, Response{Err: err})
 }
 
+// Abandon marks the request for id abandoned, its caller having given up
+// on it, and reports whether it is pending. Its writer may not have
+// marked it sent yet. A request is counted once however often it is
+// marked. Its slot stays taken until it is answered or removed; see
+// [Tracker.AbandonedStats].
+func (t *Tracker) Abandon(id codec.InvokeID) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.pending[id]
+	if !ok {
+		return false
+	}
+	if !e.abandoned {
+		e.abandoned = true
+		t.abandoned++
+	}
+	return true
+}
+
+// AbandonedStats returns the number of requests marked abandoned, of
+// them the number answered by a PDU read from the peer and the number
+// removed unanswered, and the number still pending.
+func (t *Tracker) AbandonedStats() (abandoned, answeredLate, unanswered uint64, pending int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, e := range t.pending {
+		if e.abandoned {
+			pending++
+		}
+	}
+	return t.abandoned, t.answeredLate, t.unanswered, pending
+}
+
+// countUnansweredLocked counts the abandoned requests among removed, which
+// are removed without an answer. The caller holds t.mu.
+func (t *Tracker) countUnansweredLocked(removed map[codec.InvokeID]*entry) {
+	for _, e := range removed {
+		if e.abandoned {
+			t.unanswered++
+		}
+	}
+}
+
 // SentPending reports whether the request for id is pending and marked
 // sent.
 func (t *Tracker) SentPending(id codec.InvokeID) bool {
@@ -291,6 +347,7 @@ func (t *Tracker) CancelAll(err error) {
 	t.mu.Lock()
 	pending := t.pending
 	t.pending = make(map[codec.InvokeID]*entry)
+	t.countUnansweredLocked(pending)
 	t.grant()
 	t.mu.Unlock()
 
@@ -314,6 +371,7 @@ func (t *Tracker) CancelSent(err error) {
 			delete(t.pending, id)
 		}
 	}
+	t.countUnansweredLocked(sent)
 	t.grant()
 	t.mu.Unlock()
 
@@ -331,6 +389,7 @@ func (t *Tracker) Close(err error) {
 	}
 	pending := t.pending
 	t.pending = make(map[codec.InvokeID]*entry)
+	t.countUnansweredLocked(pending)
 	waiters := t.waiters
 	t.waiters = nil
 	t.mu.Unlock()

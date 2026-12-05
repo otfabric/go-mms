@@ -33,6 +33,9 @@ var errNilConn = errors.New("dialer returned no connection and no error")
 // With [WithRetry], failed attempts are retried with backoff.
 func DialTCP(ctx context.Context, addr string, opts ...Option) (mms.Transport, error) {
 	o := applyOptions(opts)
+	if err := o.validate(); err != nil {
+		return nil, err
+	}
 	if o.connAuthorizer != nil {
 		return nil, fmt.Errorf("%w: %w", errServerOption, mms.ErrInvalidArgument)
 	}
@@ -116,8 +119,15 @@ func dialOnce(ctx context.Context, addr string, o Options) (mms.Transport, error
 // are retried with backoff.
 func Dial(ctx context.Context, addr string, opts ...Option) (*mms.Client, error) {
 	o := applyOptions(opts)
+	if err := o.validate(); err != nil {
+		return nil, err
+	}
 	if o.connAuthorizer != nil {
 		return nil, fmt.Errorf("%w: %w", errServerOption, mms.ErrInvalidArgument)
+	}
+
+	if err := o.mmsDialOpts.Validate(); err != nil {
+		return nil, err // before a connection exists, and not retried
 	}
 
 	if o.callingTSelector == nil && o.hasMmsDialOpts {

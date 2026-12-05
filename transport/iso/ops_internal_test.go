@@ -183,38 +183,98 @@ func TestListener_HandshakeTimeoutLogged(t *testing.T) {
 	})
 }
 
-// A negative handshake timeout means the default (10s): a silent peer is
-// disconnected at it and its place given back. Before v1.23.0 a negative
-// value disabled the limit, and the peer kept its place for good.
-func TestListener_NegativeHandshakeTimeoutMeansTheDefault(t *testing.T) {
+// A Listener of NewListener with a negative handshake timeout fails
+// closed: Accept returns an error matching ErrInvalidArgument at once and
+// takes no connection from the net.Listener, and Close closes the
+// net.Listener and returns nil. In v1.23.0 a negative value meant the
+// default, and the listener accepted and handshook connections.
+func TestListener_NegativeHandshakeTimeoutAcceptsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pl := newPipeListener(2)
+		silentPeers(t, pl, 1, peerAt("192.0.2.7"))
 		ln := NewListener(pl, WithHandshakeTimeout(-1))
-		defer func() { _ = ln.Close() }()
-		startAcceptLoop(ln)
-		silent := silentPeers(t, pl, 1, peerAt("192.0.2.7"))[0]
-		start := time.Now()
-		after := make(chan time.Duration, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		accepted := make(chan error, 1)
 		go func() {
-			_, _ = silent.Read(make([]byte, 1))
-			after <- time.Since(start)
+			tr, err := ln.Accept(ctx)
+			if tr != nil {
+				_ = tr.Close()
+			}
+			accepted <- err
 		}()
-		time.Sleep(time.Hour)
 		synctest.Wait()
 		select {
-		case d := <-after:
-			if d != defaultHandshakeTimeout {
-				t.Errorf("silent peer disconnected after %v, want the default handshake timeout %v", d, defaultHandshakeTimeout)
+		case err := <-accepted:
+			if !errors.Is(err, mms.ErrInvalidArgument) {
+				t.Errorf("Accept = %v, want ErrInvalidArgument", err)
 			}
 		default:
-			_ = silent.Close()
-			<-after
-			t.Fatal("a silent peer was not disconnected an hour after it connected (handshake timeout -1)")
+			_ = ln.Close()
+			err := <-accepted
+			t.Fatalf("Accept of a listener with a negative handshake timeout waits for a connection (returned %v at Close)", err)
 		}
-		if st := ln.Stats(); st.Handshaking != 0 {
-			t.Errorf("%+v; want the silent peer's place given back", st)
+		if n := len(pl.conns); n != 1 {
+			t.Errorf("%d connections left queued, want 1: the listener took one", n)
+		}
+		if st := ln.Stats(); st != (ListenerStats{}) {
+			t.Errorf("Stats = %+v, want zero", st)
+		}
+		if err := ln.Close(); err != nil {
+			t.Errorf("Close = %v, want nil", err)
+		}
+		select {
+		case <-pl.closed:
+		default:
+			t.Error("Close left the net.Listener open")
+		}
+		if _, err := ln.Accept(context.Background()); !errors.Is(err, mms.ErrInvalidArgument) {
+			t.Errorf("Accept after Close = %v, want ErrInvalidArgument", err)
 		}
 	})
+}
+
+// ValidateOptions refuses a negative handshake timeout and accepts zero
+// (the default) and positive values; Listen, Dial and DialTCP refuse it
+// before they bind or dial, and Dial refuses a negative
+// AbandonedRequestTimeout of its MMS options before it dials. In v1.23.0
+// Dial and DialTCP dialled, and Listen bound.
+func TestValidateOptions_NegativeRefusedBeforeAnyConnection(t *testing.T) {
+	for _, opts := range [][]Option{nil, {WithHandshakeTimeout(0)}, {WithHandshakeTimeout(time.Second)}} {
+		if err := ValidateOptions(opts...); err != nil {
+			t.Errorf("ValidateOptions = %v, want nil", err)
+		}
+	}
+	if err := ValidateOptions(WithHandshakeTimeout(-1)); !errors.Is(err, mms.ErrInvalidArgument) || !strings.Contains(err.Error(), "WithHandshakeTimeout") {
+		t.Errorf("ValidateOptions(-1) = %v, want ErrInvalidArgument naming WithHandshakeTimeout", err)
+	}
+	if ln, err := Listen("127.0.0.1:0", WithHandshakeTimeout(-1)); !errors.Is(err, mms.ErrInvalidArgument) {
+		if ln != nil {
+			_ = ln.Close()
+		}
+		t.Errorf("Listen = %v, want ErrInvalidArgument", err)
+	}
+
+	var dials atomic.Int32
+	dialer := WithDialer(func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("dialled")
+	})
+	var negMMS mms.DialOptions
+	negMMS.MMS.AbandonedRequestTimeout = -1
+	ctx := context.Background()
+	if _, err := DialTCP(ctx, "192.0.2.1:102", dialer, WithHandshakeTimeout(-1)); !errors.Is(err, mms.ErrInvalidArgument) {
+		t.Errorf("DialTCP = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := Dial(ctx, "192.0.2.1:102", dialer, WithHandshakeTimeout(-1)); !errors.Is(err, mms.ErrInvalidArgument) {
+		t.Errorf("Dial (handshake timeout) = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := Dial(ctx, "192.0.2.1:102", dialer, WithClientDialOptions(negMMS)); !errors.Is(err, mms.ErrInvalidArgument) {
+		t.Errorf("Dial (AbandonedRequestTimeout) = %v, want ErrInvalidArgument", err)
+	}
+	if n := dials.Load(); n != 0 {
+		t.Errorf("dialled %d times, want 0", n)
+	}
 }
 
 // tempErr is a net.Error that reports itself as temporary.

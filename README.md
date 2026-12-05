@@ -167,7 +167,9 @@ See [`examples/`](examples/) for complete runnable examples.
   See [ERRORS.md](ERRORS.md).
 - **Timeouts** — `DialOptions.RequestTimeout` bounds each confirmed request;
   `ServerOptions.AssociationTimeout` and `iso.WithHandshakeTimeout` bound
-  connection setup. See [TIMEOUT_AND_CLOSE.md](TIMEOUT_AND_CLOSE.md) and
+  connection setup; `MMSOptions.AbandonedRequestTimeout` (30 s) bounds how long
+  a request whose caller gave up holds its slot. A negative timeout is
+  refused; zero means the default. See [TIMEOUT_AND_CLOSE.md](TIMEOUT_AND_CLOSE.md) and
   [LIMITS.md](LIMITS.md).
 - **Reconnect and retry** — `Client.Done()`/`Client.Err()` report a lost
   association; `iso.WithRetry(mms.DefaultRetryPolicy())` retries dialing,

@@ -128,6 +128,9 @@ func wireErrCode(code DataAccessErrorCode) int {
 // Active server connections can be iterated via [Server.Connections] and
 // used to send unconfirmed PDUs such as InformationReport.
 type Server struct {
+	// invalid is the error of ServerOptions.Validate for the options
+	// NewServer was given: Serve and ListenAndServe return it at once.
+	invalid error
 	// mu guards identifyHandler and statusHandler. It is never held
 	// while a handler, callback or provider runs: they may call back
 	// into the Server.
@@ -238,6 +241,12 @@ type ServerConn struct {
 }
 
 // NewServer creates a new MMS server with the given options.
+//
+// Options that [ServerOptions.Validate] refuses are kept as that error:
+// the server then never serves, and [Server.Serve] and
+// [Server.ListenAndServe] return the error, matching
+// [ErrInvalidArgument], before they read or accept anything. Call
+// Validate first to check the options where they are built.
 func NewServer(opts ServerOptions) *Server {
 	logger := opts.Logger
 	if logger == nil {
@@ -279,6 +288,7 @@ func NewServer(opts ServerOptions) *Server {
 		listeners:    make(map[TransportListener]struct{}),
 		serving:      make(map[*ServerConn]context.CancelCauseFunc),
 	}
+	s.invalid = opts.Validate()
 	if opts.Logger != nil {
 		s.logger = slog.New(lane.NewHandler(logger.Handler(), &s.logs))
 	}
@@ -429,7 +439,14 @@ func (s *Server) RegisterNamedVariableList(nvl NamedVariableList) error {
 //
 // Serve blocks until the connection is complete. For serving multiple
 // connections, call Serve in a goroutine per accepted transport.
+//
+// A Server whose options [ServerOptions.Validate] refuses serves
+// nothing: Serve returns that error at once, without reading from or
+// writing to conn, and leaves conn to the caller.
 func (s *Server) Serve(ctx context.Context, conn Transport) error {
+	if s.invalid != nil {
+		return s.invalid
+	}
 	remote := remoteAddrOf(conn)
 	logger := s.logger
 	if remote != "" {
@@ -1565,7 +1582,16 @@ func infoReportRequestToWire(req *InformationReportRequest) (*pdu.InformationRep
 // waits at most [ServerOptions.ServeJoinTimeout] (5s by default) for a
 // Serve goroutine still inside application code (a handler, Variable or
 // provider that does not return), and then returns without it.
+//
+// A Server whose options [ServerOptions.Validate] refuses accepts
+// nothing: ListenAndServe closes ln and returns that error at once.
 func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error {
+	if s.invalid != nil {
+		// Nothing is accepted; ln is closed as when the server is shut
+		// down.
+		_ = ln.Close()
+		return s.invalid
+	}
 	s.connsMu.Lock()
 	if s.shutdown {
 		s.connsMu.Unlock()

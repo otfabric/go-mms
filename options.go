@@ -352,17 +352,26 @@ type MMSOptions struct {
 	// is sent then.
 	FailFastOutstanding bool
 
-	// AbandonedRequestTimeout, when positive, ends the association when
-	// a confirmed request that was sent, and whose caller gave up (its
-	// context ended), is still unanswered this long afterwards. Such a
-	// request keeps its invoke ID and its max-services-outstanding-calling
-	// slot until the server answers it, so a server that never does would
-	// otherwise hold the slot until the association ends; with a small
-	// negotiated limit every later request waits for it. The association
-	// ends as when the connection is lost: [Client.Done] is closed, the
-	// pending requests fail with [ErrClosed], and [Client.Err] matches
-	// [ErrClosed] and [ErrInvokeTimeout]. Zero (the default) or a negative
-	// value keeps such a request outstanding until it is answered. The
-	// client sends no Cancel-RequestPDU.
+	// AbandonedRequestTimeout ends the association when a confirmed
+	// request that was sent, and whose caller gave up (its context
+	// ended), is still unanswered this long afterwards. Such a request
+	// keeps its invoke ID and its max-services-outstanding-calling slot
+	// until the server answers it: the server still counts it, so the
+	// client neither reuses the invoke ID nor sends a request in its
+	// place. A server that never answers would otherwise hold the slot
+	// for as long as the association lasts; with a small negotiated limit
+	// every later request would wait for it. The association ends as when
+	// the connection is lost: [Client.Done] is closed, the pending
+	// requests fail with [ErrClosed], and [Client.Err] matches [ErrClosed]
+	// and [ErrInvokeTimeout]. A response read after that is never
+	// delivered. [Client.AbandonedRequestStats] counts the abandoned
+	// requests and how they ended. The client sends no
+	// Cancel-RequestPDU.
+	//
+	// Zero means 30s. A negative value is an error of [NewClient] (and
+	// [DialOptions.Validate]); no value keeps such a request outstanding
+	// without a bound. Before v1.24.0 zero and a negative value kept it
+	// outstanding until it was answered; a large value such as 24h comes
+	// closest to that.
 	AbandonedRequestTimeout time.Duration
 }

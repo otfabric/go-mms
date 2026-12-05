@@ -89,7 +89,20 @@ A request that was sent stays outstanding at the server until the server answers
 
 ### Late responses
 
-A response to a request whose caller gave up completes the kept invoke ID: the response is discarded and the slot frees for the next request. A server that never answers such a request keeps its slot until the association ends, or, with `MMSOptions.AbandonedRequestTimeout`, until that time has passed since the caller gave up: the association then ends as when the connection is lost (`Done` is closed, the pending requests fail with `ErrClosed`, and `Err` matches `ErrClosed` and `ErrInvokeTimeout`). The transport is closed without an ABRT. A response for an invoke ID that is not outstanding is discarded with a log entry (debug during shutdown, warn otherwise).
+A response to a request whose caller gave up completes the kept invoke ID: the response is discarded, counted in `Client.AbandonedRequestStats().AnsweredLate`, and the slot frees for the next request. A server that never answers such a request keeps its slot until `MMSOptions.AbandonedRequestTimeout` (30 s by default since v1.24.0; before, no bound by default) has passed since the caller gave up: the association then ends as when the connection is lost (`Done` is closed, the pending requests fail with `ErrClosed`, and `Err` matches `ErrClosed` and `ErrInvokeTimeout`; `AbandonedRequestStats` counts the request `Unanswered` and reports `TimedOut`). The transport is closed without an ABRT. A response the server sends after that is never delivered: the invoke ID is never given to another request on the same association, and a new association starts its invoke IDs again. A response for an invoke ID that is not outstanding is discarded with a log entry (debug during shutdown, warn otherwise).
+
+### Negative timeouts
+
+Since v1.24.0 one rule holds for `MMSOptions.AbandonedRequestTimeout`, `ServerOptions.AssociationTimeout`, `ServerOptions.WriteTimeout` and `iso.WithHandshakeTimeout`: a negative value is an error at the earliest call that can return one; zero means the default. No value disables the bound.
+
+| Option | Default | Error from | Check where options are built |
+|---|---:|---|---|
+| `MMSOptions.AbandonedRequestTimeout` | 30 s | `NewClient` (nothing sent; the transport is closed), `iso.Dial` (before dialling) | `DialOptions.Validate` |
+| `ServerOptions.AssociationTimeout` | 30 s | `Server.Serve` (before reading; the transport stays the caller's), `Server.ListenAndServe` (before accepting; the listener is closed) | `ServerOptions.Validate` |
+| `ServerOptions.WriteTimeout` | 10 s | as `AssociationTimeout` | `ServerOptions.Validate` |
+| `iso.WithHandshakeTimeout` | 10 s | `iso.Listen` (nothing bound), `iso.Dial`, `iso.DialTCP` (before dialling); `Listener.Accept` of a listener of `iso.NewListener`, which accepts nothing, and whose `Close` closes the `net.Listener` | `iso.ValidateOptions` |
+
+The errors match `ErrInvalidArgument`. `NewServer` and `iso.NewListener` return no error, so they keep it and fail closed. In v1.23.0 a negative value meant the default; before, it disabled the bound.
 
 ### Server-side sends
 
@@ -120,7 +133,7 @@ An I/O error caused by the context always matches `context.Canceled` or `context
 2. Authenticator (if configured); a refusal is sent the same way, with diagnostic authentication-required (14), authentication-mechanism-name-not-recognized (11) or authentication-failure (13) and an Initiate-ErrorPDU access/object-access-denied
 3. `AcceptAssociation` — sends the AARE
 
-   Steps 1–3 are bounded by `ServerOptions.AssociationTimeout` (zero or negative → 30 s; before v1.23.0 negative disabled it); on expiry the transport is closed and `Serve` returns an error matching `ErrAssociationFailed` and `context.DeadlineExceeded`. An `Authenticator` that has not returned then is counted in `Server.Abandoned` and `Server.AbandonedRunning`, and logged (`mms: authenticator did not return within the association timeout`); what it returns later is refused (since v1.23.0).
+   Steps 1–3 are bounded by `ServerOptions.AssociationTimeout` (zero → 30 s; a negative value is refused since v1.24.0, see below); on expiry the transport is closed and `Serve` returns an error matching `ErrAssociationFailed` and `context.DeadlineExceeded`. An `Authenticator` that has not returned then is counted in `Server.Abandoned` and `Server.AbandonedRunning`, and logged (`mms: authenticator did not return within the association timeout`); what it returns later is refused (since v1.23.0).
 4. `Serve` loop — reads and handles requests (serially per connection) until error or ConcludeRequest
 5. On ConcludeRequest, sends the Conclude-Response, then waits up to `ServerOptions.ReleaseTimeout` (zero → 2 s, negative does not wait) for the client's FINISH + RLRQ and answers DISCONNECT + RLRE (ISO 9506-2 Annex A.1.2.2). A client that closes the transport, aborts or stays silent ends the association normally (nil); any other PDU after the Conclude-Response is aborted. A FINISH before any Conclude is aborted and `Serve` returns an error (A-RELEASE is valid only after Conclude)
 6. Deferred cleanup: `frsmTable.closeAll` (with a 10-second bounded context), then connection deregistration. The handles are taken out of the table before the `FileProvider.Close` calls, which run with no lock held; a `Close` that calls `runtime.Goexit` does not keep the other handles open or the association registered (since v1.17.0)
@@ -168,6 +181,10 @@ After `Shutdown`, `Serve` and `ListenAndServe` return `ErrServerClosed`. `Shutdo
 
 | Scenario | Test | Result |
 |----------|------|--------|
+| Silent server holds the request window | `TestAbandonedRequest_SilentServerHoldsTheWindowOnlyUntilTheBound` | With the default `AbandonedRequestTimeout`, the association ends exactly 30 s after the caller gave up; the waiting request fails with `ErrClosed`; nothing more is sent; `Err` matches `ErrClosed` and `ErrInvokeTimeout` |
+| Late answer after the bound | `TestAbandonedRequest_LateAnswerNeverCompletesANewerRequest` | The late response completes no request and the abandoned request is counted unanswered; a request with the same invoke ID on a fresh association gets only its own answer |
+| Outstanding requests and the bound | `TestAbandonedRequest_OutstandingNeverExceedsTheNegotiatedLimit` | At most the negotiated max-services-outstanding-calling are outstanding, at the client and at the server, while abandoned requests hold every slot and right after the bound |
+| Negative timeouts | `TestServer_NegativeTimeoutServesNothing`, `TestServer_NegativeTimeoutAcceptsNothing`, `TestNewClient_NegativeAbandonedRequestTimeoutRefused`, `TestListener_NegativeHandshakeTimeoutAcceptsNothing`, `TestValidateOptions_NegativeRefusedBeforeAnyConnection` | Refused with `ErrInvalidArgument` before anything is read, written, accepted, bound or dialled; `Close` and `Shutdown` return nil |
 | Close during in-flight request | `TestCloseDuringInFlightRequest` | The request held by the server fails with `ErrClosed`; `Close` returns nil once the server answers; `Serve` returns nil |
 | Context cancellation during request | `TestContextCancellationDuringRequest` | Caller gets `context.Canceled`; the association stays up and serves the next request |
 | Abort during in-flight request | `TestAbortDuringInFlightRequest` | The request fails with `ErrClosed`; `Abort` returns nil; `Serve` returns |

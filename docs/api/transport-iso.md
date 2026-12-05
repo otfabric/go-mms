@@ -116,6 +116,14 @@ The COTP CR carries a calling and a called T-selector (default 00 01 each, see [
 
 With [WithRetry](#func-withretry), failed attempts are retried with backoff.
 
+### func ValidateOptions
+
+```go
+func ValidateOptions(opts ...Option) error
+```
+
+ValidateOptions reports the options that [Listen](#func-listen), [Dial](#func-dial) and [DialTCP](#func-dialtcp) refuse, and with which a [Listener](#type-listener) of [NewListener](#func-newlistener) accepts nothing, with an error matching [mms.ErrInvalidArgument](https://pkg.go.dev/github.com/otfabric/go-mms#ErrInvalidArgument): a negative [WithHandshakeTimeout](#func-withhandshaketimeout). A timeout of zero means its default. It does not check which options belong to a client or a listener. Call it to check options where they are built. Since v1.24.0.
+
 ## Types
 
 ### type ConnectionRequest
@@ -145,6 +153,9 @@ ConnectionRequest describes a connection a [Listener](#type-listener) has accept
 
 ```go
 type Listener struct {
+
+	// invalid is the error of ValidateOptions for opts: Accept returns
+	// it and never starts the accept loop.
 
 	// handshaken transports, handed to Accept
 	// semaphore of in-flight handshakes
@@ -192,6 +203,8 @@ func NewListener(ln net.Listener, opts ...Option) *Listener
 
 NewListener wraps an existing [net.Listener](https://pkg.go.dev/net#Listener) with COTP handshake support. This is useful when the caller manages the TCP listener directly (e.g. for testing, custom bind logic, or fault injection).
 
+Options that [ValidateOptions](#func-validateoptions) refuses are kept as that error: the Listener then accepts nothing from ln, [Listener.Accept](#func-listener-accept) returns the error, matching [mms.ErrInvalidArgument](https://pkg.go.dev/github.com/otfabric/go-mms#ErrInvalidArgument), and [Listener.Close](#func-listener-close) closes ln.
+
 #### func (Listener) Accept
 
 ```go
@@ -202,7 +215,7 @@ Accept returns the next connection that completed the TCP, optional TLS, and TP0
 
 Accept blocks until a connection is available, the listener is closed, or the context is cancelled. Context cancellation does NOT close the listener — the caller may retry Accept with a new context.
 
-Connections whose handshake fails or times out are closed and logged (see [WithLogger](#func-withlogger)); they never cause Accept to return. Only listener-level or context-level errors do. Once the listener is closed, also while its accept loop backs off after a temporary error of the [net.Listener](https://pkg.go.dev/net#Listener), Accept returns an error that matches [net.ErrClosed](https://pkg.go.dev/net#ErrClosed).
+Connections whose handshake fails or times out are closed and logged (see [WithLogger](#func-withlogger)); they never cause Accept to return. Only listener-level or context-level errors do. Once the listener is closed, also while its accept loop backs off after a temporary error of the [net.Listener](https://pkg.go.dev/net#Listener), Accept returns an error that matches [net.ErrClosed](https://pkg.go.dev/net#ErrClosed). A Listener whose options [ValidateOptions](#func-validateoptions) refuses returns that error and accepts nothing.
 
 #### func (Listener) Addr
 
@@ -350,7 +363,7 @@ It is called once per attempt (see [WithRetry](#func-withretry)) with network "t
 func WithHandshakeTimeout(d time.Duration) Option
 ```
 
-WithHandshakeTimeout bounds the TLS and COTP handshakes of each connection accepted by a [Listener](#type-listener), the connection authorizer and the tls.Config callbacks included; a peer that does not complete them in time is disconnected, and the connection's handshake place is given back at the deadline even while a callback still runs (see [Listener](#type-listener)). Zero or a negative value means 10s; before v1.23.0 a negative value disabled the limit, and with it the bound on how long a connection holds its place. Handshakes run concurrently, so a slow peer never delays other connections. For clients, bound the handshake with the context passed to [DialTCP](#func-dialtcp) or [Dial](#func-dial).
+WithHandshakeTimeout bounds the TLS and COTP handshakes of each connection accepted by a [Listener](#type-listener), the connection authorizer and the tls.Config callbacks included; a peer that does not complete them in time is disconnected, and the connection's handshake place is given back at the deadline even while a callback still runs (see [Listener](#type-listener)). Zero means 10s. A negative value is refused (see [ValidateOptions](#func-validateoptions)): [Listen](#func-listen), [Dial](#func-dial) and [DialTCP](#func-dialtcp) return the error, and a Listener of [NewListener](#func-newlistener) accepts nothing. In v1.23.0 a negative value meant 10s; before it disabled the limit, and with it the bound on how long a connection holds its place. Handshakes run concurrently, so a slow peer never delays other connections. For clients, bound the handshake with the context passed to [DialTCP](#func-dialtcp) or [Dial](#func-dial).
 
 #### func WithLogger
 
