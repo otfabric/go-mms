@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"reflect"
 	"sort"
@@ -900,7 +901,7 @@ func TestClient_SetInformationReportInterceptor(t *testing.T) {
 	ctx := timeout(t)
 	intercepted := make(chan int64, 4)
 	handled := make(chan int64, 4)
-	c.SetInformationReportInterceptor(func(r *mms.InformationReportIndication) bool {
+	c.SetInformationReportInterceptor(func(r *mms.InformationReportIndication) bool { //nolint:staticcheck // the deprecated API keeps working
 		v, _ := r.Values[0].Int64()
 		intercepted <- v
 		return v == 1
@@ -923,6 +924,82 @@ func TestClient_SetInformationReportInterceptor(t *testing.T) {
 	}
 	if v := <-handled; v != 2 {
 		t.Fatalf("handled %d, want 2 (1 was consumed)", v)
+	}
+}
+
+// Over TCP: a watch receives the reports that name its variable, on the
+// reader and without the handler; the others go to the handler.
+func TestClient_WatchReports(t *testing.T) {
+	m := startModel(t)
+	c := dial(t, m.addr)
+	ctx := timeout(t)
+	handled := make(chan int64, 4)
+	c.OnInformationReport(func(r *mms.InformationReportIndication) {
+		v, _ := r.Values[0].Int64()
+		handled <- v
+	})
+	w, err := c.WatchReports(mms.ReportWatchOptions{Variables: []mms.ObjectName{vmdName("LastApplError")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	eventually(t, "server connection", func() bool { return len(m.srv.Connections()) == 1 })
+	sc := m.srv.Connections()[0]
+	for _, name := range []mms.ObjectName{vmdName("LastApplError"), domName("NewInteger")} {
+		if err := sc.SendInformationReport(ctx, &mms.InformationReportRequest{
+			Variables: []mms.ObjectName{name}, Values: []*mms.Value{mms.NewInteger(int64(len(name.Domain)))},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case r := <-w.Reports():
+		if r.Variables[0] != vmdName("LastApplError") {
+			t.Errorf("watch got %+v", r)
+		}
+	case <-ctx.Done():
+		t.Fatal("the watched report did not arrive")
+	}
+	if v := <-handled; v == 0 {
+		t.Fatal("the handler got the watched report")
+	}
+	if n := w.Dropped(); n != 0 {
+		t.Errorf("Dropped = %d", n)
+	}
+}
+
+// Over TCP: Close accounts nothing when it drains everything; a held
+// RawHook makes it discard and abandon, accounted.
+func TestClient_CloseStats(t *testing.T) {
+	m := startModel(t)
+	c := dial(t, m.addr)
+	if err := c.Close(timeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.CloseStats(); st != (mms.CloseStats{}) {
+		t.Errorf("CloseStats after a graceful Close = %+v", st)
+	}
+
+	hold, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var armed atomic.Bool
+	c = dial(t, m.addr, mms.DialOptions{RawHook: func(string, []byte) {
+		if armed.Load() {
+			once.Do(func() { close(hold) })
+			<-release
+		}
+	}})
+	defer close(release)
+	armed.Store(true)
+	if _, err := c.Identify(timeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	<-hold
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_ = c.Close(ctx)
+	if st := c.CloseStats(); st.Abandoned != 1 || st.Running != 1 {
+		t.Errorf("CloseStats with a held RawHook = %+v, want it abandoned and running", st)
 	}
 }
 

@@ -1,5 +1,78 @@
 # go-mms Releases
 
+## v1.19.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.18.0
+
+No application code on the client's reader in any configuration, and no shutdown that waits for application code, a `Transport` or a server's answer past a bound of the library's own (otfabric/engineering policy 1.10, ADR-0021; CONC-R01 and CONC-R02). This completes the isolation of v1.18.0 for the findings of the independent review of v1.18.0 (R1–R6, Q2, Q3, the residuals of MMS-1, MMS-7, MMS-8, MMS-9 and MMS-11). Minor: one method is deprecated and defaults change, with no option that restores the behaviour before (see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1190)). New `Client.WatchReports`, `Client.CloseStats`, `DialOptions.DrainTimeout` and `ConcludeTimeout`, `ServerOptions.DrainTimeout`, `Server.DroppedLogRecords`.
+
+**Correction to v1.18.0.** Its release notes said "Bounded in every configuration now". That was not so, and v1.18.0 is not bounded in these cases: the `InformationReportInterceptor` ran on the reader, so one that blocked held every response, the Conclude-Response and `Client.Done`, also when `Close` was called from another goroutine; `ReportWait` bounded each report's wait, not the wait of a response, so a handler a little faster than `WaitTimeout` held a response for a whole burst of reports; `Close` and `Abort` called the application's `slog.Handler` for their own records on their goroutine, waited past their context for a reader held in a `Transport.Receive` that ignored its context and `Close`, and for a `Transport.Close` that did not return; with a context without a deadline, `Close` waited for a callback that started after it, and for a Conclude-Response the server never sent, without a bound; observations and reports queued behind a held callback stayed queued after `Close` returned, uncounted; abandoned `FlushObservations` calls filled the observation queue with markers; the restart after a callback's `runtime.Goexit` called the logger on the goroutine that ended, and on the report lane before the restart; `Server.Shutdown` called its logger synchronously, and called from a server callback with a context other than its own waited for itself until that context ended; the accept loop's retry record called the logger on the accept loop; a panic value made by `errors.Join` was rendered by calling the `Error` method of each error it joins, which may be the application's (MMS-9). Each case is fixed below and pinned by a test that fails at v1.18.0; KNOWN_LIMITATIONS.md on `main` listed them until this release.
+
+The policy pin is not moved in this release: it waits for the independent review of v1.19.0 (ADR-0021, Decision 6).
+
+### Breaking
+
+No exported identifier is removed or changed (gorelease: compatible). `SetInformationReportInterceptor` and `InformationReportInterceptor` are deprecated. These behaviours change, each without an option, value or zero value that restores the behaviour of v1.18.0, since each would restore application code on the reader or a wait without a library bound:
+
+- **The interceptor runs on the report delivery goroutine**, right before the handler, and is no longer ordered against the response read after its report. Reports whose order against a response matters go to a `ReportWatch` (`Client.WatchReports`): the reader matches them by variable name before it reads the next PDU and runs no application code, so a report the server sends before the response to a request is in a watch opened before the request when the request returns. IEC 61850-8-1:2011 gives a negative control response that order: "an AdditionalCause diagnostic ... followed by a MMS Write.response+ that contains an AccessResult indicating failure" (20.8.5 Operate; the same for 20.6.5 SelectWithValue, 20.7.5 Cancel and 20.10.2.4 TimeActivatedOperate; the AdditionalCause is the InformationReport of the VMD variable LastApplError, 20.11). Who notices: applications that used the interceptor for that order. Migration: open a watch on `LastApplError` before the control write and receive from it without waiting after the write returned; receive a CommandTermination (20.9.2), which comes after the response, from a watch on the control's `Oper` variable with a context ([docs/upgrading.md](docs/upgrading.md#to-v1190)).
+- **`ReportWait` bounds the wait of a response**: the waits for room before one response add up to at most `WaitTimeout`; the budget is renewed when the reader reads a PDU that is not unconfirmed. Who notices: applications whose handler is a little faster than `WaitTimeout` and that relied on losing no report in a burst.
+- **`Close` and `Abort` drain within a library bound.** They wait for the reader and the report and observation delivery goroutines within their context and at most `DialOptions.DrainTimeout` (5 s by default; zero or negative means the default), also with `context.Background()`. The reports queued when they start are taken out at once and counted; `Abort` discards the optional observations at once; past the bound what is queued is discarded at once, its payload released, and application code still running, a reader in `Transport.Receive` and a `Transport.Close` still running are abandoned. `Client.CloseStats` accounts both. Their own records go through the observation queue. Who notices: applications that expected `Close(context.Background())` to wait for a slow `ConnectionClosed` observer, `RawHook` or log handler. Migration: read `CloseStats`; raise `DrainTimeout` where a callback legitimately needs longer.
+- **`Close` waits for the Conclude-Response at most `DialOptions.ConcludeTimeout`** (5 s by default), whatever its context; then it closes the transport and returns an error matching `context.DeadlineExceeded`. Who notices: applications whose servers answer the Conclude after more than 5 s (raise `ConcludeTimeout`).
+- **`Server.Shutdown` waits at most `ServerOptions.DrainTimeout`** (5 s by default) for requests in progress, the listeners' `Close` and `Serve`, also with `context.Background()`, and then returns `context.DeadlineExceeded`, counting what it abandoned in `Server.Abandoned`. Called from a server callback with a context other than its own, it returns at that bound. Who notices: servers whose requests take longer than 5 s to finish during `Shutdown` (raise `ServerOptions.DrainTimeout`).
+- **The server's records of the accept loop, the join of `ListenAndServe` and `Shutdown` reach the `slog.Handler` on a goroutine of the server**, after the event; those it cannot hand over (256 queued; a panic or `runtime.Goexit` of the handler) are counted in `Server.DroppedLogRecords`. Who notices: tests that read the log right after `Shutdown` returned.
+
+### Consumers
+
+Assessed at their `main` on 2026-12-04, each on go-mms v1.18.0:
+
+- **go-iec61850** (`46d4677`): sets the interceptor for the control model (`report.go:1823`, `control_termination.go:151`): the LastApplError before a negative control response and the CommandTermination. With v1.19.0 that interceptor would run on the delivery goroutine, and a control write could return before its LastApplError was seen. It must move to `WatchReports` before it requires v1.19.0: a watch on LastApplError opened before each control write and drained after it, matched on CntrlObj and ctlNum on the caller's goroutine, and a watch on the control's Oper for `OperateWait`. Its `Server.Shutdown` calls go-mms's, which now returns within `DrainTimeout`; its own `Close` already bounds the Conclude at 5 s. Bumped in its own release with that change.
+- **iec61850-explorer** (`ec8c352`): uses `FlushObservations` through go-iec61850 (`internal/engine/engine.go:346`), whose meaning is kept (a completion barrier), and calls `Server.Shutdown(context.Background())` in its simulated and demo IEDs, which now returns within 5 s. No change needed beyond the bump, after go-iec61850's.
+- **iec61850ctl** (`39b4ddd`) and **go-mms-trace** (`69b830f`): call none of the changed APIs directly. No change needed beyond the bump.
+
+### Added
+
+- `Client.WatchReports`, `ReportWatchOptions`, `ReportWatch` (`Reports`, `Dropped`, `Close`): InformationReports matched by variable name on the reader, without application code.
+- `Client.CloseStats` and `CloseStats{DiscardedObservations, DiscardedReports, Abandoned, Running}`.
+- `DialOptions.DrainTimeout`, `DialOptions.ConcludeTimeout`, `ServerOptions.DrainTimeout`.
+- `Server.DroppedLogRecords`.
+
+### Changed
+
+- `FlushObservations` is a completion barrier on sequence numbers: it takes no place in the observation queue, and a call whose context ends leaves nothing behind (R1).
+- The records of `Close`, `Abort`, the release, the abandoned-request timer and the writer go through the observation queue; `Close` and `Abort` hold a place for their own record, which carries `abandoned_callback` (R2).
+- `Close` and `Abort` close the transport before they wait, and wait for a reader in `Transport.Receive` and for `Transport.Close` only within their bound (R3); they take queued observations and reports out at once and count them (R4); every exit path ends the observation lane (R5).
+- After a callback's `runtime.Goexit`, the observation and report delivery goroutines restart first and queue the record; the goroutine that ends calls no handler (R6).
+- The value of a panic made by `errors.Join` is rendered as the renderings of the errors it joins, one per line, each by the rules of v1.18.0 (an application's error by its type); its own `Error` method, which calls theirs, is not called. Of the `errors` and `fmt` packages only the types of `errors.New`, `errors.Join` and `fmt.Errorf` are trusted (MMS-9).
+- A callback that does not return normally is logged on the goroutine it ran on (the request's, or a delivery goroutine), as before, never on the reader; the reader, `Close`, `Abort` and the client's timers queue their records.
+
+### Deprecated
+
+- `Client.SetInformationReportInterceptor`, `InformationReportInterceptor`: use `Client.WatchReports` for reports ordered against a response, `Client.OnInformationReport` for the rest.
+
+### Documentation
+
+KNOWN_LIMITATIONS.md (application code on the client's reader; report queue order), TIMEOUT_AND_CLOSE.md (client and server shutdown; tested scenarios), RACE_NOTES.md (concurrency model; application callbacks), TESTING.md (C1–C12 rows), OBSERVABILITY.md (logging of the reader, `Close`, `Abort` and the server's shared goroutines), LIMITS.md, API.md, docs/upgrading.md (To v1.19.0, with the LastApplError example), the documentation of `ObservationQueueOptions` (its contradictions on the ConnectionClosed observation and on Close removed: MMS-11), `ObservationStats`, `ReportQueueOptions`, `ReportWait`, `Close`, `Abort`, `Shutdown`, `ServerOptions.Logger`; docs/api.
+
+### Testing
+
+Deterministic with gates and `testing/synctest`; a hang is detected by a fake-time bound. Each of these fails at v1.18.0 and passes now (run against v1.18.0 with the same tests):
+
+- R1: `TestFlushObservations_BoundedBehindHeldCallback`, `TestReviewR1_FlushMarkersBoundedByCapacity`.
+- R2: `TestCloseAbort_LogHandlerHeldAtTheirRecord`, `TestReviewR2_EndLogDoesNotHoldCloseAbortShutdown` (`Close`, `Abort`, `Shutdown`).
+- R3: `TestClose_ReaderHeldInTransport_ReturnsAtContext`, `TestReviewR3_CustomTransportBoundedByClose`.
+- R4: `TestClose_DiscardsQueuedObservationsAtOnce`, `TestClose_DiscardsQueuedReportsAtOnce`, `TestReviewR4_CloseAccountsAndReclaimsQueuedObservations`.
+- R5: `TestClose_HandlerRunning_StillBoundsObservations`, `TestReviewR5_EarlyReturnStillEndsObservationLane`.
+- R6: `TestObservationQueue_GoexitRecordQueued`, `TestReportDelivery_GoexitRecordDoesNotStopDelivery`, `TestReviewR6_GoexitRecoveryDoesNotPileUpWorkers`, `TestReviewR6_ReportGoexitLoggerDoesNotHoldClose`.
+- Q2: `TestInterceptor_HeldHoldsNoResponse`, `TestReviewQ2_InterceptorHoldsNoUnrelatedResponse`.
+- Q3: `TestReviewQ3_CloseBoundedWithoutDeadline`; the Conclude: `TestClose_UnansweredConcludeBoundedWithoutDeadline`.
+- MMS-9, joined panic value: `TestGuard_JoinedPanicValueNotCalled`, `internal/panicval` `TestString_WrappedApplicationErrorNotCalled` (an error whose `Error` panics and whose `Unwrap` blocks, joined by `errors.Join`).
+- MMS-7: `TestReviewMMS7_ReportWaitBoundsTheResponseNotOnlyEachReport`. MMS-8: `TestReviewMMS8_ShutdownFromCallbackWithoutItsContext`.
+
+The `TestReview*` tests are those of the independent review, applied unchanged. New for the new behaviour: `TestWatchReports_LastApplErrorBeforeNegativeResponse` (IEC 61850-8-1 20.8.5 order kept while the handler and the interceptor are held), `TestWatchReports_ReportAfterResponse`, `TestWatchReports_FullDropsNewest`, `TestWatchReports_ListNameNotMatched`, `TestWatchReports_EndAndInvalid`, `TestClose_GracefulDrain`, `TestClose_DrainTimeoutBoundsBackgroundContext`, `TestClose_TransportCloseHeld`, `TestClose_HandlerStartedLateAbandonedAtBound`, `TestClose_ConcludeTimeout`, `TestAbort_AccountsDiscardedAndAbandoned`, `TestFlushObservations_WaitersReleased`, `TestMetricsPanic_LoggedOnTheRequestGoroutine` (a failed `Metrics.ObserveRequest` is logged on the request's goroutine and queues nothing, so a `Close` right after it drains; a queued record made `TestMetricsNotReturningNormally` lose observations in a CI run of this PR), `TestClose_ExpiredContextClosesTransport` (with its context ended, `Close` and `Abort` start the transport's `Close` and return without waiting for it; `TestCloseBoundedByContextWhileWriteStalled` now waits for the closed transport instead of expecting it before `Close` returns), `TestObsQueue_*`, `TestLogLane_*`, `TestReportInterceptorOnDeliveryGoroutine` (replaces `TestReportInterceptorBeforeQueue` and `TestReportInterceptorBeforeResponse`, whose order is gone); `e2e`: `TestClient_WatchReports`, `TestClient_CloseStats`, `TestServer_Shutdown_DrainTimeout`, `TestServer_DroppedLogRecords`; `interop`: `TestClient_WatchReports` (list-of-variables reports of each peer stack reach the watch, named-list reports the handler). `TestAccountedHandler` is removed with the synchronous log accounting it tested.
+
+---
+
 ## v1.18.0
 
 **Date:** 2026-12-04

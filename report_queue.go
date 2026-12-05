@@ -42,7 +42,8 @@ func queueByteBudget(n int) int {
 // ReportStats counts what the report queue did with the InformationReports
 // meant for the [InformationReportHandler]. See [Client.ReportStats].
 type ReportStats struct {
-	// Delivered is the number of reports handed to the handler.
+	// Delivered is the number of reports handed to the application: to the
+	// handler, or consumed by the deprecated interceptor.
 	Delivered uint64
 	// Lost is the number of reports the client received for the handler
 	// and did not deliver because the report queue was full: the local
@@ -51,8 +52,10 @@ type ReportStats struct {
 	// a server's report buffer (IEC 61850 BufOvfl), which the server
 	// reports inside its reports.
 	Lost uint64
-	// Discarded is the number of reports still queued when [Client.Close]
-	// or [Client.Abort] started, which are not delivered.
+	// Discarded is the number of reports not delivered because
+	// [Client.Close] or [Client.Abort] had started: those queued then,
+	// which Close and Abort take out at once without waiting for a handler
+	// in progress, and those received later.
 	Discarded uint64
 	// Queued is the number of reports in the queue now.
 	Queued int
@@ -97,10 +100,19 @@ type reportQueue struct {
 	taken   uint64
 	stalled bool
 	stallAt uint64
+	// waitLeft is what is left of the ReportWait budget: the reader
+	// waits for room at most waitFor in all between two PDUs that are not
+	// unconfirmed (resetWait), so that a response is held at most
+	// waitFor however many reports come before it. Only the reader uses
+	// it.
+	waitLeft time.Duration
 	// overflowing is set by the first loss of an overflow episode and
 	// cleared when a report is queued again.
 	overflowing bool
 	closed      bool
+	// discarding is set when Close or Abort starts: the reports queued
+	// then and later are discarded, counted, without being delivered.
+	discarding bool
 
 	full    ReportQueueFull
 	waitFor time.Duration
@@ -112,6 +124,16 @@ type reportQueue struct {
 	delivered atomic.Uint64
 	lost      atomic.Uint64
 	discarded atomic.Uint64
+	// shutdownDiscarded is the part of discarded that Close or Abort
+	// caused (CloseStats.DiscardedReports).
+	shutdownDiscarded atomic.Uint64
+}
+
+// discardedAtShutdown counts n reports not delivered because Close or
+// Abort had started.
+func (q *reportQueue) discardedAtShutdown(n uint64) {
+	q.discarded.Add(n)
+	q.shutdownDiscarded.Add(n)
 }
 
 func newReportQueue(o ReportQueueOptions) *reportQueue {
@@ -124,13 +146,14 @@ func newReportQueue(o ReportQueueOptions) *reportQueue {
 		wait = defaultReportWaitTimeout
 	}
 	return &reportQueue{
-		limit:   n,
-		budget:  queueByteBudget(n),
-		full:    o.Full,
-		waitFor: wait,
-		wake:    make(chan struct{}, 1),
-		room:    make(chan struct{}, 1),
-		done:    make(chan struct{}),
+		limit:    n,
+		budget:   queueByteBudget(n),
+		full:     o.Full,
+		waitFor:  wait,
+		waitLeft: wait,
+		wake:     make(chan struct{}, 1),
+		room:     make(chan struct{}, 1),
+		done:     make(chan struct{}),
 	}
 }
 
@@ -176,6 +199,11 @@ func (q *reportQueue) dropOldestLocked() {
 // episode. ctx is the reader's: it ends a ReportWait wait.
 func (q *reportQueue) put(ctx context.Context, it reportItem) (lost uint64, episode bool) {
 	q.mu.Lock()
+	if q.discarding {
+		q.mu.Unlock()
+		q.discardedAtShutdown(1)
+		return 0, false
+	}
 	if q.full == ReportWait && !q.hasRoomLocked(it.size) {
 		// Whatever ended the wait, the report is queued if there is room
 		// now, and lost otherwise.
@@ -215,11 +243,20 @@ func (q *reportQueue) loseNewestLocked() (uint64, bool) {
 	return 1, episode
 }
 
+// resetWait renews the ReportWait budget: the reader read a PDU other
+// than an unconfirmed one (a response, an error, a reject, a conclude).
+func (q *reportQueue) resetWait() {
+	q.waitLeft = q.waitFor
+}
+
 // waitRoom waits, for a ReportWait queue, until a report of size octets
-// fits, at most q.waitFor and only while the handler makes progress:
-// after a wait expired the reader does not wait again until the delivery
-// goroutine has taken a report out.
+// fits, at most what is left of the budget (waitLeft) and only while the
+// handler makes progress: after a wait expired the reader does not wait
+// again until the delivery goroutine has taken a report out.
 func (q *reportQueue) waitRoom(ctx context.Context, size int) {
+	if q.waitLeft <= 0 {
+		return
+	}
 	q.mu.Lock()
 	if q.stalled && q.taken == q.stallAt {
 		q.mu.Unlock()
@@ -228,7 +265,9 @@ func (q *reportQueue) waitRoom(ctx context.Context, size int) {
 	q.stalled = false
 	q.mu.Unlock()
 
-	t := time.NewTimer(q.waitFor)
+	start := time.Now()
+	defer func() { q.waitLeft -= time.Since(start) }()
+	t := time.NewTimer(q.waitLeft)
 	defer t.Stop()
 	for {
 		select {
@@ -251,8 +290,23 @@ func (q *reportQueue) waitRoom(ctx context.Context, size int) {
 	}
 }
 
+// discard is called when Close or Abort starts: the reports queued now
+// are taken out at once and counted in Discarded, their memory released,
+// and every report queued later is discarded too. It does not wait for a
+// handler in progress.
+func (q *reportQueue) discard() {
+	q.mu.Lock()
+	q.discarding = true
+	n := len(q.items)
+	clear(q.items)
+	q.items, q.bytes = nil, 0
+	q.mu.Unlock()
+	q.discardedAtShutdown(uint64(n))
+	signal(q.room)
+}
+
 // close ends the queue: the delivery goroutine ends once it has taken out
-// what is queued.
+// what is queued. It may be called more than once.
 func (q *reportQueue) close() {
 	q.mu.Lock()
 	q.closed = true
@@ -309,19 +363,22 @@ func (c *Client) queueReport(ctx context.Context, indication *InformationReportI
 }
 
 // deliverReports is the delivery goroutine of the report queue. It
-// delivers the queued reports in order until the reader closes the
-// queue. After Close or Abort it delivers no further report but still
-// takes them out, so that a reader waiting for room reads the
-// Conclude-Response.
+// offers the queued reports in order to the interceptor, if any, and then
+// to the handler, until the reader closes the queue. After Close or Abort
+// it delivers no further report but still takes them out, so that a
+// reader waiting for room reads the Conclude-Response. A callback that
+// calls runtime.Goexit ends it; it restarts itself at once, and the record
+// of the Goexit goes through the reader's logger, which queues it on the
+// observation goroutine: no application code runs on the way.
 func (c *Client) deliverReports() {
 	q := c.reports
 	returned := false
 	defer func() {
 		if !returned {
-			// The handler called runtime.Goexit: the report in hand is
-			// lost, as after a panic, and delivery goes on.
-			c.logger.Error("mms: InformationReportHandler called runtime.Goexit; report lost", "error", errCallbackExited)
+			// The report in hand is lost, as after a panic, and delivery
+			// goes on.
 			go c.deliverReports()
+			c.rlog().Error("mms: InformationReportHandler called runtime.Goexit; report lost", "error", errCallbackExited)
 			return
 		}
 		close(q.done)
@@ -332,13 +389,14 @@ func (c *Client) deliverReports() {
 			break
 		}
 		if c.isClosed() {
-			q.discarded.Add(1)
+			q.discardedAtShutdown(1)
 			continue
 		}
 		if c.deliverReport(&c.deliveryApp, indication) {
 			q.delivered.Add(1)
 		} else {
-			// No handler: the report is not counted as delivered.
+			// No interceptor or handler took it: not counted as
+			// delivered.
 			q.discarded.Add(1)
 		}
 	}

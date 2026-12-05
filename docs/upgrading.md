@@ -6,6 +6,44 @@ page has the changes that can stop a working installation, and what to do about 
 The library stays on v1. Changes that contain what one peer or one callback can hold
 are in minor releases, and have no option to restore the behaviour before.
 
+## To v1.19.0
+
+No application code runs on the client's reader in any configuration, and no
+shutdown waits for application code past a bound of the library's own
+(otfabric/engineering ADR-0021). No option restores the behaviour before.
+
+| Change | Who notices | What to do |
+|---|---|---|
+| `SetInformationReportInterceptor` is deprecated. The interceptor runs on the report delivery goroutine, right before the handler, and no longer runs before the response read after its report | Applications that used it to see a report before the response it precedes, such as the IEC 61850 LastApplError before the negative response to a control write (IEC 61850-8-1:2011 20.6.5, 20.7.5, 20.8.5, 20.10.2.4) | Open a `Client.WatchReports` watch on the report's variable before the request and receive from it after the request returned (example below). Move the rest of the interceptor's work into the handler |
+| `ReportWait` holds a response for at most `ReportQueue.WaitTimeout` in all, however many reports precede it; before, each report could cost a `WaitTimeout` | Applications that chose `ReportWait` so that a handler a little faster than `WaitTimeout` loses nothing | Handle `LostBefore` as for the other policies, or raise `WaitTimeout` |
+| `Close` and `Abort` wait for the client's goroutines within their context and at most `DialOptions.DrainTimeout` (5 s by default), also with `context.Background()`. They take the queued reports out at once (`ReportStats.Discarded`), `Abort` discards the optional observations at once, and past the bound what is queued is discarded and running application code abandoned. Their records no longer call the `slog.Handler` on their goroutine | Applications that expected `Close(context.Background())` to wait for a slow `ConnectionClosed` observer or a slow log handler | Read `Client.CloseStats()` to see what was discarded or abandoned; raise `DrainTimeout` where a callback legitimately needs longer. There is no unbounded value |
+| `Close` waits for the Conclude-Response at most `DialOptions.ConcludeTimeout` (5 s by default), and then closes the transport and returns an error matching `context.DeadlineExceeded` | Applications whose servers answer the Conclude after more than 5 s | Raise `ConcludeTimeout` |
+| `Server.Shutdown` waits for requests in progress, listeners and `Serve` at most `ServerOptions.DrainTimeout` (5 s by default), also with `context.Background()`, and then returns `context.DeadlineExceeded`. Called from a handler with a context other than its own, it no longer waits for itself until that context ends | Servers whose requests legitimately take longer than 5 s to finish during `Shutdown` | Raise `ServerOptions.DrainTimeout` |
+| The server's records of the accept loop, the join of `ListenAndServe` and `Shutdown` reach the `slog.Handler` on a goroutine of the server, after the event; ones that do not fit are counted in `Server.DroppedLogRecords` | Tests that read a log right after `Shutdown` returned | Wait for the record itself |
+| `FlushObservations` is a completion barrier that takes no place in the queue | Nobody, unless a program relied on a flush taking a place in a full queue | Nothing |
+
+Correlating a control's LastApplError with its write:
+
+```go
+lastApplError := mms.ObjectName{Scope: mms.ObjectScopeVMD, ItemID: "LastApplError"}
+w, err := c.WatchReports(mms.ReportWatchOptions{Variables: []mms.ObjectName{lastApplError}})
+if err != nil {
+	return err
+}
+defer w.Close()
+_, werr := c.Write(ctx, req)
+if werr != nil {
+	select {
+	case ind := <-w.Reports(): // read before the response: already here
+		cause = decodeLastApplError(ind)
+	default: // the server sent none
+	}
+}
+```
+
+The CommandTermination of an operate arrives after the response: open a watch on the
+control's `Oper` variable before the operate and receive from it with a context.
+
 ## To v1.18.0
 
 The isolation of v1.17.0 is now the default, and no option, value or zero value
@@ -14,7 +52,7 @@ that lets one callback hold a shared goroutine).
 
 | Change | Who notices | What to do |
 |---|---|---|
-| The `InformationReportHandler` always runs on the report delivery goroutine. `ReportQueue.Length` zero or negative means 1024; there is no inline delivery on the reader any more | A handler that relied on running before the response read after its report. A handler that blocks no longer holds responses, `Close` or `Done` | Where a report must be seen before the response that follows it, use `SetInformationReportInterceptor`, which still runs on the reader. `Close` called from the handler now completes |
+| The `InformationReportHandler` always runs on the report delivery goroutine. `ReportQueue.Length` zero or negative means 1024; there is no inline delivery on the reader any more | A handler that relied on running before the response read after its report. A handler that blocks no longer holds responses, `Close` or `Done` | Where a report must be seen before the response that follows it, use `Client.WatchReports` (since v1.19.0; in v1.18.0 `SetInformationReportInterceptor`, which then still ran on the reader). `Close` called from the handler now completes |
 | A full report queue loses reports, and says so: `InformationReportIndication.LostBefore` on the next delivered report, `Client.ReportStats().Lost`, one `ReportDropObserver` event per report, a Warn record per overflow episode | Applications that receive reports faster than their handler returns | Check `LostBefore` and resynchronise (see the example below). Size `ReportQueue.Length` to the largest burst; LIMITS.md has the sizing |
 | `ReportWait` waits at most `ReportQueue.WaitTimeout` (1 s by default) for room, and after a wait that expired does not wait again until the handler has taken a report; then it loses the report as `ReportDropNewest` does. Before, it waited without a bound | Applications that chose `ReportWait` so that no report is ever lost | Handle `LostBefore` as for the other policies |
 | With a `RawHook`, `Metrics` or `Logger`, the observation queue is always on (`ObservationQueue.Length` zero or negative means 1024). The `RawHook`, the ConnectionClosed observation, the `ReportDropObserver` and the reader's log records are delivered on one goroutine of the client, in order, after the event; a full queue drops, counted | Capture tools that attribute a PDU to the operation that was running when the `RawHook` was called, or that read their capture right after a request returned. Applications that expect `ConnectionClosed` before `Close` returns | Call `Client.FlushObservations(ctx)` before reading what the hooks recorded. Wait for the ConnectionClosed observation itself, not for `Close` |

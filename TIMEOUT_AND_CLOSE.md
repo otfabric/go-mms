@@ -8,13 +8,12 @@ This document describes how go-mms handles context cancellation, timeouts, and c
 
 `Close(ctx)` performs an orderly shutdown:
 
-1. Marks client as closed (idempotent — second call returns nil)
+1. Marks client as closed (idempotent — second call returns nil), and takes the InformationReports queued for the handler out at once (counted in `ReportStats.Discarded` and `CloseStats.DiscardedReports`)
 2. Cancels all pending requests via `tracker.CancelAll(ErrClosed)`
-3. Sends a ConcludeRequest and waits for ConcludeResponse (or `ctx` done). The send is bounded by `ctx`: when `ctx` is done the transport is closed, which fails a request write stuck behind a peer that stopped reading and releases the write lock
+3. Sends a ConcludeRequest and waits for ConcludeResponse, within `ctx` and at most `DialOptions.ConcludeTimeout` (zero or negative → 5 s; since v1.19.0, before which only `ctx` bounded it). When the bound ends the transport is closed, which also fails a request write stuck behind a peer that stopped reading and releases the write lock; `Close` then returns an error matching `context.DeadlineExceeded` (or `ctx`'s error)
 4. Releases the association (ISO 9506-2 Annex A.1.2.1): sends a Session FINISH carrying an ACSE RLRQ and waits for the DISCONNECT carrying the RLRE, bounded by `ctx` and `DialOptions.ReleaseTimeout` (zero → 2 s; negative skips the release, the behaviour before v1.8.0). A server that closes the transport, aborts, or does not answer in time still yields a successful `Close`; any other answer is aborted. The transport is closed when the release timeout expires, so a stalled peer cannot hold `Close`
-5. Cancels the reader loop
-6. Waits for the reader loop to exit, within `ctx` (see below)
-7. Closes the transport
+5. Cancels the reader loop and closes the transport
+6. Drains, within `ctx` and at most `DialOptions.DrainTimeout` (zero or negative → 5 s): waits for the reader to end and for the report and observation delivery goroutines to deliver what they hold (see below)
 
 If `ctx` ends during conclude or release, the shutdown still completes — the exchange is abandoned, the transport is closed, and `Close` returns an error matching the context error.
 
@@ -24,11 +23,10 @@ A Conclude-ErrorPDU makes `Close` abort the association (ISO 9506-2 §24.3: a fa
 
 `Abort(ctx)` performs an immediate shutdown:
 
-1. Marks client as closed
+1. Marks client as closed and discards the queued InformationReports, as `Close` does
 2. Sends a user abort (best-effort, bounded by `ctx`: when `ctx` is done the transport is closed, which fails a stuck send): Session ABORT carrying an ARU-PPDU with an ACSE ABRT, source acse-service-user (ISO 8823-1, ISO 8650-1)
 3. Cancels all pending requests via `CancelAll(ErrClosed)`
-4. Cancels the reader loop and waits for exit, within `ctx` (see below)
-5. Closes the transport
+4. Cancels the reader loop, closes the transport, discards the optional observations at once (everything but the `ConnectionClosed` observation and its own record) and drains the rest within the same bounds as `Close`
 
 No ConcludeRequest/ConcludeResponse handshake occurs.
 
@@ -40,15 +38,14 @@ Both `Close` and `Abort` are safe to call multiple times, including concurrently
 
 `Client.Done()` returns a channel closed when the association has ended: after `Close` or `Abort`, when the peer concludes, releases or aborts, or when the connection is lost or fails to decode. `Client.Err()` returns nil while the association is up and afterwards the reason it ended (always matching `ErrClosed`). Pending and later requests fail with an error matching `ErrClosed`. When the reader stops on its own (connection lost, undecodable or oversized PDU, peer release, or a Conclude-Response or Conclude-ErrorPDU that no `Close` asked for, which also matches `ErrProtocol`) it also closes the transport, so a write stalled on the dead connection fails and `Close` does not wait for its context. A request is not written once the reader has stopped, nor once `Close` or `Abort` has started: no request follows the Conclude-Request (ISO 9506-2 clause 8.4).
 
-`Close` and `Abort` wait for the reader goroutine to stop, within their `ctx`. The reader runs application code: the `InformationReport` handler (without a queue) and interceptor, the receive-side `RawHook`, the `Metrics` methods (`ObserveConnection` with `ConnectionClosed`, `ReportDropObserver`) and the `slog.Handler` of `DialOptions.Logger`. The wait follows three rules (policy 1.8, lifecycle "abandoned callbacks"):
+Since v1.19.0 `Close` and `Abort` never wait for application code past a bound of their own and run none on their goroutine (`TestReviewQ3_CloseBoundedWithoutDeadline`, `TestReviewR2_EndLogDoesNotHoldCloseAbortShutdown`, `TestReviewR3_CustomTransportBoundedByClose`). The reader runs no application code at all: the `InformationReport` handler and the deprecated interceptor run on the report delivery goroutine; the `RawHook`, the `Metrics` observations and the records of `DialOptions.Logger` (the reader's, those of `Close` and `Abort`, and those of the client's timers) on the observation delivery goroutine. The drain follows these rules (policy 1.8, lifecycle "abandoned callbacks"):
 
-- Application code that the reader was already running when `Close` or `Abort` was called is never waited for: it may be the caller, directly or through a goroutine it waits for. It is abandoned and stays accounted until it returns; the log line `mms: closed` or `mms: aborted` then carries `abandoned_callback`.
-- Application code that starts after the call (the `ConnectionClosed` observation, a log record) is waited for within `ctx`.
-- When `ctx` is done the transport is closed. The reader is still waited for while it only ends (library work); the wait stops as soon as it runs application code, or a call into the application's `slog.Handler` is in flight. So `Done` is closed when `Close` returns unless a callback holds the reader.
+- The bound is the earlier of `ctx` and `DialOptions.DrainTimeout` (5 s by default), so `Close(context.Background())` is bounded too. The transport is closed first, which ends a reader in a `Transport.Receive` that honours `Close`; the transport's `Close` runs on a goroutine of its own and is waited for only within the bound, so with `ctx` already done the transport is closed right after `Close` or `Abort` returned (`TestClose_ExpiredContextClosesTransport`), and one that does not return is abandoned and accounted.
+- Application code that a delivery goroutine was already running when `Close` or `Abort` was called is never waited for: it may be the caller, directly or through a goroutine it waits for. It is abandoned at once and accounted until it returns.
+- What is queued is delivered within the bound: the `ConnectionClosed` observation and the record `mms: closed` or `mms: aborted` (which carries `abandoned_callback` when something was abandoned) included. When the bound ends, what is still queued, and what is queued later, is discarded at once and its payload released; the callback still running, a reader still in `Transport.Receive` and a `Transport.Close` still running are abandoned.
+- `Client.CloseStats` accounts both: `DiscardedObservations`, `DiscardedReports`, `Abandoned` and `Running` (the abandoned goroutines that still run). `Done` is closed when the reader has ended, which may be after `Close` returned when it abandoned the reader.
 
-Since v1.18.0 the only application code on the reader is the `InformationReportInterceptor`: called from it, `Abort` returns at once and `Close` when its `ctx` is done (it cannot read the Conclude-Response). With a `ctx` that has no deadline, `Close` waits for a callback that started after it for as long as it runs: give `Close` a deadline to bound it.
-
-`Close` and `Abort` also wait, bounded by their `ctx`, for the report delivery goroutine and the observation goroutine, after they have joined the reader. A callback that runs when they are called (from it or from another goroutine) is not waited for; its goroutine stops after the callback returns. So the `InformationReport` handler may call `Close`, which completes the Conclude and the release at once (before v1.18.0 the default handler ran on the reader, and `Close` from it ended only at its `ctx`). Once `Close` or `Abort` has started no further report is delivered: the delivery goroutine takes the queued reports out without delivering them (counted in `ReportStats.Discarded`), so a reader that waits for room (`ReportWait`) goes on and `Close` reads the Conclude-Response; `Abort` stops the reader at once. When the peer ends the association, the reports already queued are delivered.
+The `InformationReport` handler may call `Close`, which completes the Conclude and the release at once. Once `Close` or `Abort` has started no further report is delivered: the reports queued then and later are discarded at once (counted in `ReportStats.Discarded`), so a reader that waits for room (`ReportWait`) goes on and `Close` reads the Conclude-Response. When the peer ends the association, the reports already queued are delivered.
 
 Reconnecting is left to the caller; `mms.Retry` with a `RetryPolicy` (or `iso.WithRetry` on `iso.Dial`) provides backoff with jitter. See the `Retry` doc comment for a reconnect loop.
 
@@ -149,11 +146,13 @@ After `Shutdown` it returns `ErrServerClosed` once `Shutdown` has ended its conn
 
 `Shutdown(ctx)`:
 
-1. Marks the server shut down and closes the listeners of every running `ListenAndServe`, which return `ErrServerClosed`. Each listener is closed on its own goroutine: a `TransportListener`'s `Close` can wait for application code (`iso.Listener.Close` no longer does since v1.16.0). `Shutdown` waits for those closes only within `ctx`; a close it stops waiting for is counted, and logged (`mms: shutdown stopped waiting for a listener to close`)
+Every wait of `Shutdown` is bounded by the earlier of `ctx` and `ServerOptions.DrainTimeout` (zero or negative → 5 s; since v1.19.0, before which only `ctx` bounded it): no context, also one without a deadline, makes it wait longer. Its records (`mms: server shut down`, and those of the accept loop and the join of `ListenAndServe`) are handed to the `slog.Handler` on a goroutine of their own, so a handler that blocks holds none of them; a record the queue (256) cannot take, or whose handler panics, is counted in `Server.DroppedLogRecords`.
+
+1. Marks the server shut down and closes the listeners of every running `ListenAndServe`, which return `ErrServerClosed`. Each listener is closed on its own goroutine: a `TransportListener`'s `Close` can wait for application code (`iso.Listener.Close` no longer does since v1.16.0). `Shutdown` waits for those closes only within the bound; a close it stops waiting for is counted, and logged (`mms: shutdown stopped waiting for a listener to close`)
 2. Ends every connection that is not associated yet (its transport is closed; its `Serve` returns an error matching `ErrServerClosed`), whatever `AssociationTimeout` is
 3. For each association, waits for the request it is handling (if any) to finish, then aborts it (ACSE ABRT and transport close, 1 s bound). MMS has no server-initiated orderly release, so idle associations are aborted right away
-4. Returns when every `Serve` has returned. Called from a handler, `Variable`, provider or `Authorizer` with the context it was given (or one derived from it), `Shutdown` does not wait for that request or its association's `Serve`: it waits for the other associations, then aborts the caller's association, whose request gets no response, and returns (since v1.17.0). Called from a handler with another context, it waits for its own request until that context ends
-5. If `ctx` ends first, remaining associations are aborted immediately and `Shutdown` returns `ctx.Err()` without waiting further. The context of a request still running then ends, with cause `ErrServerClosed`, and the server calls no further `Variable`, provider or `Authorizer` for it: a multi-variable Write or Read stops before the next variable. The request's goroutine returns when the application code returns; its association keeps its `MaxAssociations` slot until then
+4. Returns when every `Serve` has returned. Called from a handler, `Variable`, provider or `Authorizer` with the context it was given (or one derived from it), `Shutdown` does not wait for that request or its association's `Serve`: it waits for the other associations, then aborts the caller's association, whose request gets no response, and returns (since v1.17.0). Called from a handler with another context, it waits for its own request until the bound ends, then aborts that association as below (`TestReviewMMS8_ShutdownFromCallbackWithoutItsContext`; before v1.19.0 it waited until that context ended)
+5. If the bound ends first, remaining associations are aborted immediately and `Shutdown` returns `ctx.Err()`, or `context.DeadlineExceeded` when `DrainTimeout` ended it, without waiting further. Each request still running is counted in `Server.Abandoned`. The context of a request still running then ends, with cause `ErrServerClosed`, and the server calls no further `Variable`, provider or `Authorizer` for it: a multi-variable Write or Read stops before the next variable. The request's goroutine returns when the application code returns; its association keeps its `MaxAssociations` slot until then
 
 `ServerConn.Abort` does the same for one association: from the call on, no further application code is called for its request in progress, and the request's context ends with cause `ErrServerConnClosed` once the association is closed.
 
@@ -172,6 +171,12 @@ After `Shutdown`, `Serve` and `ListenAndServe` return `ErrServerClosed`. `Shutdo
 | Abort during in-flight request | `TestAbortDuringInFlightRequest` | The request fails with `ErrClosed`; `Abort` returns nil; `Serve` returns |
 | Double Close (concurrent) | `TestDoubleCloseConcurrent` | Both return nil; `Done` closed; no goroutine left (goleak) |
 | Close with timeout | `TestCloseWithTimeout` | Returns `context.DeadlineExceeded` at the deadline; `Done` closed; a second `Close` returns nil |
+| Close without a deadline | `TestClose_DrainTimeoutBoundsBackgroundContext`, `TestReviewQ3_CloseBoundedWithoutDeadline` | Returns after `DrainTimeout` (5 s by default) with a held `ConnectionClosed` observer; the observer is abandoned and accounted in `CloseStats` |
+| Graceful drain | `TestClose_GracefulDrain` | Everything queued, the `ConnectionClosed` observation and the `mms: closed` record included, is delivered before `Close` returns; `CloseStats` is zero |
+| Close and Abort discard what is queued (R4) | `TestClose_DiscardsQueuedObservationsAtOnce`, `TestClose_DiscardsQueuedReportsAtOnce`, `TestAbort_AccountsDiscardedAndAbandoned`, `TestReviewR4_CloseAccountsAndReclaimsQueuedObservations` | Taken out at once, counted, payload released |
+| Conclude not answered | `TestClose_UnansweredConcludeBoundedWithoutDeadline`, `TestClose_ConcludeTimeout` | `Close(context.Background())` returns after `ConcludeTimeout` with an error matching `context.DeadlineExceeded`; the association has ended |
+| Log handler blocks at the record of `Close`, `Abort` or `Shutdown` (R2) | `TestCloseAbort_LogHandlerHeldAtTheirRecord`, `TestReviewR2_EndLogDoesNotHoldCloseAbortShutdown` | Each returns within its bound; the record is delivered on another goroutine |
+| Reader held in a custom `Transport` (R3) | `TestClose_ReaderHeldInTransport_ReturnsAtContext`, `TestClose_TransportCloseHeld`, `TestReviewR3_CustomTransportBoundedByClose` | `Close` and `Abort` return at their bound; the reader or the `Transport.Close` is abandoned and accounted |
 | Association-scoped objects | `TestAssociationScopeIsolation` | A list defined by one association is not listed or readable by another |
 | Close already closed | `TestCloseAlreadyClosed` | Returns nil |
 | Close with a request queued behind a write | `TestCloseWritesNoQueuedRequest`, `TestCloseWhileConcurrentRequests` | The queued request is not written; every request fails with `ErrClosed`; the release completes |
@@ -194,6 +199,7 @@ After `Shutdown`, `Serve` and `ListenAndServe` return `ErrServerClosed`. `Shutdo
 | Dial with retry | `TestDial_WithRetry`, `TestDial_RetriesDialFailure` | Retries until the peer is up; permanent errors not retried |
 | Silent peer during association | `TestServer_AssociationTimeout`, `TestServer_AssociationTimeout_Loopback` | Disconnected after `AssociationTimeout` |
 | Silent peer during COTP handshake | `TestListener_SlowHandshake`, `TestListener_HandshakeTimeoutLogged` | Other peers accepted; slow peer closed after the handshake timeout |
+| `Shutdown` without a deadline | `TestServer_Shutdown_DrainTimeout` (`e2e`), `TestReviewMMS8_ShutdownFromCallbackWithoutItsContext` | Returns after `DrainTimeout` with `context.DeadlineExceeded`; the request is counted in `Abandoned` |
 | Graceful shutdown | `TestServer_Shutdown`, `TestServer_Shutdown_InFlight`, `TestServer_Shutdown_StopsListenAndServe`, `TestServer_Shutdown` (interop) | In-flight request completes; `ListenAndServe` returns `ErrServerClosed`; no association left |
 | Shutdown while a connection is associating | `TestShutdownWaitsForAssociatingServe` | `Shutdown` returns after that `Serve` returned `ErrServerClosed`, for every `AssociationTimeout` |
 | Shutdown twice | `TestShutdownTwice` | Both return nil; `Serve` and `ListenAndServe` afterwards return `ErrServerClosed` |

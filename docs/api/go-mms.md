@@ -973,13 +973,12 @@ type Client struct {
 	// why the reader loop exited; guarded by mu
 	// receives the Conclude outcome (nil: Conclude-Response)
 
-	// readerApp and deliveryApp account the application code that the
-	// reader and the report delivery goroutine run: Close and Abort do not
-	// wait for an operation that was running when they started.
+	// deliveryApp accounts the application code that the report delivery
+	// goroutine runs: Close and Abort do not wait for an operation that
+	// was running when they started. The reader runs no application code.
 
-	// logs counts the calls into DialOptions.Logger in flight; appStarted
-	// wakes a Close or Abort that waits for the reader when the reader
-	// starts application code or any goroutine starts logging.
+	// watches are the open ReportWatch values; the reader matches each
+	// report against them without running application code.
 
 	// reports is the report queue (DialOptions.ReportQueue): the reader
 	// puts and closes it, deliverReports drains it and closes its done
@@ -990,6 +989,17 @@ type Client struct {
 	// or Logger). rlogger is the logger of the reader: the client's
 	// logger, or with an observation queue and a Logger one that queues
 	// its records. anomalies counts the PDUs the reader could not use.
+
+	// closeLogger logs the records of Close and Abort through the
+	// observation queue, in the place they hold there (nil without a
+	// Logger).
+
+	// closeConn closes the transport once for Close and Abort, on a
+	// goroutine of its own, so that they wait for a Transport's Close
+	// only within their bounds. connClosed is closed when it returned.
+
+	// shutdown accounts what Close and Abort did not deliver or did not
+	// wait for (CloseStats).
 
 	// releaseHeld is set while Close holds a place in the observation
 	// queue for the observations of its release (holdRelease).
@@ -1030,7 +1040,7 @@ Abort performs a hard, immediate association abort without the graceful Conclude
 
 After Abort returns, the Client is closed and all pending requests are cancelled with ErrClosed.
 
-The ABRT PDU is sent best-effort and bounded by ctx; the transport is closed even when the send fails or ctx expires. Abort may be called from an [InformationReportHandler](#type-informationreporthandler), the [DialOptions.RawHook](#func-dialoptions-rawhook) or a [Metrics](#type-metrics) method: as [Client.Close](#func-client-close), it does not wait for application code that was running when it was called, and waits for the reader and the delivery goroutine only within ctx.
+The ABRT PDU is sent best-effort and bounded by ctx; the transport is closed even when the send fails or ctx expires. Abort discards the optional observations still queued (RawHook copies, log records, report drop events), counted in [ObservationStats.Dropped](#func-observationstats-dropped) and [CloseStats](#type-closestats), and the InformationReports queued for the handler (counted in [ReportStats.Discarded](#func-reportstats-discarded)); it still delivers the ConnectionClosed observation and its own record. It waits for the client's goroutines as [Client.Close](#func-client-close) does: within ctx and [DialOptions.DrainTimeout](#func-dialoptions-draintimeout), never for application code that was running when it was called. Abort may be called from an [InformationReportHandler](#type-informationreporthandler), the [DialOptions.RawHook](#func-dialoptions-rawhook) or a [Metrics](#type-metrics) method.
 
 #### func (Client) Close
 
@@ -1043,20 +1053,28 @@ Close performs an orderly shutdown of the MMS connection (Conclude and A-RELEASE
 Shutdown sequence:
 
  1. Marks the client as closed — all new service calls return ErrClosed.
- 2. Cancels all pending confirmed requests with ErrClosed.
- 3. Sends a ConcludeRequest and waits for the ConcludeResponse.
+ 2. Cancels all pending confirmed requests with ErrClosed, and discards the InformationReports queued for the handler (counted in [ReportStats.Discarded](#func-reportstats-discarded)).
+ 3. Sends a ConcludeRequest and waits for the ConcludeResponse, within ctx and at most [DialOptions.ConcludeTimeout](#func-dialoptions-concludetimeout) (5s by default). A server that does not answer in time makes Close close the transport and return an error matching [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded).
  4. Sends the A-RELEASE (Session FINISH + ACSE RLRQ) and waits up to [DialOptions.ReleaseTimeout](#func-dialoptions-releasetimeout) for the DISCONNECT + RLRE. A server that closes the transport or does not answer still ends the association without an error.
- 5. Stops the background reader loop and closes the transport.
+ 5. Stops the background reader loop, drains the observation queue and closes the transport, bounded as described below.
 
 A Conclude-ErrorPDU makes Close abort the association (ISO 9506-2 24.3) and return an error carrying the \*[ServiceError](#type-serviceerror) (class conclude).
 
-This is NOT a graceful drain: pending requests are aborted immediately and their callers receive ErrClosed. Confirmed responses that arrive during the shutdown window (after CancelAll but before the reader exits) are discarded as unknown invoke IDs.
+Pending requests are aborted immediately and their callers receive ErrClosed. Confirmed responses that arrive during the shutdown window (after CancelAll but before the reader exits) are discarded as unknown invoke IDs.
 
-Close is idempotent: the first call performs the conclude handshake; subsequent calls return nil. When ctx is done the transport is closed and Close stops waiting for the reader and the report delivery goroutine.
+Once the association has ended, Close attempts a bounded, graceful drain: it waits for the reader to end and for the observation queue to deliver what it holds (the ConnectionClosed observation included), at most until ctx ends and at most [DialOptions.DrainTimeout](#func-dialoptions-draintimeout) (5s by default) after the association ended. It never waits past either bound: what is then still queued is discarded and counted, and a goroutine of the client still running (an application callback, or the reader in a [Transport](#type-transport)'s Receive that has not returned) is abandoned, accounted until it returns. [Client.CloseStats](#func-client-closestats) reports both. The transport's Close is called on every path, on a goroutine of its own that Close waits for within the same bounds: when they have ended (ctx done before), the transport is closed right after Close returned, and a Transport.Close that does not return is abandoned and accounted. [Client.Done](#func-client-done) is closed when the reader has ended, which may be after Close returned when it stopped waiting for the reader.
 
-Close does not wait for application code that the reader or the delivery goroutine was already running when Close was called (a report handler or interceptor, the receive-side [DialOptions.RawHook](#func-dialoptions-rawhook), a [Metrics](#type-metrics) method): that callback may be the one calling Close, directly or through a goroutine it waits for. Such a callback is abandoned: its goroutine ends when it returns, and nothing it returns changes the closed association. Callbacks that start after Close was called, such as the ConnectionClosed observation, are waited for within ctx.
+Close does not wait for application code that the delivery goroutines were already running when Close was called (a report handler or interceptor, the [DialOptions.RawHook](#func-dialoptions-rawhook), a [Metrics](#type-metrics) method, a log handler): that callback may be the one calling Close, directly or through a goroutine it waits for. Such a callback is abandoned: its goroutine ends when it returns, what is queued behind it is discarded, and nothing it returns changes the closed association. The records that Close logs go through the observation queue: Close never calls the application's slog.Handler on its own goroutine.
 
-Called from an [InformationReportInterceptor](#type-informationreportinterceptor), Close cannot receive the Conclude-Response (the reader runs the interceptor): it returns when ctx is done, with that error, after closing the transport. Use [Client.Abort](#func-client-abort) there.
+Close is idempotent: the first call performs the conclude handshake; subsequent calls return nil. When ctx is done during the Conclude or the release, the transport is closed and Close returns ctx's error.
+
+#### func (Client) CloseStats
+
+```go
+func (c *Client) CloseStats() CloseStats
+```
+
+CloseStats returns the accounting of Close and Abort. It is zero until one of them is called.
 
 #### func (Client) DefineNamedVariableList
 
@@ -1188,9 +1206,9 @@ FileRename renames a file on the remote MMS server.
 func (c *Client) FlushObservations(ctx context.Context) error
 ```
 
-FlushObservations waits until every observation queued before the call has been delivered or dropped, or until ctx ends, and then returns ctx's error. Without an observation queue (no RawHook, Metrics or Logger) it returns nil at once. Use it where an observation must be seen before the program goes on, for example to attribute the RawHook observations of a request to it: call it after the request returned.
+FlushObservations is a completion barrier: it waits until every observation queued before the call has been delivered or dropped, or until ctx ends, and then returns ctx's error. It does not make delivery lossless: an observation dropped by a full queue, or discarded by [Client.Close](#func-client-close) or [Client.Abort](#func-client-abort), counts as done (see [ObservationStats.Dropped](#func-observationstats-dropped)). Without an observation queue (no RawHook, Metrics or Logger) it returns nil at once. Use it where an observation must be seen before the program goes on, for example to attribute the RawHook observations of a request to it: call it after the request returned.
 
-It does not deliver anything itself. Called from an observation callback, or from a goroutine such a callback waits for, it waits for that callback and so returns only when ctx ends: give it a context with a deadline there.
+It does not deliver anything itself, and it takes no place in the queue: a call whose ctx ends leaves nothing behind. Called from an observation callback, or from a goroutine such a callback waits for, it waits for that callback and so returns only when ctx ends: give it a context with a deadline there.
 
 #### func (Client) GetNameList
 
@@ -1374,11 +1392,13 @@ ReportStats returns the counts of the report queue. It does not depend on the ha
 func (c *Client) SetInformationReportInterceptor(interceptor InformationReportInterceptor)
 ```
 
-SetInformationReportInterceptor registers an interceptor that sees every InformationReport first, on the reader goroutine, before the report queue of [DialOptions.ReportQueue](#func-dialoptions-reportqueue) and before the [InformationReportHandler](#type-informationreporthandler). A report it consumes (returns true) does not reach the handler; any other report goes on as usual. A response read after a report is delivered only after the interceptor has returned for that report, and the report queue never loses a report the interceptor consumed.
+SetInformationReportInterceptor registers an interceptor that sees every queued InformationReport first, before the [InformationReportHandler](#type-informationreporthandler). A report it consumes (returns true) does not reach the handler; any other report goes on as usual.
 
-Use it for reports whose order against confirmed responses matters, such as the IEC 61850 LastApplError, which a server sends before the negative response to a control write (IEC 61850-8-1 20.11).
+Since v1.19.0 the interceptor runs on the report delivery goroutine, like the handler: it is application code, and the client runs no application code on its reader. It is therefore no longer ordered against confirmed responses (a response read after a report may reach its caller before the interceptor sees the report), and a report it would consume can be lost by a full report queue, announced in [InformationReportIndication.LostBefore](#func-informationreportindication-lostbefore) and counted in [ReportStats.Lost](#func-reportstats-lost), as any queued report. Before v1.19.0 it ran on the reader, and an interceptor that blocked held every response of the association. Reports matched by a [ReportWatch](#type-reportwatch) never reach it.
 
-The interceptor must return quickly and must not call a confirmed service of the same Client: no response is read while it runs, in every configuration (the order it gives cannot be kept otherwise). It may call [Client.Abort](#func-client-abort); Close and Abort do not wait for an interceptor that was running when they were called. One that does not return normally is logged at Error level with its stack and the report goes on to the handler. Subsequent calls replace the previous interceptor; nil removes it.
+One that does not return normally is logged at Error level with its stack and consumes nothing. It may call any method of the client; Close and Abort do not wait for an interceptor that was running when they were called. Subsequent calls replace the previous interceptor; nil removes it.
+
+Deprecated: an interceptor no longer gives the order it gave before v1.19.0. For reports whose order against a confirmed response matters, such as the IEC 61850 LastApplError that a server sends before the negative response to a control write (IEC 61850-8-1:2011 20.8.5), use [Client.WatchReports](#func-client-watchreports), which correlates them on the reader without running application code. For the other reports use [Client.OnInformationReport](#func-client-oninformationreport).
 
 #### func (Client) Status
 
@@ -1395,6 +1415,20 @@ func (c *Client) StatusWithOptions(ctx context.Context, req ClientStatusRequest)
 ```
 
 StatusWithOptions sends an MMS Status request with the given options.
+
+#### func (Client) WatchReports
+
+```go
+func (c *Client) WatchReports(opts ReportWatchOptions) (*ReportWatch, error)
+```
+
+WatchReports opens a watch on the InformationReports that name one of opts.Variables. It is the protocol correlation of reports with confirmed services, and it runs no application code on the client's reader:
+
+  - The reader matches each report it reads against the open watches by comparing names, and puts a matching report in every matching watch before it reads the next PDU. A matching report is consumed: it does not reach the report queue, the [InformationReportInterceptor](#type-informationreportinterceptor) or the [InformationReportHandler](#type-informationreporthandler).
+  - So a report that the server sends before the response to a confirmed request is in a watch opened before the request was sent by the time that request returns. IEC 61850-8-1:2011 20.6.5, 20.7.5, 20.8.5 and 20.10.2.4 make the server send the InformationReport of the LastApplError before the negative Write response of the control service it explains: open a watch on the VMD-specific variable LastApplError before the Write, and receive from it after the Write returned. Reports read after the response (a CommandTermination, 20.9.2) arrive in the watch later; receive them with a context.
+  - Requests and reports of other services go on while nobody receives from a watch: the reader never waits for a watch. A full watch loses the report that arrives, counted in [ReportWatch.Dropped](#func-reportwatch-dropped).
+
+The indications in a watch are shared with the other watches that matched them: treat them as read-only. Close the watch when it is no longer needed. When the association ends, every watch's channel is closed after the reports already in it; WatchReports then fails with an error matching ErrClosed. An invalid option fails with an error matching ErrInvalidArgument.
 
 #### func (Client) Write
 
@@ -1454,6 +1488,37 @@ type ClientStatusRequest struct {
 ```
 
 ClientStatusRequest configures the MMS Status request. The zero value requests non-extended derivation (the common default).
+
+### type CloseStats
+
+```go
+type CloseStats struct {
+	// DiscardedObservations is the number of observations that Close or
+	// Abort discarded without delivering them: those Abort discards as
+	// optional, and those still queued, or queued later, when Close or
+	// Abort stopped waiting for the observation queue. They are also
+	// counted in [ObservationStats.Dropped].
+	DiscardedObservations uint64
+
+	// DiscardedReports is the number of InformationReports not delivered
+	// because Close or Abort had started: those queued then, and those
+	// received later. They are also counted in [ReportStats.Discarded].
+	DiscardedReports uint64
+
+	// Abandoned is the number of goroutines of the client that Close or
+	// Abort stopped waiting for while they still ran: an application
+	// callback on a delivery goroutine, the reader in a [Transport]'s
+	// Receive that had not returned, or a Transport's Close that had not
+	// returned.
+	Abandoned uint64
+
+	// Running is the number of the abandoned goroutines that still run
+	// now; it goes down as each one returns.
+	Running int
+}
+```
+
+CloseStats accounts what [Client.Close](#func-client-close) and [Client.Abort](#func-client-abort) did not deliver and what they did not wait for. It can be read at any time, also while an abandoned callback still runs.
 
 ### type ConnectionEvent
 
@@ -1686,6 +1751,27 @@ type DialOptions struct {
 	// negative value skips the A-RELEASE: Close only concludes and closes
 	// the transport (the behaviour before v1.8.0).
 	ReleaseTimeout time.Duration
+
+	// ConcludeTimeout bounds how long [Client.Close] waits for the
+	// Conclude-Response (ISO 9506-2 Annex A.1.2), its context permitting:
+	// a server that does not answer within it ends the association
+	// without the release, the transport is closed and Close returns an
+	// error matching [context.DeadlineExceeded]. Zero or a negative value
+	// means 5s; no value makes the wait unbounded. Before v1.19.0 only
+	// Close's context bounded the wait, so Close(context.Background())
+	// waited for a server that never answered.
+	ConcludeTimeout time.Duration
+
+	// DrainTimeout bounds how long [Client.Close] and [Client.Abort] wait,
+	// once the association has ended, for the client's own goroutines: the
+	// reader, the report delivery goroutine, and the observation delivery
+	// goroutine delivering what is queued. Close and Abort also stop at
+	// their context, whichever comes first. Past the bound what is still
+	// queued is discarded and a goroutine that still runs (an application
+	// callback, a Transport call that has not returned) is abandoned; both
+	// are counted in [Client.CloseStats]. Zero or a negative value means
+	// 5s; no value makes the wait unbounded.
+	DrainTimeout time.Duration
 
 	// ReportQueue sizes the queue through which the client delivers
 	// InformationReports to the [InformationReportHandler]: one goroutine
@@ -2061,7 +2147,9 @@ InformationReportIndication is delivered to the client when the server sends an 
 type InformationReportInterceptor func(report *InformationReportIndication) (consumed bool)
 ```
 
-InformationReportInterceptor sees each InformationReport on the reader goroutine before the report queue and the [InformationReportHandler](#type-informationreporthandler); it returns true when it consumed the report. See [Client.SetInformationReportInterceptor](#func-client-setinformationreportinterceptor).
+InformationReportInterceptor sees each queued InformationReport before the [InformationReportHandler](#type-informationreporthandler), on the report delivery goroutine; it returns true when it consumed the report. See [Client.SetInformationReportInterceptor](#func-client-setinformationreportinterceptor).
+
+Deprecated: use [Client.WatchReports](#func-client-watchreports) for reports that must be correlated with confirmed responses, and the handler for the others.
 
 ### type InformationReportRequest
 
@@ -2544,17 +2632,19 @@ type ObservationQueueOptions struct {
 
 ObservationQueueOptions configures [DialOptions.ObservationQueue](#func-dialoptions-observationqueue).
 
-The client never calls observational application code on its reader goroutine or on the goroutine of a request, [Client.Close](#func-client-close) or [Client.Abort](#func-client-abort): the [DialOptions.RawHook](#func-dialoptions-rawhook) in both directions, the [ReportDropObserver](#type-reportdropobserver), the ConnectionClosed observation of [Metrics.ObserveConnection](#func-metrics-observeconnection) and the handler of [DialOptions.Logger](#func-dialoptions-logger) for the records the reader logs are each put, in order, in one bounded queue that one delivery goroutine of the client drains, and the caller goes on at once. The client has the queue and its goroutine when a RawHook, Metrics or Logger is set. Before v1.18.0 the zero value called them synchronously, on the reader: a call that blocked held every response of the association, the Conclude-Response included, and [Client.Done](#func-client-done).
+The client never calls observational application code on its reader goroutine or on the goroutine of a request, [Client.Close](#func-client-close) or [Client.Abort](#func-client-abort): the [DialOptions.RawHook](#func-dialoptions-rawhook) in both directions, the [ReportDropObserver](#type-reportdropobserver), the ConnectionClosed observation of [Metrics.ObserveConnection](#func-metrics-observeconnection) and the handler of [DialOptions.Logger](#func-dialoptions-logger) for the records of the reader, of Close and Abort and of the client's timers are each put, in order, in one bounded queue that one delivery goroutine of the client drains, and the caller goes on at once. The client has the queue and its goroutine when a RawHook, Metrics or Logger is set. Before v1.18.0 the zero value called them synchronously, on the reader: a call that blocked held every response of the association, the Conclude-Response included, and [Client.Done](#func-client-done).
 
-  - The queue holds Length observations (zero or a negative value means 1024; no value turns it off) and at most max(4 MiB, Length × 4 KiB) of RawHook payload copies. One that arrives while it is full is dropped and counted in [ObservationStats.Dropped](#func-observationstats-dropped), which can be read while a callback blocks. The ConnectionClosed observation is never dropped: it has a place of its own.
+  - The queue holds Length observations (zero or a negative value means 1024; no value turns it off) and at most max(4 MiB, Length × 4 KiB) of RawHook payload copies. One that arrives while it is full is dropped and counted in [ObservationStats.Dropped](#func-observationstats-dropped), which can be read while a callback blocks. A full queue never drops the ConnectionClosed observation, which has a place of its own; Close and Abort may discard it (below).
   - Observations are delivered one at a time, in the order they were queued: calls never overlap. Both directions of the RawHook share the queue: a PDU is queued after its write or as soon as it was read, so a response may be delivered before the request it answers when the two cross.
   - The RawHook receives a copy of each payload that it owns. A log record keeps the values it was given; an error or other value with methods is formatted when the record is delivered.
   - The reader logs a record only at LogLevel or above, decided by the client without calling the handler's Enabled; the delivery goroutine then calls Enabled and Handle.
-  - The ConnectionClosed observation is delivered after [Client.Done](#func-client-done) is closed, possibly after Close or Abort returned. It is the last one: the send-side RawHook observation of a PDU whose write started before the reader ended is delivered before it, also when the writer queues it after the reader ended; the RawHook observations of the release that Close makes after the Conclude, once the reader stopped reading (the RLRQ and its RLRE), are dropped and counted in [ObservationStats.Dropped](#func-observationstats-dropped).
-  - A callback that panics is recovered (a panicking log handler is counted as dropped); one that calls runtime.Goexit ends only the delivery goroutine, which the client restarts, and is counted in [ObservationStats.Exited](#func-observationstats-exited).
-  - The callbacks may call any method of the client, Close and Abort included. Close and Abort wait, within their context, for the delivery goroutine to deliver what is queued (the ConnectionClosed observation included) and end. They do not wait for a callback that was running when they were called, since it may be the caller, nor past their context: the callback in hand is then abandoned, accounted until it returns, and the delivery goroutine drops what is still queued (counted in Dropped, the ConnectionClosed observation included) and ends when the callback returns.
+  - The ConnectionClosed observation is delivered after [Client.Done](#func-client-done) is closed, possibly after Close or Abort returned. It is the last observation of the association; only the records of Close and Abort may follow it. The send-side RawHook observation of a PDU whose write started before the reader ended is delivered before it, also when the writer queues it after the reader ended; the RawHook observations of the release that Close makes after the Conclude, once the reader stopped reading (the RLRQ and its RLRE), are delivered before it too.
+  - A callback that panics is recovered (a panicking log handler is counted as dropped); one that calls runtime.Goexit ends only the delivery goroutine, which the client restarts, and is counted in [ObservationStats.Exited](#func-observationstats-exited). The record of that recovery is queued like any other: the goroutine that ends calls no handler.
+  - The callbacks may call any method of the client, Close and Abort included.
 
-The InformationReportInterceptor runs on the reader: it is not an observation (see [Client.SetInformationReportInterceptor](#func-client-setinformationreportinterceptor)). The InformationReportHandler runs on the report delivery goroutine (see [ReportQueueOptions](#type-reportqueueoptions)).
+Close and Abort: Close waits for the delivery goroutine to deliver what is queued (the ConnectionClosed observation and its own record included) and end, within its context and at most [DialOptions.DrainTimeout](#func-dialoptions-draintimeout) (5s by default), whichever ends first. Abort discards at once the optional observations (everything but the ConnectionClosed observation and its own record) and waits for the rest within the same bound. Neither waits for a callback that was running when it was called, since that callback may be the caller. When either stops waiting, what is still queued, and what is queued later, is discarded at once, its payload released, counted in [ObservationStats.Dropped](#func-observationstats-dropped) and [CloseStats.DiscardedObservations](#func-closestats-discardedobservations); a callback still running is abandoned and accounted in [CloseStats](#type-closestats) until it returns, and the delivery goroutine ends when it does.
+
+The InformationReportHandler, and the deprecated InformationReportInterceptor, run on the report delivery goroutine (see [ReportQueueOptions](#type-reportqueueoptions)); reports correlated with a response go to a [ReportWatch](#type-reportwatch) without application code.
 
 ### type ObservationStats
 
@@ -2564,9 +2654,9 @@ type ObservationStats struct {
 	// delivered.
 	Delivered uint64
 	// Dropped is the number of observations not delivered: queued while
-	// the queue was full, after the association ended, or still queued
-	// when Close or Abort stopped waiting; and log records whose handler
-	// panicked.
+	// the queue was full or after the association ended; discarded by
+	// Close or Abort (also counted in [CloseStats.DiscardedObservations]);
+	// and log records whose handler panicked.
 	Dropped uint64
 	// Exited is the number of observation callbacks that called
 	// runtime.Goexit.
@@ -2803,13 +2893,17 @@ const (
 	// ReportDropOldest loses the oldest queued report and queues the one
 	// that arrives. The report queued after the lost one announces it.
 	ReportDropOldest
-	// ReportWait makes the reader wait for room, at most
-	// [ReportQueueOptions.WaitTimeout], and then loses the report that
-	// arrives, as ReportDropNewest. No response is read while the reader
-	// waits. Once a wait has expired the reader does not wait again until
-	// the handler has taken a report out of the queue, so a handler that
-	// blocks holds the responses for at most one WaitTimeout. Before
-	// v1.18.0 the reader waited without a bound.
+	// ReportWait makes the reader wait for room and then lose the report
+	// that arrives, as ReportDropNewest. No response is read while the
+	// reader waits; it waits at most [ReportQueueOptions.WaitTimeout] in
+	// all for the reports that come before a response, so a response is
+	// held for at most one WaitTimeout, however many reports precede it
+	// and whatever the handler's pace. Once a wait has expired the reader
+	// does not wait again until the handler has taken a report out of the
+	// queue. No application code runs on the reader. Before v1.19.0 the
+	// bound applied to each report, so a handler a little faster than
+	// WaitTimeout held a response for the whole burst; before v1.18.0
+	// the reader waited without a bound.
 	ReportWait
 )
 ```
@@ -2837,7 +2931,10 @@ type ReportQueueOptions struct {
 	Full ReportQueueFull
 
 	// WaitTimeout bounds how long the reader waits for room with
-	// [ReportWait]. Zero or a negative value means 1s. Other policies
+	// [ReportWait], in all, between two PDUs other than unconfirmed ones
+	// (responses): however many reports come before a response, the
+	// reader waits for the handler at most WaitTimeout before it reads
+	// the response. Zero or a negative value means 1s. Other policies
 	// ignore it.
 	WaitTimeout time.Duration
 }
@@ -2845,7 +2942,7 @@ type ReportQueueOptions struct {
 
 ReportQueueOptions configures the InformationReport queue of [DialOptions.ReportQueue](#func-dialoptions-reportqueue).
 
-The reader goroutine queues each report and goes on reading; one delivery goroutine calls the handler for the queued reports in the order they arrived, one at a time. A report and a response that arrive close together may then reach the application in the other order (use [Client.SetInformationReportInterceptor](#func-client-setinformationreportinterceptor) where that order matters). When the peer ends the association, the reports already queued are still delivered. Once [Client.Close](#func-client-close) or [Client.Abort](#func-client-abort) has started, no further report is delivered: the delivery goroutine takes the queued reports out without delivering them, counted in [ReportStats.Discarded](#func-reportstats-discarded). Close and Abort wait for the delivery goroutine, bounded by their context, except for a handler that was running when they were called (so that the handler can call them): the delivery goroutine then stops after the handler returns.
+The reader goroutine queues each report and goes on reading; one delivery goroutine calls the interceptor, if any, and the handler for the queued reports in the order they arrived, one at a time. A report and a response that arrive close together may then reach the application in the other order: use [Client.WatchReports](#func-client-watchreports) where that order matters (a report matched by a watch does not enter the queue). When the peer ends the association, the reports already queued are still delivered. Once [Client.Close](#func-client-close) or [Client.Abort](#func-client-abort) has started, no further report is delivered: they take the queued reports out at once, without waiting for a handler in progress, counted in [ReportStats.Discarded](#func-reportstats-discarded) and [CloseStats.DiscardedReports](#func-closestats-discardedreports). Close and Abort wait for the delivery goroutine within their context and [DialOptions.DrainTimeout](#func-dialoptions-draintimeout), except for a handler that was running when they were called (so that the handler can call them): the delivery goroutine then stops after the handler returns, accounted in [CloseStats](#type-closestats) until it does.
 
 #### Saturation {#hdr-Saturation}
 
@@ -2862,7 +2959,8 @@ This local delivery overflow is not the overflow of a server's report buffer (IE
 
 ```go
 type ReportStats struct {
-	// Delivered is the number of reports handed to the handler.
+	// Delivered is the number of reports handed to the application: to the
+	// handler, or consumed by the deprecated interceptor.
 	Delivered uint64
 	// Lost is the number of reports the client received for the handler
 	// and did not deliver because the report queue was full: the local
@@ -2871,8 +2969,10 @@ type ReportStats struct {
 	// a server's report buffer (IEC 61850 BufOvfl), which the server
 	// reports inside its reports.
 	Lost uint64
-	// Discarded is the number of reports still queued when [Client.Close]
-	// or [Client.Abort] started, which are not delivered.
+	// Discarded is the number of reports not delivered because
+	// [Client.Close] or [Client.Abort] had started: those queued then,
+	// which Close and Abort take out at once without waiting for a handler
+	// in progress, and those received later.
 	Discarded uint64
 	// Queued is the number of reports in the queue now.
 	Queued int
@@ -2880,6 +2980,63 @@ type ReportStats struct {
 ```
 
 ReportStats counts what the report queue did with the InformationReports meant for the [InformationReportHandler](#type-informationreporthandler). See [Client.ReportStats](#func-client-reportstats).
+
+### type ReportWatch
+
+```go
+type ReportWatch struct {
+
+	// guards closed and the sends on ch
+
+}
+```
+
+ReportWatch receives, as data, the InformationReports that name one of its variables. See [Client.WatchReports](#func-client-watchreports).
+
+#### func (ReportWatch) Close
+
+```go
+func (w *ReportWatch) Close()
+```
+
+Close closes the watch: the reader no longer matches reports against it and its channel is closed after the reports already in it. Close may be called more than once and from any goroutine.
+
+#### func (ReportWatch) Dropped
+
+```go
+func (w *ReportWatch) Dropped() uint64
+```
+
+Dropped returns the number of matching reports the watch lost because it was full when they arrived.
+
+#### func (ReportWatch) Reports
+
+```go
+func (w *ReportWatch) Reports() <-chan *InformationReportIndication
+```
+
+Reports returns the channel of the matching reports, in the order the client read them. It is closed by [ReportWatch.Close](#func-reportwatch-close) and when the association ends, after the reports already in it.
+
+### type ReportWatchOptions
+
+```go
+type ReportWatchOptions struct {
+	// Variables are the names the watch matches: an InformationReport
+	// whose list of variables (InformationReportIndication.Variables)
+	// contains one of them goes to the watch. A report sent with a named
+	// variable list (ListName set) is not matched. At least one name is
+	// required; each must be valid.
+	Variables []ObjectName
+
+	// Length is the number of matching reports the watch holds until they
+	// are received. Zero or a negative value means 8. A report that
+	// arrives while the watch is full is lost and counted in
+	// [ReportWatch.Dropped]; the reports held are kept.
+	Length int
+}
+```
+
+ReportWatchOptions configures [Client.WatchReports](#func-client-watchreports).
 
 ### type RequestEvent
 
@@ -3104,6 +3261,13 @@ type Server struct {
 
 	// serveJoinTimeout is ServerOptions.ServeJoinTimeout.
 
+	// drainTimeout is ServerOptions.DrainTimeout.
+
+	// wlogger logs for the goroutines that other work waits for: the
+	// accept loop and the join of ListenAndServe, and Shutdown. Its
+	// records go through lane, so that these goroutines never call the
+	// application's slog.Handler.
+
 }
 ```
 
@@ -3144,6 +3308,14 @@ func (s *Server) Connections() []*ServerConn
 ```
 
 Connections returns a snapshot of currently active server connections. Each [ServerConn](#type-serverconn) can be used to send unsolicited PDUs.
+
+#### func (Server) DroppedLogRecords
+
+```go
+func (s *Server) DroppedLogRecords() uint64
+```
+
+DroppedLogRecords returns how many records of the accept loop, the join of [Server.ListenAndServe](#func-server-listenandserve) and [Server.Shutdown](#func-server-shutdown) were not handed to [ServerOptions.Logger](#func-serveroptions-logger): the queue was full, or the handler panicked or called runtime.Goexit.
 
 #### func (Server) HandleIdentify
 
@@ -3236,11 +3408,13 @@ func (s *Server) Shutdown(ctx context.Context) error
 
 Shutdown stops the server gracefully: it closes the listeners of every running [Server.ListenAndServe](#func-server-listenandserve) (which then return ErrServerClosed), ends every connection that is not associated yet (its Serve returns an error matching ErrServerClosed), lets each association finish the request it is handling, and then aborts it (ACSE ABRT and transport close). MMS has no server-initiated orderly release, so idle associations are aborted right away. Shutdown returns when every [Server.Serve](#func-server-serve) has returned.
 
-If ctx is done before all in-flight requests finish, the remaining associations are aborted immediately and Shutdown returns ctx.Err() without waiting further for Serve to return. The context of a request still running then is cancelled with cause ErrServerClosed, and the server calls no further Variable, provider or Authorizer for it: a multi-variable Write stops before the next variable. Its goroutine returns when the application code returns, and the association keeps its MaxAssociations slot until then.
+Shutdown waits for application code within ctx and at most [ServerOptions.DrainTimeout](#func-serveroptions-draintimeout) (default 5s), whichever ends first: no context, also one without a deadline, makes it wait longer. When that bound ends before all in-flight requests finish, the remaining associations are aborted immediately and Shutdown returns the bound's error (ctx.Err(), or [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded) when DrainTimeout ended it) without waiting further for Serve to return. The context of a request still running then is cancelled with cause ErrServerClosed, and the server calls no further Variable, provider or Authorizer for it: a multi-variable Write stops before the next variable. Its goroutine returns when the application code returns, it is counted in [Server.Abandoned](#func-server-abandoned), and the association keeps its MaxAssociations slot until then.
 
-The listeners are closed without waiting past ctx: a listener whose Close waits for a handshake callback (a connection authorizer or a TLS callback of transport/iso) is left to finish it, and Shutdown returns ctx.Err().
+The listeners are closed without waiting past that bound: a listener whose Close waits for a handshake callback (a connection authorizer or a TLS callback of transport/iso) is left to finish it.
 
-A handler, Variable, provider or Authorizer may call Shutdown with the context it was given, or one derived from it. Shutdown then does not wait for the request it is called from, nor for that association's Serve to return: it waits for the other associations as above, then aborts the caller's association, whose request gets no response, and returns. Called from a handler with another context (such as context.Background()), Shutdown cannot tell that it waits for its own caller, and waits for that request until ctx is done. After Shutdown, [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) return ErrServerClosed. Shutdown is safe to call more than once.
+A handler, Variable, provider or Authorizer may call Shutdown with the context it was given, or one derived from it. Shutdown then does not wait for the request it is called from, nor for that association's Serve to return: it waits for the other associations as above, then aborts the caller's association, whose request gets no response, and returns. Called from a handler with another context (such as context.Background()), Shutdown cannot tell that it waits for its own caller: it waits for that request until the bound ends, then aborts the association as above.
+
+Shutdown does not call the application's slog.Handler: its records are handed to the handler on another goroutine. After Shutdown, [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) return ErrServerClosed. Shutdown is safe to call more than once.
 
 ### type ServerConn
 
@@ -3387,6 +3561,14 @@ type ServerOptions struct {
 	// When nil (default), a discard handler is used. Does not configure
 	// transport/iso logging — use iso.WithLogger on the listener
 	// separately (see OBSERVABILITY.md).
+	//
+	// The records of the accept loop and the join of
+	// [Server.ListenAndServe] and those of [Server.Shutdown] are handed
+	// to the handler on a goroutine of their own (at most 256 queued; a
+	// record that finds the queue full, or whose Handle panics, is
+	// dropped and counted in [Server.DroppedLogRecords]), so a handler
+	// that blocks never holds accepting or Shutdown. The records of an
+	// association are written on that association's goroutine.
 	Logger *slog.Logger
 
 	// Authenticate is called during association establishment to
@@ -3535,6 +3717,15 @@ type ServerOptions struct {
 	// for every Serve goroutine, and a callback that never returned kept
 	// ListenAndServe from returning.
 	ServeJoinTimeout time.Duration
+
+	// DrainTimeout bounds how long [Server.Shutdown] waits for the
+	// requests in progress, the listeners' Close and the Serve calls to
+	// end when its context does not end first; it is the server's
+	// counterpart of [DialOptions.DrainTimeout]. Zero or a negative value
+	// means 5s. Before v1.19.0 Shutdown waited until its context ended,
+	// so a handler that called Shutdown with a context other than its own
+	// (such as context.Background()) waited for itself without a bound.
+	DrainTimeout time.Duration
 }
 ```
 

@@ -44,12 +44,10 @@ func identifyServer(t *testing.T) *Server {
 	return reentryServer(t, func(context.Context) (*Value, error) { return NewInteger(1), nil })
 }
 
-// Without a Metrics, the reader's exit runs no application code: Close
-// joins the reader also past its context, so Done is closed when Close
-// returns. Before, the exit ran the ConnectionClosed observation of the
-// no-op Metrics as accounted application code, and a Close whose context
-// had ended could abandon it and return before Done was closed
-// (TestCloseWithTimeout failed now and then under -race).
+// Without a Metrics, the reader's exit runs no application code. Since
+// v1.19.0 Close does not wait for the reader past its context
+// (TestClose_ReaderHeldInTransport_ReturnsAtContext): the reader, whose
+// transport Close closed, ends right after, and Done is closed then.
 func TestClose_NoMetrics_ReaderExitIsLibraryWork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv, entered, release := heldServer(t)
@@ -61,13 +59,11 @@ func TestClose_NoMetrics_ReaderExitIsLibraryWork(t *testing.T) {
 		if err := c.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Close = %v, want DeadlineExceeded", err)
 		}
+		synctest.Wait()
 		select {
 		case <-c.Done():
 		default:
-			t.Fatal("association still open after Close returned")
-		}
-		if seq := c.readerApp.state.Load() >> appSeqShift; seq != 0 {
-			t.Errorf("the reader ran %d application operations, want 0 (no callback is configured)", seq)
+			t.Fatal("association still open after the reader's transport was closed")
 		}
 		if err := <-errCh; !errors.Is(err, ErrClosed) {
 			t.Errorf("request = %v, want ErrClosed", err)
@@ -504,7 +500,7 @@ func TestObservationQueue_FullDropsCounted(t *testing.T) {
 // The ConnectionClosed observation is never dropped for a full queue.
 func TestObservationQueue_ClosedObservationHasItsPlace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		q := newObsQueue(1, slog.New(discardHandler{}))
+		q := newObsQueue(1)
 		var got []string
 		q.put(func() { got = append(got, "a") }, 0)
 		if q.put(func() { got = append(got, "b") }, 0) {
@@ -527,7 +523,7 @@ func TestObservationQueue_ClosedObservationHasItsPlace(t *testing.T) {
 
 // LogLevel: records below it are not queued and the handler is not asked.
 func TestObservationQueue_LogLevel(t *testing.T) {
-	q := newObsQueue(4, slog.New(discardHandler{}))
+	q := newObsQueue(4)
 	h := queuedHandler{h: slog.NewTextHandler(&bytes.Buffer{}, nil), q: q, level: slog.LevelWarn}
 	if h.Enabled(context.Background(), slog.LevelInfo) {
 		t.Error("Info enabled at LogLevel Warn")
@@ -549,7 +545,7 @@ func (panicHandler) Handle(context.Context, slog.Record) error { panic("handler"
 // A log handler that panics on the delivery goroutine is counted as
 // dropped; delivery goes on.
 func TestObservationQueue_PanickingLogHandler(t *testing.T) {
-	q := newObsQueue(4, slog.New(discardHandler{}))
+	q := newObsQueue(4)
 	h := queuedHandler{h: panicHandler{slog.NewTextHandler(&bytes.Buffer{}, nil)}, q: q}
 	slog.New(h).Warn("x")
 	delivered := false

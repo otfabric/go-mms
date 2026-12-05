@@ -16,6 +16,14 @@ type ServerOptions struct {
 	// When nil (default), a discard handler is used. Does not configure
 	// transport/iso logging — use iso.WithLogger on the listener
 	// separately (see OBSERVABILITY.md).
+	//
+	// The records of the accept loop and the join of
+	// [Server.ListenAndServe] and those of [Server.Shutdown] are handed
+	// to the handler on a goroutine of their own (at most 256 queued; a
+	// record that finds the queue full, or whose Handle panics, is
+	// dropped and counted in [Server.DroppedLogRecords]), so a handler
+	// that blocks never holds accepting or Shutdown. The records of an
+	// association are written on that association's goroutine.
 	Logger *slog.Logger
 
 	// Authenticate is called during association establishment to
@@ -164,6 +172,15 @@ type ServerOptions struct {
 	// for every Serve goroutine, and a callback that never returned kept
 	// ListenAndServe from returning.
 	ServeJoinTimeout time.Duration
+
+	// DrainTimeout bounds how long [Server.Shutdown] waits for the
+	// requests in progress, the listeners' Close and the Serve calls to
+	// end when its context does not end first; it is the server's
+	// counterpart of [DialOptions.DrainTimeout]. Zero or a negative value
+	// means 5s. Before v1.19.0 Shutdown waited until its context ended,
+	// so a handler that called Shutdown with a context other than its own
+	// (such as context.Background()) waited for itself without a bound.
+	DrainTimeout time.Duration
 }
 
 // Defaults of the peer-definition and open-file limits in

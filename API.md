@@ -41,13 +41,27 @@ func (c *Client) Close(ctx context.Context) error
 func (c *Client) Abort(ctx context.Context) error
 func (c *Client) Done() <-chan struct{}
 func (c *Client) Err() error
+func (c *Client) CloseStats() CloseStats // since v1.19.0
+
+type CloseStats struct { // since v1.19.0
+    DiscardedObservations uint64 // observations Close or Abort discarded
+    DiscardedReports      uint64 // reports not delivered because Close or Abort had started
+    Abandoned             uint64 // goroutines Close or Abort stopped waiting for
+    Running               int    // of those, the ones that still run now
+}
 ```
 
-`Close` performs a graceful MMS Conclude exchange followed by the A-RELEASE
-(FINISH + RLRQ, DISCONNECT + RLRE; bounded by `ctx` and `DialOptions.ReleaseTimeout`).
-A Conclude-Error makes it abort and return the `*ServiceError`. `Abort` tears down
-the connection immediately without waiting for a response; the abort (Session ABORT,
-ARU-PPDU, ACSE ABRT) is bounded by `ctx`. Both methods are idempotent.
+`Close` performs a graceful MMS Conclude exchange, bounded by `ctx` and
+`DialOptions.ConcludeTimeout` (5 s by default, since v1.19.0), followed by the
+A-RELEASE (FINISH + RLRQ, DISCONNECT + RLRE; bounded by `ctx` and
+`DialOptions.ReleaseTimeout`). A Conclude-Error makes it abort and return the
+`*ServiceError`. `Abort` tears down the connection immediately without waiting for a
+response; the abort (Session ABORT, ARU-PPDU, ACSE ABRT) is bounded by `ctx`. Both
+methods are idempotent. Both then drain the client's goroutines within `ctx` and
+`DialOptions.DrainTimeout` (5 s by default, since v1.19.0): what is queued is
+delivered, and past the bound discarded at once; application code still running is
+abandoned. Abort discards the optional observations at once. `CloseStats` accounts
+what they discarded and abandoned; it can be read at any time.
 
 `Done` is closed when the association has ended (local `Close`/`Abort`, peer
 conclude/release/abort, connection lost or undecodable). `Err` returns nil while the
@@ -140,8 +154,9 @@ v1.18.0 the default delivered each report on the reader.
 
 The queue holds 1024 reports by default. `ReportQueueOptions.Full` decides what a full
 queue does: `ReportDropNewest` (the default) or `ReportDropOldest` lose a report;
-`ReportWait` makes the reader wait for room at most `WaitTimeout` (1 s by default) and
-then loses the report that arrived. A loss is never silent: the next delivered report
+`ReportWait` makes the reader wait for room and then lose the report that arrived; the
+waits before one response add up to at most `WaitTimeout` (1 s by default; since v1.19.0,
+before which the bound applied to each report). A loss is never silent: the next delivered report
 carries the number of reports lost right before it (`InformationReportIndication.LostBefore`),
 `Client.ReportStats` counts it, a `Metrics` that implements `ReportDropObserver` is told on
 the observation goroutine, and the first loss of an episode is logged at Warn. This is a
@@ -163,18 +178,44 @@ type ReportStats struct {
 ```
 
 ```go
-func (c *Client) SetInformationReportInterceptor(interceptor InformationReportInterceptor)
+func (c *Client) WatchReports(opts ReportWatchOptions) (*ReportWatch, error) // since v1.19.0
+
+type ReportWatchOptions struct {
+    Variables []ObjectName // a report that names one of them goes to the watch
+    Length    int          // reports held until received; ≤ 0 → 8
+}
+
+func (w *ReportWatch) Reports() <-chan *InformationReportIndication
+func (w *ReportWatch) Dropped() uint64
+func (w *ReportWatch) Close()
+```
+
+A watch receives, as data, the InformationReports whose variable list names one of
+`Variables` (a report sent with a named variable list is not matched). The reader matches
+each report before it reads the next PDU and runs no application code: a matched report
+goes to every matching watch and not to the handler, and the reader never waits for a
+watch (a full watch loses the report that arrives, counted in `Dropped`). So a report the
+server sends before the response to a request is in a watch opened before the request by
+the time the request returns. This is the order IEC 61850-8-1:2011 gives a negative
+control response: the InformationReport of the VMD variable `LastApplError` (20.11), then
+the Write response that indicates failure (20.6.5 SelectWithValue, 20.7.5 Cancel, 20.8.5
+Operate, 20.10.2.4 TimeActivatedOperate). Open a watch on `LastApplError` before the
+Write and receive from it without waiting after the Write returned. A report read later,
+such as a CommandTermination (20.9.2), arrives in the watch later: receive it with a
+context. Watches are closed when the association ends; `WatchReports` then fails with
+`ErrClosed`, and with `ErrInvalidArgument` for no or invalid names.
+
+```go
+func (c *Client) SetInformationReportInterceptor(interceptor InformationReportInterceptor) // deprecated since v1.19.0
 type InformationReportInterceptor func(report *InformationReportIndication) (consumed bool)
 ```
 
-The interceptor sees every report first, on the reader goroutine, before the queue and
-the handler. A report it consumes (returns `true`) is neither queued nor passed to the
-handler, so a full queue never drops it, and a response read after it reaches its caller
-only after the interceptor has returned. Use it for reports whose order against responses
-matters, such as the IEC 61850 LastApplError sent before the negative response to a
-control write (IEC 61850-8-1 20.11). It must return quickly and must not call a confirmed
-service of the same `Client`; one that does not return normally is logged and the report
-goes on to the handler. `nil` removes it.
+Deprecated: since v1.19.0 the interceptor runs on the report delivery goroutine, right
+before the handler, like any other application code; a report it consumes (returns
+`true`) is not passed to the handler. It no longer orders a report against the response
+that follows it: use `WatchReports` for that, and `OnInformationReport` for the rest.
+One that does not return normally is logged and the report goes on to the handler. `nil`
+removes it.
 
 ### File services
 
@@ -252,6 +293,8 @@ handle a single already-accepted transport connection.
 func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 func (s *Server) Serve(ctx context.Context, conn Transport) error
 func (s *Server) Shutdown(ctx context.Context) error
+func (s *Server) Abandoned() uint64
+func (s *Server) DroppedLogRecords() uint64 // since v1.19.0
 
 // Model registration.
 func (s *Server) RegisterDomain(name string) error
@@ -986,6 +1029,8 @@ type DialOptions struct {
     RequestTimeout time.Duration // > 0: default bound per confirmed request
     AllowedServices []Service   // non-nil: only these confirmed services are sent
     ReleaseTimeout time.Duration // A-RELEASE in Close; 0 → 2s, < 0 skips it
+    ConcludeTimeout time.Duration // since v1.19.0; Close's wait for the Conclude-Response; ≤ 0 → 5s
+    DrainTimeout   time.Duration // since v1.19.0; Close and Abort's drain; ≤ 0 → 5s
     ReportQueue    ReportQueueOptions // the report queue (always, since v1.18.0)
     ObservationQueue ObservationQueueOptions // since v1.17.0; the observation queue (always with a RawHook, Metrics or Logger, since v1.18.0)
     MaxFileReadAll      int64 // FileReadAll, DownloadFile; 0 → 2^32−1, < 0 no limit
@@ -996,7 +1041,7 @@ type DialOptions struct {
 type ReportQueueOptions struct {
     Length      int             // reports the queue holds; ≤ 0 → 1024 (before v1.18.0: no queue)
     Full        ReportQueueFull // ReportDropNewest (default), ReportDropOldest, ReportWait
-    WaitTimeout time.Duration   // since v1.18.0; ReportWait's bound; ≤ 0 → 1s
+    WaitTimeout time.Duration   // since v1.18.0; ReportWait's bound before a response (per report before v1.19.0); ≤ 0 → 1s
 }
 
 type ObservationQueueOptions struct { // since v1.17.0
@@ -1021,12 +1066,13 @@ The observation queue runs the observational application code that would
 otherwise run on the client's reader goroutine, or on the goroutine that writes a
 PDU, on one goroutine of the client with a bounded, ordered queue: the `RawHook` in
 both directions, the ConnectionClosed observation of `Metrics`, the
-`ReportDropObserver` and the records the reader logs. Since v1.18.0 the client has
+`ReportDropObserver` and the records of the reader, of `Close` and `Abort` and of the
+client's timers. Since v1.18.0 the client has
 it whenever a `RawHook`, `Metrics` or `Logger` is set, and no option turns it off:
 one of these that blocks holds neither the responses nor `Client.Done`. A full
-queue drops, counted in `ObservationStats.Dropped`. `FlushObservations` waits,
-within its context, until what was queued before the call has been delivered: a
-capture tool calls it after a request returned to see that request's PDUs (see
+queue drops, counted in `ObservationStats.Dropped`. `FlushObservations` is a
+completion barrier: it waits, within its context, until what was queued before the
+call has been delivered or dropped; it takes no place in the queue. A capture tool calls it after a request returned to see that request's PDUs (see
 [RACE_NOTES.md](RACE_NOTES.md#application-callbacks)).
 
 `RequestTimeout` applies to every confirmed request whose context has no earlier
@@ -1112,6 +1158,7 @@ type ServerOptions struct {
     MaxOpenFiles       int // open files per association; 0 → 32, < 0 refuses FileOpen
     MaxAssociations    int // associations held at a time; 0 → 100, < 0 refuses every association
     ServeJoinTimeout   time.Duration // since v1.17.0; bounds ListenAndServe's wait for its Serve goroutines; ≤ 0 → 5s (before v1.18.0: 0 waited for all)
+    DrainTimeout       time.Duration // since v1.19.0; bounds Shutdown's waits; ≤ 0 → 5s
 }
 ```
 
@@ -1120,9 +1167,12 @@ stopped, waits for the `Serve` goroutines it started. One still inside a
 handler, `Variable` or provider then is counted as abandoned and keeps its
 `MaxAssociations` slot until the callback returns; its association is already
 ended and no further callback is called for it. Zero or a negative value means
-5 s; since v1.18.0 no value waits without a bound. `Server.Abandoned()` (since
-v1.18.0) counts the waits for application code that `Shutdown` and
-`ListenAndServe` gave up.
+5 s; since v1.18.0 no value waits without a bound. `DrainTimeout` bounds
+`Shutdown`'s waits in the same way, also when its context has no deadline (since
+v1.19.0). `Server.Abandoned()` (since v1.18.0) counts the waits for application code
+that `Shutdown` and `ListenAndServe` gave up. The records of the accept loop, the join
+and `Shutdown` go to the `Logger`'s handler on a goroutine of their own;
+`Server.DroppedLogRecords()` (since v1.19.0) counts those it could not hand over.
 
 The AARQ beyond `MaxAssociations` is answered with AARE rejected-transient and an
 Initiate-ErrorPDU resource capability-unavailable (ISO 9506-2 clause 7.4.1), before the

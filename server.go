@@ -171,6 +171,15 @@ type Server struct {
 	abandoned atomic.Uint64
 	// serveJoinTimeout is ServerOptions.ServeJoinTimeout.
 	serveJoinTimeout time.Duration
+	// drainTimeout is ServerOptions.DrainTimeout.
+	drainTimeout time.Duration
+
+	// wlogger logs for the goroutines that other work waits for: the
+	// accept loop and the join of ListenAndServe, and Shutdown. Its
+	// records go through lane, so that these goroutines never call the
+	// application's slog.Handler.
+	wlogger *slog.Logger
+	lane    logLane
 }
 
 // ServerConn represents an active server-side MMS association. It can
@@ -223,7 +232,7 @@ func NewServer(opts ServerOptions) *Server {
 		assocTimeout = defaultAssociationTimeout
 	}
 	logger = logger.With("role", RoleServer.String())
-	return &Server{
+	s := &Server{
 		logger:           logger,
 		mmsOpts:          opts.MMS.withDefaults(),
 		registry:         servermodel.NewRegistry(),
@@ -237,6 +246,7 @@ func NewServer(opts ServerOptions) *Server {
 		metrics:          guardMetrics(opts.Metrics, logger),
 		legacyUnknown:    opts.LegacyServiceUnknown,
 		serveJoinTimeout: serveJoinTimeout(opts.ServeJoinTimeout),
+		drainTimeout:     serveJoinTimeout(opts.DrainTimeout),
 		assocTimeout:     assocTimeout,
 		assocOpts: serverconn.MMSOptions{
 			ServicesSupportedCalled: servicesSupportedCalled(opts.FileProvider != nil, opts.JournalProvider != nil),
@@ -250,6 +260,11 @@ func NewServer(opts ServerOptions) *Server {
 		listeners: make(map[TransportListener]struct{}),
 		serving:   make(map[*ServerConn]context.CancelCauseFunc),
 	}
+	s.wlogger = logger
+	if opts.Logger != nil {
+		s.wlogger = slog.New(laneHandler{h: logger.Handler(), lane: &s.lane})
+	}
+	return s
 }
 
 // HandleIdentify registers a handler for the MMS Identify service. It may
@@ -833,19 +848,23 @@ func (s *Server) waitServing(ctx context.Context, own *ServerConn) {
 // associations are aborted right away. Shutdown returns when every
 // [Server.Serve] has returned.
 //
-// If ctx is done before all in-flight requests finish, the remaining
-// associations are aborted immediately and Shutdown returns ctx.Err()
-// without waiting further for Serve to return. The context of a request
-// still running then is cancelled with cause [ErrServerClosed], and the
-// server calls no further Variable, provider or Authorizer for it: a
-// multi-variable Write stops before the next variable. Its goroutine
-// returns when the application code returns, and the association keeps
-// its MaxAssociations slot until then.
+// Shutdown waits for application code within ctx and at most
+// [ServerOptions.DrainTimeout] (default 5s), whichever ends first: no
+// context, also one without a deadline, makes it wait longer. When that
+// bound ends before all in-flight requests finish, the remaining
+// associations are aborted immediately and Shutdown returns the bound's
+// error (ctx.Err(), or [context.DeadlineExceeded] when DrainTimeout
+// ended it) without waiting further for Serve to return. The context of
+// a request still running then is cancelled with cause
+// [ErrServerClosed], and the server calls no further Variable, provider
+// or Authorizer for it: a multi-variable Write stops before the next
+// variable. Its goroutine returns when the application code returns, it
+// is counted in [Server.Abandoned], and the association keeps its
+// MaxAssociations slot until then.
 //
-// The listeners are closed without waiting past ctx: a listener whose
-// Close waits for a handshake callback (a connection authorizer or a TLS
-// callback of transport/iso) is left to finish it, and Shutdown returns
-// ctx.Err().
+// The listeners are closed without waiting past that bound: a listener
+// whose Close waits for a handshake callback (a connection authorizer or
+// a TLS callback of transport/iso) is left to finish it.
 //
 // A handler, Variable, provider or Authorizer may call Shutdown with the
 // context it was given, or one derived from it. Shutdown then does not
@@ -854,10 +873,19 @@ func (s *Server) waitServing(ctx context.Context, own *ServerConn) {
 // aborts the caller's association, whose request gets no response, and
 // returns. Called from a handler with another context (such as
 // context.Background()), Shutdown cannot tell that it waits for its own
-// caller, and waits for that request until ctx is done.
+// caller: it waits for that request until the bound ends, then aborts
+// the association as above.
+//
+// Shutdown does not call the application's slog.Handler: its records
+// are handed to the handler on another goroutine.
 // After Shutdown, [Server.Serve] and [Server.ListenAndServe] return
 // [ErrServerClosed]. Shutdown is safe to call more than once.
 func (s *Server) Shutdown(ctx context.Context) error {
+	// The waits for application code are bounded by DrainTimeout too:
+	// called from a handler with a context other than its own, Shutdown
+	// waits for its own caller, which only the bound ends.
+	bound, stop := context.WithTimeout(ctx, s.drainTimeout)
+	defer stop()
 	s.connsMu.Lock()
 	s.shutdown = true
 	lns := make([]TransportListener, 0, len(s.listeners))
@@ -917,7 +945,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			select {
 			case sc.busy <- struct{}{}:
 				defer func() { <-sc.busy }()
-			case <-ctx.Done():
+			case <-bound.Done():
 				// A request is still handled: its context ends now, so
 				// the handler calls no further application code.
 				s.abandoned.Add(1)
@@ -930,18 +958,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}(sc)
 	}
 	wg.Wait()
-	s.waitServing(ctx, own)
+	s.waitServing(bound, own)
 	select {
 	case <-lnsClosed:
 	default:
 		select {
 		case <-lnsClosed:
-		case <-ctx.Done():
+		case <-bound.Done():
 			s.abandoned.Add(1)
-			s.logger.Warn("mms: shutdown stopped waiting for a listener to close", "error", ctx.Err())
+			s.wlogger.Warn("mms: shutdown stopped waiting for a listener to close", "error", bound.Err())
 		}
 	}
-	err := ctx.Err()
+	err := bound.Err()
 	if own != nil {
 		// The caller's association is aborted last: its handlers' context,
 		// which may be ctx, ends now.
@@ -951,7 +979,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		cancel()
 		conns = append(conns, own)
 	}
-	s.logger.Info("mms: server shut down", "aborted", len(conns))
+	s.wlogger.Info("mms: server shut down", "aborted", len(conns))
 	return err
 }
 
@@ -973,6 +1001,14 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 // handler keeps its association's MaxAssociations slot until it returns.
 func (s *Server) Abandoned() uint64 {
 	return s.abandoned.Load()
+}
+
+// DroppedLogRecords returns how many records of the accept loop, the
+// join of [Server.ListenAndServe] and [Server.Shutdown] were not handed
+// to [ServerOptions.Logger]: the queue was full, or the handler panicked
+// or called runtime.Goexit.
+func (s *Server) DroppedLogRecords() uint64 {
+	return s.lane.dropped.Load()
 }
 
 // Connections returns a snapshot of currently active server connections.
@@ -1362,7 +1398,7 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 		_ = ln.Close()
 	}()
 
-	s.logger.Info("mms: server listening", "addr", ln.Addr().String())
+	s.wlogger.Info("mms: server listening", "addr", ln.Addr().String())
 	var retry acceptRetry
 	for {
 		conn, err := ln.Accept(ctx)
@@ -1374,7 +1410,7 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 				return ErrServerClosed
 			}
 			if isTemporary(err) && !errors.Is(err, net.ErrClosed) {
-				if !retry.wait(ctx, s.logger, err) {
+				if !retry.wait(ctx, s.wlogger, err) {
 					return ctx.Err()
 				}
 				continue
@@ -1502,7 +1538,7 @@ func (s *Server) joinServes(w *serveSet) {
 		w.mu.Unlock()
 		if n > 0 {
 			s.abandoned.Add(uint64(n))
-			s.logger.Warn("mms: ListenAndServe stopped waiting for connections inside application code", "connections", n, "timeout", s.serveJoinTimeout)
+			s.wlogger.Warn("mms: ListenAndServe stopped waiting for connections inside application code", "connections", n, "timeout", s.serveJoinTimeout)
 		}
 	}
 }

@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -449,4 +451,97 @@ func TestGuardedMetricsReportDropped(t *testing.T) {
 	if _, ok := guardMetrics(nil, logs.logger()).(NopMetrics); !ok {
 		t.Error("guardMetrics(nil) is not NopMetrics")
 	}
+}
+
+// A Metrics.ObserveRequest that does not return normally is logged on the
+// request's goroutine, before the request returns, and queues nothing on
+// the observation goroutine: a Close right after it finds that goroutine
+// idle and drains the ConnectionClosed observation. Pins the race of
+// v1.19.0's second CI run, where the queued record kept the observation
+// goroutine busy when Close started, and Close discarded what was queued.
+func TestMetricsPanic_LoggedOnTheRequestGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs lockedBuffer
+		srv := NewServer(ServerOptions{})
+		if err := srv.RegisterDomain("LD"); err != nil {
+			t.Fatal(err)
+		}
+		c, served := serveLoopback(t, srv, DialOptions{Logger: logs.logger(), Metrics: raisingMetrics{}})
+		synctest.Wait()
+		before := c.obs.delivered.Load()
+		if _, err := c.GetNameList(context.Background(), NameListRequest{ObjectClass: ObjectClassDomain, Scope: ObjectScopeVMD}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(logs.String(), "callback=Metrics.ObserveRequest") {
+			t.Error("the record of Metrics.ObserveRequest was not written when the request returned")
+		}
+		c.obs.mu.Lock()
+		queued, inHand := len(c.obs.items), c.obs.inHand
+		c.obs.mu.Unlock()
+		if queued != 0 || inHand || c.obs.delivered.Load() != before {
+			t.Errorf("the record went through the observation queue (queued %d, in hand %v)", queued, inHand)
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if st := c.CloseStats(); st != (CloseStats{}) {
+			t.Errorf("CloseStats = %+v, want nothing discarded or abandoned", st)
+		}
+		checkCallbackLog(t, &logs, "Metrics.ObserveConnection")
+		_ = waitServe(t, served)
+	})
+}
+
+// faultyPanicValue is an error a callback raises whose Error panics and
+// whose Unwrap blocks.
+type faultyPanicValue struct{}
+
+func (faultyPanicValue) Error() string { panic("Error called") }
+func (faultyPanicValue) Unwrap() error { select {} }
+
+// A callback that raises an application error wrapped by errors.Join is
+// logged and reported without calling the wrapped error's Error or
+// Unwrap: the guard and the error it returns both return.
+func TestGuard_JoinedPanicValueNotCalled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &valueHandler{}
+		value := errors.Join(errors.New("first"), faultyPanicValue{})
+		err := guard(slog.New(h), "test callback", func() { panic(value) })
+		if !errors.Is(err, ErrCallbackFailed) {
+			t.Fatalf("guard = %v, want ErrCallbackFailed", err)
+		}
+		const want = "first\npanic value of type mms.faultyPanicValue"
+		if got := err.Error(); !strings.HasSuffix(got, want) {
+			t.Errorf("Error() = %q, want suffix %q", got, want)
+		}
+		if got := h.value(); got != want {
+			t.Errorf("logged value = %q, want %q", got, want)
+		}
+	})
+}
+
+// valueHandler records the "value" attribute of the last record.
+type valueHandler struct {
+	mu sync.Mutex
+	v  string
+}
+
+func (h *valueHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *valueHandler) Handle(_ context.Context, r slog.Record) error {
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == "value" {
+			h.mu.Lock()
+			h.v = a.Value.String()
+			h.mu.Unlock()
+		}
+		return true
+	})
+	return nil
+}
+func (h *valueHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *valueHandler) WithGroup(string) slog.Handler      { return h }
+func (h *valueHandler) value() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.v
 }

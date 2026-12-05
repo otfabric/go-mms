@@ -89,9 +89,12 @@ func TestCloseBoundedByContextWhileWriteStalled(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not return after its context ended (send lock held by a stalled write)")
 	}
+	// Close starts the transport's Close on every path and waits for it
+	// only within its bound, which has ended here: the transport is closed
+	// right after Close returned (TestClose_ExpiredContextClosesTransport).
 	select {
 	case <-st.closed:
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("transport not closed after Close")
 	}
 	// The stalled write and the server end once the transport is closed

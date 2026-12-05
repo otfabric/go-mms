@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"sync"
 	"testing"
@@ -255,6 +256,57 @@ func TestServer_Shutdown_InFlight(t *testing.T) {
 	if err := <-identified; !errors.Is(err, mms.ErrClosed) {
 		t.Errorf("Identify interrupted by Shutdown = %v, want ErrClosed", err)
 	}
+}
+
+// Without a deadline on its context, Shutdown waits for a request in
+// progress at most ServerOptions.DrainTimeout.
+func TestServer_Shutdown_DrainTimeout(t *testing.T) {
+	srv := mms.NewServer(mms.ServerOptions{DrainTimeout: 50 * time.Millisecond})
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	srv.HandleIdentify(func(context.Context, mms.IdentifyRequest) (*mms.ServerIdentity, error) {
+		close(entered)
+		<-release
+		return &mms.ServerIdentity{Vendor: "v"}, nil
+	})
+	c := dial(t, serve(t, srv))
+	go func() { _, _ = c.Identify(context.Background()) }()
+	<-entered
+	if err := srv.Shutdown(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Shutdown(context.Background()) with a stuck handler = %v, want DeadlineExceeded", err)
+	}
+	if n := srv.Abandoned(); n != 1 {
+		t.Errorf("Abandoned = %d, want 1 (the stuck handler)", n)
+	}
+	close(release)
+}
+
+// panicHandler is a slog.Handler whose Handle panics on the record of
+// ListenAndServe's start.
+type panicHandler struct{}
+
+func (panicHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (panicHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "mms: server listening" {
+		panic("handler")
+	}
+	return nil
+}
+func (h panicHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h panicHandler) WithGroup(string) slog.Handler      { return h }
+
+// A record of the accept loop whose handler panics is dropped and counted;
+// accepting goes on.
+func TestServer_DroppedLogRecords(t *testing.T) {
+	srv := mms.NewServer(mms.ServerOptions{Logger: slog.New(panicHandler{})})
+	srv.HandleIdentify(func(context.Context, mms.IdentifyRequest) (*mms.ServerIdentity, error) {
+		return &mms.ServerIdentity{Vendor: "v"}, nil
+	})
+	c := dial(t, serve(t, srv))
+	if _, err := c.Identify(timeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the listening record dropped", func() bool { return srv.DroppedLogRecords() >= 1 })
 }
 
 // Metrics receives request and connection events on both sides.

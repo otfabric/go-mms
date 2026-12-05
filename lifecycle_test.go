@@ -159,10 +159,17 @@ func TestCloseWithTimeout(t *testing.T) {
 		if d := time.Since(start); d != 50*time.Millisecond {
 			t.Errorf("Close took %v, its context 50ms", d)
 		}
+		// Since v1.19.0 Close does not wait for the reader past its
+		// context: the reader ends right after, as the transport was
+		// closed, and nothing is left running.
+		synctest.Wait()
 		select {
 		case <-c.Done():
 		default:
 			t.Fatal("association still open after Close returned")
+		}
+		if st := c.CloseStats(); st.Running != 0 {
+			t.Errorf("CloseStats = %+v, want nothing running", st)
 		}
 		if err := <-errCh; !errors.Is(err, ErrClosed) {
 			t.Errorf("request = %v, want ErrClosed", err)
