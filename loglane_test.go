@@ -95,3 +95,31 @@ func TestLogLane_WithAttrsAndGroup(t *testing.T) {
 		}
 	})
 }
+
+// shutdownPanicHandler panics on the record of Shutdown.
+type shutdownPanicHandler struct{}
+
+func (shutdownPanicHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (shutdownPanicHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "mms: server shut down" {
+		panic("handler")
+	}
+	return nil
+}
+func (h shutdownPanicHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h shutdownPanicHandler) WithGroup(string) slog.Handler      { return h }
+
+// A record of Shutdown whose handler panics is dropped and counted in
+// Server.DroppedLogRecords; Shutdown is not affected.
+func TestServer_DroppedLogRecords_PanickingHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewServer(ServerOptions{Logger: slog.New(shutdownPanicHandler{})})
+		if err := srv.Shutdown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if n := srv.DroppedLogRecords(); n != 1 {
+			t.Errorf("DroppedLogRecords = %d, want 1", n)
+		}
+	})
+}

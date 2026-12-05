@@ -173,11 +173,15 @@ func TestWatchReports_FullDropsNewest(t *testing.T) {
 	})
 }
 
-// A report sent with a named variable list matches no watch.
+// A report sent with a named variable list, or one that names none of the
+// watched variables, matches no watch.
 func TestWatchReports_ListNameNotMatched(t *testing.T) {
 	w := &ReportWatch{names: []ObjectName{lastApplError}}
 	if w.matches(&InformationReportIndication{ListName: &lastApplError, Variables: []ObjectName{lastApplError}}) {
 		t.Error("a report with a list name matched")
+	}
+	if w.matches(&InformationReportIndication{Variables: []ObjectName{{Scope: ObjectScopeDomain, Domain: "LD", ItemID: "v"}}}) {
+		t.Error("a report that names no watched variable matched")
 	}
 }
 
