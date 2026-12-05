@@ -166,8 +166,9 @@ type ServerOptions struct {
 	// holds every address one host can take, as the iso.Listener groups
 	// its peers; another host name on its own. A transport that reports
 	// no remote address is not counted. Zero or a negative value means 8
-	// (since v1.21.2; before, no limit per source, the default). A value
-	// of MaxAssociations or more lets one source take every slot.
+	// (since v1.22.0; before, no limit per source, the default). Set it
+	// to MaxAssociations to restore the behaviour before: one source may
+	// then take every slot.
 	MaxAssociationsPerSource int
 
 	// IdleTimeout, when positive, bounds how long an established

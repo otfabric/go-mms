@@ -1167,7 +1167,7 @@ type ServerOptions struct {
     MaxNVLMembers      int // members of a peer-defined NVL; 0 → 1000, < 0 refuses DefineNamedVariableList
     MaxOpenFiles       int // open files per association; 0 → 32, < 0 refuses FileOpen
     MaxAssociations    int // associations held at a time; 0 → 100, < 0 refuses every association
-    MaxAssociationsPerSource int // since v1.21.0; associations one source (IPv4 address, IPv6 /64) holds at a time; ≤ 0 → 8 (since v1.21.2; before, no limit)
+    MaxAssociationsPerSource int // since v1.21.0; associations one source (IPv4 address, IPv6 /64) holds at a time; ≤ 0 → 8 (since v1.22.0; before, no limit)
     IdleTimeout        time.Duration // since v1.21.0; aborts an association whose peer sends nothing that long; ≤ 0 → no limit
     ServeJoinTimeout   time.Duration // since v1.17.0; bounds ListenAndServe's wait for its Serve goroutines; ≤ 0 → 5s (before v1.18.0: 0 waited for all)
     DrainTimeout       time.Duration // since v1.19.0; bounds Shutdown's waits; ≤ 0 → 5s
@@ -1195,7 +1195,7 @@ matches `ErrLimitReached` and `ErrAssociationFailed`. The slot is given back whe
 returns. `math.MaxInt` keeps the behaviour before v1.11.0, which had no limit.
 `MaxAssociationsPerSource` (since v1.21.0) refuses one more association from a source
 (an IPv4 address, or an IPv6 /64) that holds that many, the same way; 8 by default
-since v1.21.2, and no value removes it. `IdleTimeout` (since v1.21.0) aborts an
+since v1.22.0; no zero or negative value removes it, and `MaxAssociations` restores the behaviour before. `IdleTimeout` (since v1.21.0) aborts an
 established association whose peer sends nothing for that long; it is off by
 default. See [LIMITS.md](LIMITS.md).
 

@@ -106,7 +106,7 @@ func TestServer_MaxAssociationsPerSource(t *testing.T) {
 
 // With the default options one source holds at most 8 associations at a
 // time: the next one from it is refused, while another source is still
-// served a day later. Before v1.21.2 one source could take every
+// served a day later. Before v1.22.0 one source could take every
 // MaxAssociations slot (100) and keep them while it sent nothing.
 func TestServer_DefaultSourceShareLeavesSlotsForOtherSources(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
