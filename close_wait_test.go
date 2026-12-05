@@ -262,3 +262,76 @@ func TestRunAppNotInlined(t *testing.T) {
 	}
 	t.Fatal("runApp has no //go:noinline directive")
 }
+
+// Close called from a callback bounds the drain behind it by its
+// context's deadline when that is earlier than DrainTimeout: a callback
+// that blocks behind the caller is then abandoned, and what is still
+// queued is discarded, both counted. With a context that has ended
+// already, the drain ends at once.
+func TestClose_FromTheCallbackDrainBoundedByItsContext(t *testing.T) {
+	t.Run("deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := newGate()
+			var client atomic.Pointer[Client]
+			var calls atomic.Int64
+			var start time.Time
+			c, served := obsDial(t, identifyServer(t), 64, DialOptions{RawHook: func(string, []byte) {
+				c := client.Load()
+				if c == nil {
+					return
+				}
+				switch calls.Add(1) {
+				case 1:
+					ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+					defer cancel()
+					start = time.Now()
+					_ = c.Close(ctx)
+				case 2:
+					g.hold() // behind the caller
+				}
+			}})
+			client.Store(c)
+			_, _ = c.Identify(context.Background()) // its hook closes the client
+			<-g.entered
+			synctest.Wait()
+			if st := c.CloseStats(); st.Abandoned != 1 {
+				t.Errorf("CloseStats = %+v before the bound, want the caller abandoned", st)
+			}
+			time.Sleep(100*time.Millisecond - time.Since(start))
+			synctest.Wait()
+			if st := c.CloseStats(); st.Abandoned != 2 || st.Running != 1 {
+				t.Errorf("CloseStats = %+v at the context's deadline, want the blocked callback abandoned too", st)
+			}
+			close(g.open)
+			<-c.obs.done
+			_ = waitServe(t, served)
+		})
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var client atomic.Pointer[Client]
+			var once atomic.Bool
+			took := make(chan time.Duration, 1)
+			c, served := obsDial(t, identifyServer(t), 64, DialOptions{RawHook: func(string, []byte) {
+				if c := client.Load(); c != nil && once.CompareAndSwap(false, true) {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					start := time.Now()
+					_ = c.Close(ctx)
+					took <- time.Since(start)
+				}
+			}})
+			client.Store(c)
+			_, _ = c.Identify(context.Background())
+			if d := <-took; d != 0 {
+				t.Errorf("Close from the callback with an ended context took %v", d)
+			}
+			<-c.obs.done // the drain behind the caller ended
+			synctest.Wait()
+			if st := c.CloseStats(); st.Running != 0 {
+				t.Errorf("CloseStats = %+v, want nothing running", st)
+			}
+			_ = waitServe(t, served)
+		})
+	})
+}
