@@ -180,6 +180,16 @@ type Server struct {
 	// Serve, ServerConn.abandonedServe).
 	abandoned       atomic.Uint64
 	abandonedServes atomic.Int64
+	// held is the number of abandoned calls of application code that
+	// still run and hold a place of maxAssociations (abandonWork);
+	// guarded by connsMu.
+	held int
+	// authorizeTimeout is ServerOptions.AuthorizeTimeout resolved; the
+	// auth counters are AuthorizerStats.
+	authorizeTimeout        time.Duration
+	authAbandoned, authLate atomic.Uint64
+	authNotCalled           atomic.Uint64
+	authRunning             atomic.Int64
 	// serveJoinTimeout is ServerOptions.ServeJoinTimeout.
 	serveJoinTimeout time.Duration
 	// drainTimeout is ServerOptions.DrainTimeout.
@@ -232,6 +242,9 @@ type ServerConn struct {
 	// current is inRequest|invokeID while a request is handled, else 0
 	// (InvokeIDFromContext).
 	current atomic.Uint64
+	// authPending is the done channel of an abandoned Authorizer call of
+	// this association that may still run; owned by Serve's goroutine.
+	authPending <-chan struct{}
 
 	assocNVLs     map[string]*servermodel.NVLEntry
 	assocNVLOrder []string
@@ -272,6 +285,7 @@ func NewServer(opts ServerOptions) *Server {
 		legacyUnknown:    opts.LegacyServiceUnknown,
 		serveJoinTimeout: serveJoinTimeout(opts.ServeJoinTimeout),
 		drainTimeout:     serveJoinTimeout(opts.DrainTimeout),
+		authorizeTimeout: authorizeTimeout(opts.AuthorizeTimeout),
 		assocTimeout:     assocTimeout,
 		assocOpts: serverconn.MMSOptions{
 			ServicesSupportedCalled: servicesSupportedCalled(opts.FileProvider != nil, opts.JournalProvider != nil),
@@ -284,7 +298,7 @@ func NewServer(opts ServerOptions) *Server {
 		},
 		conns:        make(map[*ServerConn]struct{}),
 		perSource:    make(map[string]int),
-		maxPerSource: perSourceOrDefault(opts.MaxAssociationsPerSource),
+		maxPerSource: perSourceOrDefault(opts.MaxAssociationsPerSource, limitOrDefault(opts.MaxAssociations, defaultMaxAssociations)),
 		listeners:    make(map[TransportListener]struct{}),
 		serving:      make(map[*ServerConn]context.CancelCauseFunc),
 	}
@@ -488,6 +502,7 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 	connOpts.DataStructureNestingLevel = s.mmsOpts.DataStructureNestingLevel
 	connOpts.Responded = s.responded(sc, logger)
 	connOpts.Rejected = s.rejected(sc)
+	connOpts.Abandon = s.abandonWork
 	c := serverconn.New(conn, logger, s.handler(sc, logger), connOpts)
 	sc.conn = c
 
@@ -657,6 +672,9 @@ func (s *Server) handler(sc *ServerConn, logger *slog.Logger) serverconn.Service
 
 		svc := serviceFromTag(serviceTag)
 		sc.beginRequest(svc, invokeID)
+		// The request is handled when the handler returns, before its
+		// answer is written: InvokeIDFromContext reports it no longer.
+		defer sc.current.Store(0)
 		if err := requestEnded(ctx); err != nil {
 			sc.pending.err = err
 			return 0, false, nil, err
@@ -824,7 +842,7 @@ func (s *Server) registerConn(sc *ServerConn) error {
 func (s *Server) takeSlot(sc *ServerConn) (limit string, value int) {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
-	if s.associations >= s.maxAssociations {
+	if s.associations+s.held >= s.maxAssociations {
 		return "MaxAssociations", s.maxAssociations
 	}
 	if sc.source != "" && s.perSource[sc.source] >= s.maxPerSource {
@@ -865,13 +883,20 @@ func sourceOf(remote string) string {
 // groups the peers of a Listener the same way.
 const ipv6SourceBits = 64
 
-// perSourceOrDefault resolves ServerOptions.MaxAssociationsPerSource: no
-// value removes the limit.
-func perSourceOrDefault(v int) int {
-	if v <= 0 {
-		return defaultMaxAssociationsPerSource
+// perSourceOrDefault resolves ServerOptions.MaxAssociationsPerSource for
+// the resolved MaxAssociations total: a value that is not positive means
+// defaultMaxAssociationsPerSource, and at most total-1 when total is
+// above 1, so that one source never holds every slot; 1 when total is 1
+// or less. Validate refuses an explicit share of total or more when total
+// is above 1.
+func perSourceOrDefault(v, total int) int {
+	if v > 0 {
+		return v
 	}
-	return v
+	if total <= 1 {
+		return 1
+	}
+	return min(defaultMaxAssociationsPerSource, total-1)
 }
 
 // releaseSlot gives back the slot sc took, if any.
@@ -1010,7 +1035,9 @@ func (s *Server) abandonServeLocked(sc *ServerConn) bool {
 // call still running is counted in Abandoned and AbandonedRunning until
 // it returns. Nothing queued is handed over after Shutdown returned;
 // records and events after Shutdown are dropped, counted (since
-// v1.23.0).
+// v1.23.0). Shutdown's error is that of the wait for the in-flight
+// requests: a Shutdown that spent its bound only on one of these calls
+// returns nil and counts the call.
 //
 // The listeners are closed without waiting past that bound: a listener
 // whose Close waits for a handshake callback (a connection authorizer or
@@ -1175,22 +1202,39 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 //     (since v1.23.0);
 //   - a listener Close that Shutdown stopped waiting for;
 //   - each Serve goroutine that [Server.ListenAndServe] left inside
-//     application code after [ServerOptions.ServeJoinTimeout].
+//     application code after [ServerOptions.ServeJoinTimeout];
+//   - each call of the [Authorizer] that had not returned at
+//     [ServerOptions.AuthorizeTimeout], or when Shutdown or the end of
+//     its association ended the wait (since v1.25.0; see
+//     [Server.AuthorizerStats]);
+//   - each call of a custom [Transport]'s Send that had not returned at
+//     the bound of its write ([ServerOptions.WriteTimeout], or the
+//     earlier deadline of an unsolicited send, or the 1s of the ABRT of
+//     [ServerOptions.IdleTimeout]), and each Close of the idle abort that
+//     had not returned 2s after it started (since v1.25.0): the
+//     association ends without waiting for it.
 //
 // Shutdown and the AssociationTimeout count a Serve once between them;
 // the join of ListenAndServe is a wait of its own and counts its
-// goroutines again. Each abandoned Serve keeps its association's MaxAssociations slot until it
-// returns. Before v1.23.0, a Serve outside a request and the calls on
-// the lanes were not counted.
+// goroutines again, and a Serve that Shutdown stopped waiting for while
+// it waited for an Authorizer is counted again when the Authorizer call
+// is abandoned. Each abandoned Serve keeps its association's
+// MaxAssociations slot until it returns; each abandoned Authorizer or
+// Transport call holds one place of MaxAssociations until it returns,
+// also after its association ended, so new associations are refused
+// while associations and such calls take every place. A Send that
+// returns just as its bound passes may be counted too. Before v1.23.0, a
+// Serve outside a request and the calls on the lanes were not counted.
 func (s *Server) Abandoned() uint64 {
 	return s.abandoned.Load()
 }
 
-// AbandonedRunning returns how many of the Serve calls and lane calls
-// counted in [Server.Abandoned] are still running now; it goes down as
-// each one returns. Since v1.23.0.
+// AbandonedRunning returns how many of the Serve calls, lane calls,
+// Authorizer calls and Transport calls counted in [Server.Abandoned] are
+// still running now; it goes down as each one returns. Since v1.23.0;
+// the Authorizer and Transport calls since v1.25.0.
 func (s *Server) AbandonedRunning() int {
-	n := int(s.abandonedServes.Load())
+	n := int(s.abandonedServes.Load()) + s.heldWork()
 	for _, l := range []*lane.Lane{&s.logs, &s.events, &s.metricsLane} {
 		n += l.Running()
 	}

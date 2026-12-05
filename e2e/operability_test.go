@@ -293,6 +293,40 @@ func TestServer_Shutdown_DrainTimeout(t *testing.T) {
 	}
 }
 
+// An Authorizer that does not return within ServerOptions.AuthorizeTimeout
+// refuses its request (access, object-access-denied); the call is counted
+// in AuthorizerStats and Abandoned until it returns.
+func TestServer_AuthorizeTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv := mms.NewServer(mms.ServerOptions{
+		AuthorizeTimeout: 50 * time.Millisecond,
+		Authorize: func(context.Context, mms.AuthorizationRequest) error {
+			<-release
+			return nil
+		},
+	})
+	srv.HandleIdentify(func(context.Context, mms.IdentifyRequest) (*mms.ServerIdentity, error) {
+		return &mms.ServerIdentity{Vendor: "v"}, nil
+	})
+	c := dial(t, serve(t, srv))
+	_, err := c.Identify(timeout(t))
+	var se *mms.ServiceError
+	if !errors.As(err, &se) || se.Class != mms.ErrorClassAccess || se.Code != 3 {
+		t.Errorf("Identify with a held Authorizer = %v, want ServiceError access/object-access-denied", err)
+	}
+	if st := srv.AuthorizerStats(); st.Abandoned != 1 || st.Running != 1 {
+		t.Errorf("AuthorizerStats = %+v, want the held call abandoned and running", st)
+	}
+	if n := srv.Abandoned(); n != 1 {
+		t.Errorf("Abandoned = %d, want 1", n)
+	}
+	close(release)
+	eventually(t, "the held Authorizer returned", func() bool {
+		st := srv.AuthorizerStats()
+		return st.Running == 0 && st.Late == 1
+	})
+}
+
 // panicHandler is a slog.Handler whose Handle panics on the record of
 // ListenAndServe's start.
 type panicHandler struct{}

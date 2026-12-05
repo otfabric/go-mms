@@ -92,8 +92,8 @@ func TestMaxAssociationsResolve(t *testing.T) {
 // rejected-transient and Initiate-Error resource capability-unavailable,
 // its Serve returns an error matching ErrLimitReached and
 // ErrAssociationFailed, and a slot is given back when a Serve returns. A
-// negative limit answers the first AARQ so; math.MaxInt keeps the
-// behaviour of v1.10.0, which had no limit.
+// negative limit answers the first AARQ so; MaxAssociationsLimit, the
+// largest value taken, still bounds them.
 func TestServerLimitMaxAssociations(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -103,7 +103,7 @@ func TestServerLimitMaxAssociations(t *testing.T) {
 		{"max", testLimit, testLimit},
 		{"max+1", testLimit, testLimit + 1},
 		{"negative", -1, 1},
-		{"MaxInt", math.MaxInt, testLimit + 1},
+		{"MaxAssociationsLimit", MaxAssociationsLimit, testLimit + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -40,6 +40,9 @@ func TestConcludeWithoutRequestEndsAssociation(t *testing.T) {
 			if err := c.Err(); !errors.Is(err, ErrClosed) || !errors.Is(err, ErrProtocol) {
 				t.Errorf("Err() = %v, want ErrClosed and ErrProtocol", err)
 			}
+			// The transport is closed on a goroutine of its own (since
+			// v1.25.0); wait for that Close to return.
+			<-c.closeConn()
 			mt.mu.Lock()
 			closed := mt.closed
 			mt.mu.Unlock()

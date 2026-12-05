@@ -403,6 +403,7 @@ in `DroppedEvents`, and counts a call still running in
 | Message | Fields | When |
 |---------|--------|------|
 | `mms: ending association: abandoned request unanswered` | `invoke_id`, `timeout` | A request whose caller gave up is unanswered after `MMSOptions.AbandonedRequestTimeout` (30 s by default since v1.24.0); counted in `Client.AbandonedRequestStats` |
+| `mms: transport Close not returned` | `timeout` | The association ended (the reader stopped, a write failed, or `AbandonedRequestTimeout` passed) and the `Transport`'s `Close` had not returned within `DialOptions.DrainTimeout`; counted in `CloseStats.Abandoned` and, until it returns, `Running`. `Done` and `Err` reported the end without waiting for it (since v1.25.0) |
 | `mms: association failed` | `error` | `NewClient` association failed |
 | `mms: server rejected conclude` | — | Server sent ConcludeError |
 | `mms: reader loop unexpected PDU` | `kind` | Unhandled PDU type in reader |
@@ -457,6 +458,7 @@ in `DroppedEvents`, and counts a call still running in
 | `mms: shutdown stopped waiting for a listener to close` | `error` | `Server.Shutdown`'s context ended while a listener's `Close` still waited (for example for a handshake callback of `transport/iso`) |
 | `mms: shutdown stopped waiting for connections` | `connections`, `error` | `Server.Shutdown`'s bound ended with `Serve` calls still running; they are counted as abandoned (since v1.23.0) |
 | `mms: authenticator did not return within the association timeout` | `association_timeout` | The `Authenticator` still ran at `ServerOptions.AssociationTimeout`; its `Serve` is counted as abandoned and a late accept refused (since v1.23.0) |
+| `mms: authorizer did not return within AuthorizeTimeout; request refused` | `service`, `invoke_id`, `authorize_timeout` | The `Authorizer` had not returned within `ServerOptions.AuthorizeTimeout` (5 s by default); the request was refused, the call is counted in `Server.AuthorizerStats`, `Abandoned` and `AbandonedRunning` (since v1.25.0) |
 
 #### Server — Error Level
 

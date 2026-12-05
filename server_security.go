@@ -47,22 +47,30 @@ import (
 // The association goes on after a refusal. The error text stays local: it
 // is logged and reported in [SecurityEvent], and is not sent.
 //
-// It runs on the goroutine of the association's [Server.Serve]: while it
-// runs, that association's next request waits and the other associations
-// go on; [Server.Shutdown] waits for it, since it waits for the request in
-// progress, within its context. ctx is the context of Serve, carrying the
-// association ([ServerConnFromContext], [InvokeIDFromContext]); it has no
-// deadline of the library's and ends when Serve's context ends, when
+// It runs on a goroutine of its own, one call at a time per association,
+// and the association's [Server.Serve] waits for it at most
+// [ServerOptions.AuthorizeTimeout] (5s by default; no value waits without
+// a bound): while it runs, that association's next request waits and the
+// other associations go on. ctx carries the association
+// ([ServerConnFromContext], [InvokeIDFromContext]); its deadline is the
+// AuthorizeTimeout, and it also ends when Serve's context ends, when
 // [Server.Shutdown] stops waiting for the request (cause
 // [ErrServerClosed]) and when the association is aborted
 // ([ServerConn.Abort], cause [ErrServerConnClosed]) or ends. A decision that does not let the request start: an error; a
 // panic; a call of runtime.Goexit, which ends the association
-// ([ErrCallbackExited]); and a nil returned after Shutdown started, after
+// ([ErrCallbackExited]); a nil returned after Shutdown started, after
 // the association was aborted ([ServerConn.Abort]) or after ctx ended
-// ([ErrDecisionEnded]). A decision that blocks grants nothing and holds
-// the association, its MaxAssociations slot and the request until it
-// returns or Shutdown's context ends. It must not call Shutdown itself
-// except in a new goroutine: Shutdown waits for the request.
+// ([ErrDecisionEnded]); and no decision within the bound
+// ([ErrDecisionTimedOut]). A call that has not returned at the bound, or
+// when ctx ends first, is abandoned: the request is refused and answered
+// at once, the call is counted in [Server.AuthorizerStats],
+// [Server.Abandoned] and [Server.AbandonedRunning], it holds one place of
+// [ServerOptions.MaxAssociations] until it returns (also after its
+// association ended), the association's further requests are refused
+// without calling the Authorizer while it runs, and what it returns is
+// discarded. Before v1.25.0 the server waited for it until it returned
+// or Shutdown's context ended. It must not call Shutdown itself except
+// in a new goroutine: Shutdown waits for the request.
 //
 // It must be safe for concurrent use: the associations call it at the
 // same time.
@@ -144,7 +152,9 @@ const (
 	SecurityAuthentication
 	// SecurityDecision: the [Authorizer] decided a request: Err nil
 	// allows, any other refuses ([ErrDecisionEnded] for a decision
-	// returned too late, [ErrCallbackFailed] for one that panicked).
+	// returned too late, [ErrCallbackFailed] for one that panicked,
+	// [ErrDecisionTimedOut] for none within
+	// [ServerOptions.AuthorizeTimeout]).
 	// Reported after the decision and before the request is carried out
 	// or answered: it is not the answer, which [Metrics] reports when it
 	// is written.
@@ -304,8 +314,11 @@ func (s *Server) authorize(ctx context.Context, svc Service, fill func(*Authoriz
 		fill(&req)
 	}
 	var reason error
-	if cbErr := guard(s.logger, "Authorizer", func() { reason = s.authorizer(ctx, req) }); cbErr != nil {
-		reason = cbErr
+	if sc.authorizerPending() {
+		s.authNotCalled.Add(1)
+		reason = &decisionTimeoutError{bound: s.authorizeTimeout, notCalled: true}
+	} else {
+		reason = s.callAuthorizer(ctx, sc, req)
 	}
 	if reason == nil && (ctx.Err() != nil || s.isShutdown() || (sc != nil && sc.aborted.Load())) {
 		reason = ErrDecisionEnded

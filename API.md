@@ -459,8 +459,30 @@ changes of the object model. Nil allows; any error refuses with ServiceError acc
 object-access-denied; a `*ServiceError` selects its class and code; for Read and Write a
 `*DataAccessError` with a valid code fails every variable with it; a panic answers
 vmd-state vmd-operational-problem. A nil returned after `Shutdown` started, after
-`ServerConn.Abort` or after Serve's context ended refuses (`ErrDecisionEnded`). It runs
-on the association's Serve goroutine; that association waits meanwhile.
+`ServerConn.Abort` or after Serve's context ended refuses (`ErrDecisionEnded`). Since
+v1.25.0 it runs on a goroutine of its own and the association waits for it at most
+`ServerOptions.AuthorizeTimeout` (zero → `DefaultAuthorizeTimeout`, 5 s; negative or
+above `MaxAuthorizeTimeout`, 1 minute, refused by `ServerOptions.Validate`). A call that
+has not returned then is abandoned: the request is refused with a reason matching
+`ErrDecisionTimedOut`, the call holds one place of `MaxAssociations` until it returns,
+and the association's next requests are refused without a call while it runs.
+`Server.AuthorizerStats` counts them; before, it ran on the association's Serve
+goroutine without a bound.
+
+```go
+const DefaultAuthorizeTimeout = 5 * time.Second // since v1.25.0
+const MaxAuthorizeTimeout = time.Minute         // since v1.25.0
+var ErrDecisionTimedOut error                   // since v1.25.0
+
+type AuthorizerStats struct { // since v1.25.0
+    Abandoned uint64 // calls not returned within their bound; also in Server.Abandoned
+    Running   int    // of those, not returned yet; each holds a MaxAssociations place
+    Late      uint64 // abandoned calls that returned since; their decision discarded
+    NotCalled uint64 // requests refused without a call while an abandoned one ran
+}
+
+func (s *Server) AuthorizerStats() AuthorizerStats // since v1.25.0
+```
 
 `ServerOptions.SecurityEvents` receives the facts on a goroutine of the server's own,
 in order (since v1.20.0; before, synchronously on the association's goroutine); at most
@@ -1008,7 +1030,7 @@ var ErrDecisionEnded error
   address or an IPv6 /64), so a silent peer never blocks `Accept`. At the deadline a
   connection is closed and its handshake place given back even while a connection
   authorizer or `tls.Config` callback still runs (`ListenerStats.TimedOut`,
-  `ListenerStats.Lingering`).
+  `ListenerStats.Lingering`; `LingeringTotal`, since v1.25.0, counts them cumulatively).
   For clients, bound the handshake with the `ctx` of `Dial`/`DialTCP`.
 - `WithConnectionAuthorizer` asks `f` for each accepted connection after the TLS
   handshake and the listener's class 0 and called-selector checks, before the CC is
@@ -1189,15 +1211,16 @@ type ServerOptions struct {
     LegacyServiceUnknown bool     // since v1.14.0; true: InitializeJournal and GetDomainAttributes request events report ServiceUnknown, as before v1.13.0
     AssociationTimeout time.Duration // AARQ → Authenticate → AARE; 0 → 30s, < 0 refused (see Negative timeouts)
     ReleaseTimeout     time.Duration // wait for FINISH after Conclude; 0 → 2s, < 0 does not wait
-    WriteTimeout       time.Duration // every server write; 0 → 10s, < 0 refused (see Negative timeouts)
+    WriteTimeout       time.Duration // every server write; 0 → 10s, < 0 refused (see Negative timeouts); a Send not returned then is abandoned (since v1.25.0)
+    AuthorizeTimeout   time.Duration // since v1.25.0; bounds each Authorizer call; 0 → 5s, < 0 or > MaxAuthorizeTimeout refused
     RespondingAPTitle     APTitle    // non-empty: sent in the AARE with RespondingAEQualifier
     RespondingAEQualifier int
     MaxPeerNVLs        int // peer-defined VMD/domain NVLs per server; 0 → 4096, < 0 refuses them
     MaxAssociationNVLs int // peer-defined association-scope NVLs; 0 → 256, < 0 refuses them
     MaxNVLMembers      int // members of a peer-defined NVL; 0 → 1000, < 0 refuses DefineNamedVariableList
     MaxOpenFiles       int // open files per association; 0 → 32, < 0 refuses FileOpen
-    MaxAssociations    int // associations held at a time; 0 → 100, < 0 refuses every association
-    MaxAssociationsPerSource int // since v1.21.0; associations one source (IPv4 address, IPv6 /64) holds at a time; ≤ 0 → 8 (since v1.22.0; before, no limit)
+    MaxAssociations    int // associations held at a time; 0 → 100, < 0 refuses every association, > MaxAssociationsLimit refused (since v1.25.0)
+    MaxAssociationsPerSource int // since v1.21.0; associations one source (IPv4 address, IPv6 /64) holds at a time; ≤ 0 → min(8, MaxAssociations−1) (since v1.25.0; 8 since v1.22.0; before, no limit); ≥ MaxAssociations refused when MaxAssociations > 1 (since v1.25.0)
     IdleTimeout        time.Duration // since v1.21.0; aborts an association whose peer sends nothing that long; ≤ 0 → no limit
     ServeJoinTimeout   time.Duration // since v1.17.0; bounds ListenAndServe's wait for its Serve goroutines; ≤ 0 → 5s (before v1.18.0: 0 waited for all)
     DrainTimeout       time.Duration // since v1.19.0; bounds Shutdown's waits; ≤ 0 → 5s
@@ -1226,10 +1249,15 @@ The AARQ beyond `MaxAssociations` is answered with AARE rejected-transient and a
 Initiate-ErrorPDU resource capability-unavailable (ISO 9506-2 clause 7.4.1), before the
 `Authenticator` runs; it is logged at Warn level, and the error `Serve` returns for it
 matches `ErrLimitReached` and `ErrAssociationFailed`. The slot is given back when `Serve`
-returns. `math.MaxInt` keeps the behaviour before v1.11.0, which had no limit.
+returns. Abandoned `Authorizer` calls and server `Send`s (since v1.25.0) each hold a place
+too, until they return. A value above `MaxAssociationsLimit` (65535) is refused by
+`ServerOptions.Validate` (since v1.25.0): no value removes the limit.
 `MaxAssociationsPerSource` (since v1.21.0) refuses one more association from a source
-(an IPv4 address, or an IPv6 /64) that holds that many, the same way; 8 by default
-since v1.22.0; no zero or negative value removes it, and `MaxAssociations` restores the behaviour before. `IdleTimeout` (since v1.21.0) aborts an
+(an IPv4 address, or an IPv6 /64) that holds that many, the same way. When
+`MaxAssociations` is above 1 the share is below it: zero or a negative value means 8,
+or `MaxAssociations` − 1 when that is smaller, and a share of `MaxAssociations` or more
+is refused by `ServerOptions.Validate` (since v1.25.0); no setting, an `Authenticator`
+or `IdleTimeout` included, lets one source take every slot. `IdleTimeout` (since v1.21.0) aborts an
 established association whose peer sends nothing for that long; it is off by
 default. See [LIMITS.md](LIMITS.md).
 

@@ -70,6 +70,7 @@ var apiCoverage = map[string][]string{
 
 	"Server.Abandoned":                 {"TestServer_Shutdown_InFlight", "TestServer_Shutdown_DrainTimeout"},
 	"Server.AbandonedRunning":          {"TestServer_Shutdown_DrainTimeout"},
+	"Server.AuthorizerStats":           {"TestServer_AuthorizeTimeout"},
 	"Server.DroppedLogRecords":         {"TestServer_DroppedLogRecords"},
 	"Server.DroppedSecurityEvents":     {"TestServer_DroppedSecurityEvents"},
 	"Server.DroppedMetricsEvents":      {"TestServer_DroppedMetricsEvents"},
