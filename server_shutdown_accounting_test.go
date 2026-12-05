@@ -203,8 +203,8 @@ func TestServer_ShutdownCountsAServeHeldOutsideARequest(t *testing.T) {
 			t.Errorf("Shutdown = %v after %v, want DeadlineExceeded at DrainTimeout 1s", err, d)
 		}
 		select {
-		case <-served:
-			t.Fatal("Serve returned while FileProvider.Close is held")
+		case err := <-served:
+			t.Fatalf("Serve returned (%v) while FileProvider.Close is held", err)
 		default:
 		}
 		if a, r := srv.Abandoned(), srv.AbandonedRunning(); a != 1 || r != 1 {
