@@ -192,3 +192,47 @@ func TestSend_ExitAtTheBoundNotAbandoned(t *testing.T) {
 		_ = waitServe(t, served)
 	})
 }
+
+// A Transport whose Send of the association request ignores its context
+// and Close makes Dial fail at SendTimeout, or when its context ends,
+// with an error saying the outcome is unknown; it does not panic.
+func TestSend_HeldAssociationRequestFailsDial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts DialOptions
+		ctx  time.Duration
+	}{
+		{"SendTimeout", DialOptions{SendTimeout: 300 * time.Millisecond}, 0},
+		{"context deadline", DialOptions{}, 300 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientConn, serverConn := loopbackPair()
+				defer func() { _ = serverConn.Close() }()
+				tr := newHeldSendTransport(clientConn)
+				tr.arm()
+				ctx := context.Background()
+				if tc.ctx > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.ctx)
+					defer cancel()
+				}
+				start := time.Now()
+				c, err := NewClient(ctx, tr, tc.opts)
+				if d := time.Since(start); d != 300*time.Millisecond {
+					t.Errorf("NewClient returned after %v, want 300ms", d)
+				}
+				if c != nil {
+					t.Errorf("NewClient returned a client")
+				}
+				for _, want := range []error{ErrAssociationFailed, ErrOutcomeUnknown, context.DeadlineExceeded} {
+					if !errors.Is(err, want) {
+						t.Errorf("NewClient = %v, want it to match %v", err, want)
+					}
+				}
+				close(tr.release)
+				synctest.Wait()
+			})
+		})
+	}
+}

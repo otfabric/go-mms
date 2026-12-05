@@ -1803,15 +1803,20 @@ func (c *Client) associationEnded() error {
 // pending requests fail with err, nothing more is written, the reader is
 // cancelled and the transport closed on a goroutine of its own (its
 // Close may not return either). The record goes through the observation
-// queue.
+// queue. During the association (Dial or NewClient) there is no tracker
+// and no reader yet: the transport is closed and the error returned.
 func (c *Client) sendAbandoned(err error) {
 	c.mu.Lock()
 	if c.readerErr == nil {
 		c.readerErr = err
 	}
 	c.mu.Unlock()
-	c.tracker.Close(err)
-	c.readerCancel()
+	if c.tracker != nil {
+		c.tracker.Close(err)
+	}
+	if c.readerCancel != nil {
+		c.readerCancel()
+	}
 	c.closeConn()
 	c.rlog().Warn("mms: ending association: transport Send not returned", "timeout", c.sendTimeout())
 }
