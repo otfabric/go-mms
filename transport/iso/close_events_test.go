@@ -38,8 +38,11 @@ func TestListener_CloseDeliversQueuedRecords(t *testing.T) {
 		for range 8 {
 			garbagePeer(t, pl)
 		}
-		for l.Stats().Handshaking != 0 {
-			time.Sleep(time.Millisecond)
+		// Every handshake has failed and queued its record; the handler
+		// sleeps in the first one.
+		synctest.Wait()
+		if n := h.handled.Load(); n != 0 {
+			t.Fatalf("handled %d before Close, want the first still in the handler", n)
 		}
 		start := time.Now()
 		if err := l.Close(); err != nil {
