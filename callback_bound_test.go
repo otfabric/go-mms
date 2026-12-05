@@ -133,10 +133,11 @@ func (o *closeFromObserver) ObserveConnection(ev ConnectionEvent) {
 
 // C1, C11: a receive-side RawHook that blocks holds neither the reader nor
 // Close. Since v1.18.0 it runs on the observation goroutine: the response
-// it observes completes the request, Close reads the Conclude-Response and
-// returns at once, and the hook, running when Close was called, is
-// abandoned and accounted until it returns. At v1.17.0 the hook held the
-// reader: the Identify never completed and Close ended at its context.
+// it observes completes the request, Close reads the Conclude-Response,
+// waits for the hook within its context and then abandons it, accounted
+// until it returns (from v1.21.0; before, Close abandoned a hook running
+// when it was called at once). At v1.17.0 the hook held the reader: the
+// Identify never completed.
 func TestClose_RecvHookHeld_ReturnsAtContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGate()
@@ -164,8 +165,8 @@ func TestClose_RecvHookHeld_ReturnsAtContext(t *testing.T) {
 		if err := c.Close(ctx); err != nil {
 			t.Fatalf("Close = %v", err)
 		}
-		if d := time.Since(start); d != 0 {
-			t.Errorf("Close took %v; it does not wait for the hook", d)
+		if d := time.Since(start); d != 50*time.Millisecond {
+			t.Errorf("Close took %v; want its context, 50ms, waiting for the hook", d)
 		}
 		<-c.Done()
 		if !c.obs.app.holdsAbandoned() {
@@ -197,8 +198,8 @@ func (h *gatedLog) WithGroup(string) slog.Handler      { return h }
 // C11: the application's slog.Handler is application code. Since v1.18.0
 // the records the reader logs go through the observation queue: a handler
 // that holds one holds neither the reader (Done is closed) nor Close past
-// its context; it is abandoned and accounted. At v1.17.0 the handler held
-// the reader.
+// its context: Close waits for it within its context, then abandons it,
+// accounted. At v1.17.0 the handler held the reader.
 func TestClose_LoggerHoldsReader_ReturnsAtContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGate()
@@ -223,8 +224,8 @@ func TestClose_LoggerHoldsReader_ReturnsAtContext(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		_ = c.Close(ctx) // the association is gone: the Conclude fails
-		if d := time.Since(start); d != 0 {
-			t.Errorf("Close took %v; it does not wait for the held handler", d)
+		if d := time.Since(start); d != 50*time.Millisecond {
+			t.Errorf("Close took %v; want its context, 50ms, waiting for the held handler", d)
 		}
 		if !c.obs.app.holdsAbandoned() {
 			t.Error("the held log handler is not accounted as abandoned")

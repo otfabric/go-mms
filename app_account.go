@@ -9,15 +9,16 @@ import "sync/atomic"
 // delivery goroutine. Only that goroutine calls enter and leave, and its
 // callbacks do not nest.
 //
-// Close and Abort take a mark when they start. An operation that was
-// already running then may be the one that called them, directly or
-// through a goroutine it waits for, so they never wait for it: when it is
-// still running at their join, it is abandoned. It stays accounted (the
-// abandoned bit) until it returns; the library has already invalidated
-// what it could change (the association is closed). An operation that
-// starts after the mark, such as the Closed observation, is waited for
-// within the caller's context and the drain bound, and abandoned past
-// them. No goroutine identity is involved.
+// Abort takes a mark when it starts. An operation that was already
+// running then may be the one that called it, directly or through a
+// goroutine it waits for, so Abort never waits for it: when it is still
+// running at the join, it is abandoned. Close takes no mark: it waits for
+// every operation within the caller's context and the drain bound, and
+// abandons the one still running past them (Close called from that
+// operation returns at the bound). An abandoned operation stays
+// accounted (the abandoned bit) until it returns; the library has already
+// invalidated what it could change (the association is closed). No
+// goroutine identity is involved.
 //
 // The state is one word: the number of operations entered, shifted left
 // by two, then the abandoned bit and the running bit.

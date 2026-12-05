@@ -182,9 +182,9 @@ func TestClose_ReaderHeldInTransport_ReturnsAtContext(t *testing.T) {
 }
 
 // C11 (reclaiming): when Close stops waiting for a held observation
-// callback, the observations still queued behind it are discarded at once,
-// counted, and their payload copies released; that does not wait for the
-// callback to return. At v1.18.0 they stayed queued, uncounted, until it
+// callback, at its bound, the observations still queued behind it are
+// discarded at once, counted, and their payload copies released; that
+// does not wait for the callback to return. At v1.18.0 they stayed queued, uncounted, until it
 // returned.
 func TestClose_DiscardsQueuedObservationsAtOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

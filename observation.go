@@ -65,8 +65,9 @@ import (
 // [DialOptions.DrainTimeout] (5s by default), whichever ends first. Abort
 // discards at once the optional observations (everything but the
 // ConnectionClosed observation and its own record) and waits for the rest
-// within the same bound. Neither waits for a callback that was running
-// when it was called, since that callback may be the caller. When either
+// within the same bound. Close waits within its bound for a callback that
+// is running, also one that was running when it was called; Abort does
+// not wait for that one, since it may be the caller. When either
 // stops waiting, what is still queued, and what is queued later, is
 // discarded at once, its payload released, counted in
 // [ObservationStats.Dropped] and [CloseStats.DiscardedObservations]; a
