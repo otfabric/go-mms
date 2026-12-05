@@ -328,6 +328,27 @@ func TestServer_DroppedSecurityEvents(t *testing.T) {
 	eventually(t, "the accepted event dropped", func() bool { return srv.DroppedSecurityEvents() == 1 })
 }
 
+// goexitMetrics calls runtime.Goexit in ObserveRequest.
+type goexitMetrics struct{ mms.NopMetrics }
+
+func (goexitMetrics) ObserveRequest(mms.RequestEvent) { runtime.Goexit() }
+
+// A server Metrics method that calls runtime.Goexit loses its event,
+// counted in Server.DroppedMetricsEvents; the association goes on.
+func TestServer_DroppedMetricsEvents(t *testing.T) {
+	srv := mms.NewServer(mms.ServerOptions{Metrics: goexitMetrics{}})
+	srv.HandleIdentify(func(context.Context, mms.IdentifyRequest) (*mms.ServerIdentity, error) {
+		return &mms.ServerIdentity{Vendor: "v"}, nil
+	})
+	c := dial(t, serve(t, srv))
+	for range 2 {
+		if _, err := c.Identify(timeout(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "both request events dropped", func() bool { return srv.DroppedMetricsEvents() == 2 })
+}
+
 // Metrics receives request and connection events on both sides.
 func TestMetrics_Events(t *testing.T) {
 	srvRec := &recorder{}
@@ -434,9 +455,8 @@ func TestServer_AssociationTimeout(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("Serve did not give up on a silent peer")
 	}
-	if !rec.hasConn(mms.RoleServer, mms.ConnectionRejected) {
-		t.Error("no rejected connection event")
-	}
+	// The server's Metrics events arrive after the event (since v1.20.0).
+	eventually(t, "the rejected connection event", func() bool { return rec.hasConn(mms.RoleServer, mms.ConnectionRejected) })
 }
 
 // A slow TCP peer that never finishes the COTP handshake does not block

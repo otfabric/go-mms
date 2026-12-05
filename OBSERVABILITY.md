@@ -351,7 +351,9 @@ v1.20.0; v1.19.0 did so for the accept loop, the join of `ListenAndServe` and
 `WithAttrs` and `WithGroup` are called there too. The queue holds 256 records; a
 record it cannot take, or whose `Handle` panics or calls `runtime.Goexit`, is
 counted in `Server.DroppedLogRecords()`. `ServerOptions.SecurityEvents` is called on
-a second such goroutine (`Server.DroppedSecurityEvents()`).
+a second such goroutine (`Server.DroppedSecurityEvents()`), and the server's
+`Metrics` on a third (`Server.DroppedMetricsEvents()`), each in order, after the
+event (since v1.20.0).
 
 An `iso.Listener` hands its records (`iso.WithLogger`) and its security events
 (`iso.WithSecurityEvents`) to the application on a goroutine of its own, in order,

@@ -86,6 +86,7 @@ func TestLegacyServiceUnknown_Serve(t *testing.T) {
 					want[i] = ServiceUnknown
 				}
 			}
+			srv.flushLanes()
 			ev.mu.Lock()
 			var got []Service
 			for _, e := range ev.requests {
@@ -171,6 +172,7 @@ func TestLegacyServiceUnknown_CallbackExited(t *testing.T) {
 			if legacy {
 				want = ServiceUnknown
 			}
+			srv.flushLanes()
 			ev.mu.Lock()
 			requests := slices.Clone(ev.requests)
 			ev.mu.Unlock()

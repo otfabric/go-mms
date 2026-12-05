@@ -91,6 +91,7 @@ var interopAPIExempt = map[string]string{
 	"Server.Abandoned":             "server-local count of ListenAndServe's abandoned Serve goroutines; no wire behaviour",
 	"Server.DroppedLogRecords":     "server-local count of log records not handed to the handler; no wire behaviour",
 	"Server.DroppedSecurityEvents": "server-local count of security events not handed to the application; no wire behaviour",
+	"Server.DroppedMetricsEvents":  "server-local count of metrics events not handed to the application; no wire behaviour",
 	"Client.CloseStats":            "client-local accounting of Close and Abort; no wire behaviour",
 	"Server.Connections":           "server-local accessor; no wire behaviour",
 	"Server.Serve":                 "exercised on every connection through ListenAndServe",

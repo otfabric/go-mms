@@ -182,9 +182,10 @@ type Server struct {
 	// work waits for, calls the handler.
 	logs lane.Lane
 
-	// events carries the calls of ServerOptions.SecurityEvents, for the
-	// same reason.
-	events lane.Lane
+	// events carries the calls of ServerOptions.SecurityEvents, and
+	// metricsLane those of ServerOptions.Metrics, for the same reason.
+	events      lane.Lane
+	metricsLane lane.Lane
 }
 
 // ServerConn represents an active server-side MMS association. It can
@@ -267,6 +268,9 @@ func NewServer(opts ServerOptions) *Server {
 	}
 	if opts.Logger != nil {
 		s.logger = slog.New(lane.NewHandler(logger.Handler(), &s.logs))
+	}
+	if opts.Metrics != nil {
+		s.metrics = laneMetrics{m: guardMetrics(opts.Metrics, s.logger), lane: &s.metricsLane}
 	}
 	return s
 }
@@ -1021,6 +1025,13 @@ func (s *Server) Abandoned() uint64 {
 // panicked or called runtime.Goexit.
 func (s *Server) DroppedLogRecords() uint64 {
 	return s.logs.Dropped()
+}
+
+// DroppedMetricsEvents returns how many request and connection events
+// were not handed to [ServerOptions.Metrics]: the queue was full, or the
+// method called runtime.Goexit. Since v1.20.0.
+func (s *Server) DroppedMetricsEvents() uint64 {
+	return s.metricsLane.Dropped()
 }
 
 // DroppedSecurityEvents returns how many events were not handed to

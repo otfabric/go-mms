@@ -2446,8 +2446,10 @@ type Metrics interface {
 	// reported on the reader goroutine before [Client.Done] is closed, or
 	// with [DialOptions.ObservationQueue] on the client's observation
 	// goroutine after it; the other states on the goroutine of Dial. On a
-	// server, every state is reported on the association's Serve
-	// goroutine.
+	// server, every state is reported on the server's metrics goroutine,
+	// after the association's MaxAssociations slot was given back for
+	// ConnectionRejected and ConnectionClosed (since v1.20.0; before, on
+	// the association's Serve goroutine).
 	ObserveConnection(ConnectionEvent)
 }
 ```
@@ -2456,7 +2458,7 @@ Metrics receives operational events from a [Client](#type-client) or [Server](#t
 
 go-mms has no metrics dependency. Adapt this interface to the metrics library of your choice (Prometheus, OpenTelemetry, expvar, ...); see OBSERVABILITY.md for a Prometheus example.
 
-Methods are called synchronously on the goroutine that completed the operation, so implementations must be safe for concurrent use and should return quickly. Embed [NopMetrics](#type-nopmetrics) in your implementation so that methods added to this interface in later minor releases do not break your build.
+On a client, methods are called synchronously on the goroutine that completed the operation; on a server, on a goroutine of the server's own, in order, after the operation (since v1.20.0): at most 256 events wait, and one beyond, or one whose method calls runtime.Goexit, is dropped and counted in [Server.DroppedMetricsEvents](#func-server-droppedmetricsevents). Implementations must be safe for concurrent use and should return quickly. Embed [NopMetrics](#type-nopmetrics) in your implementation so that methods added to this interface in later minor releases do not break your build.
 
 ### type NameListRequest
 
@@ -3297,8 +3299,8 @@ type Server struct {
 	// in particular none that holds a MaxAssociations slot or that other
 	// work waits for, calls the handler.
 
-	// events carries the calls of ServerOptions.SecurityEvents, for the
-	// same reason.
+	// events carries the calls of ServerOptions.SecurityEvents, and
+	// metricsLane those of ServerOptions.Metrics, for the same reason.
 
 }
 ```
@@ -3348,6 +3350,14 @@ func (s *Server) DroppedLogRecords() uint64
 ```
 
 DroppedLogRecords returns how many records of the server were not handed to [ServerOptions.Logger](#func-serveroptions-logger): the queue was full, or the handler panicked or called runtime.Goexit.
+
+#### func (Server) DroppedMetricsEvents
+
+```go
+func (s *Server) DroppedMetricsEvents() uint64
+```
+
+DroppedMetricsEvents returns how many request and connection events were not handed to [ServerOptions.Metrics](#func-serveroptions-metrics): the queue was full, or the method called runtime.Goexit. Since v1.20.0.
 
 #### func (Server) DroppedSecurityEvents
 

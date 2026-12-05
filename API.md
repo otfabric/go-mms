@@ -458,7 +458,8 @@ on the association's Serve goroutine; that association waits meanwhile.
 
 `ServerOptions.SecurityEvents` receives the facts on a goroutine of the server's own,
 in order (since v1.20.0; before, synchronously on the association's goroutine); at most
-256 wait, and `Server.DroppedSecurityEvents()` counts those dropped.
+256 wait, and `Server.DroppedSecurityEvents()` counts those dropped. The server's `Metrics` is called
+on a goroutine of its own in the same way (`Server.DroppedMetricsEvents()`).
 
 ---
 

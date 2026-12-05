@@ -95,6 +95,7 @@ func TestServer_Metrics_Shutdown_Loopback(t *testing.T) {
 	if _, err := c.Identify(ctx); !errors.Is(err, ErrClosed) {
 		t.Errorf("Identify after Shutdown = %v, want ErrClosed", err)
 	}
+	srv.flushLanes()
 	if srvLog.count(ConnectionEstablished) != 1 || srvLog.count(ConnectionClosed) != 1 {
 		t.Errorf("server connection events = %+v", srvLog.conns)
 	}
