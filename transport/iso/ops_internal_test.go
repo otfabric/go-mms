@@ -184,7 +184,7 @@ func TestListener_HandshakeTimeoutLogged(t *testing.T) {
 }
 
 // A negative handshake timeout means the default (10s): a silent peer is
-// disconnected at it and its place given back. Before v1.22.0 a negative
+// disconnected at it and its place given back. Before v1.23.0 a negative
 // value disabled the limit, and the peer kept its place for good.
 func TestListener_NegativeHandshakeTimeoutMeansTheDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

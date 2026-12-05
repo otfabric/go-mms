@@ -144,7 +144,7 @@ func TestConnectionAuthorizer_LibraryChecksFirst(t *testing.T) {
 // runtime.Goexit and an accept after the listener was closed refuse; the
 // listener goes on and gives the handshake place back. The refusal of an
 // accept after Close comes after Close ended the listener's events: it
-// is dropped, counted (since v1.22.0; before, it was delivered after
+// is dropped, counted (since v1.23.0; before, it was delivered after
 // Close returned).
 func TestConnectionAuthorizer_FailureNeverGrants(t *testing.T) {
 	for _, name := range []string{"panic", "goexit", "late"} {

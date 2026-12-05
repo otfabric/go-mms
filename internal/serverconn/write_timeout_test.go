@@ -139,7 +139,7 @@ func TestSendUnconfirmed_BehindStalledWriterLeavesNoGoroutines(t *testing.T) {
 
 // A write without a deadline on its context is bounded by the write
 // timeout; the default applies when WriteTimeout is zero or negative.
-// Before v1.22.0 a negative value disabled the bound: no option keeps a
+// Before v1.23.0 a negative value disabled the bound: no option keeps a
 // server write waiting for its peer without one.
 func TestWriteTimeoutDefaultAndNegative(t *testing.T) {
 	for _, tc := range []struct {

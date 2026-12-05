@@ -396,7 +396,7 @@ func isoAPTitle(title APTitle, aeq int, def APTitle) (APTitle, int) {
 // goroutine the callback runs on, within the same bounds: a timer then
 // discards what is still queued and abandons a callback still running,
 // both counted. No goroutine of the library waits for that bound (since
-// v1.22.0; before, one did, for up to DrainTimeout after Close
+// v1.23.0; before, one did, for up to DrainTimeout after Close
 // returned). Close recognises that it is called
 // from a callback by a frame of the library on its goroutine's stack; when
 // it does not (a callback that waits for another goroutine calling Close,
@@ -600,7 +600,7 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 // has ended already, not at all. At that bound a timer discards what is
 // still queued and abandons a callback still running, both counted, as
 // Close does when it waits. No goroutine of the library waits for the
-// bound: before v1.22.0 one did, for up to DrainTimeout after Close
+// bound: before v1.23.0 one did, for up to DrainTimeout after Close
 // returned.
 func (c *Client) drainBehind(ctx context.Context, q *obsQueue) {
 	d := c.drainTimeout()

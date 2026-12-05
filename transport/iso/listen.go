@@ -81,16 +81,16 @@ type ListenerStats struct {
 	// DroppedEvents counts the log records and [SecurityEvent]s of the
 	// listener that were not handed to the application: 256 were queued,
 	// or the handler or function called runtime.Goexit or a log handler
-	// panicked. Since v1.20.0. Since v1.22.0 it also counts those that
+	// panicked. Since v1.20.0. Since v1.23.0 it also counts those that
 	// [Listener.Close] discarded when it stopped waiting for them, and
 	// those after Close.
 	DroppedEvents uint64
 	// AbandonedEvents counts the calls of the log handler or of the
 	// SecurityEvents function that [Listener.Close] stopped waiting for
-	// while they ran. It only grows. Since v1.22.0.
+	// while they ran. It only grows. Since v1.23.0.
 	AbandonedEvents uint64
 	// AbandonedEventsRunning is the number of the calls counted in
-	// AbandonedEvents that still run now (zero or one). Since v1.22.0.
+	// AbandonedEvents that still run now (zero or one). Since v1.23.0.
 	AbandonedEventsRunning int
 }
 
@@ -591,7 +591,7 @@ func (l *Listener) logWarn(msg string, conn net.Conn, err error) {
 // What is still queued then is discarded, counted in
 // [ListenerStats.DroppedEvents], and a call still running is abandoned,
 // counted in [ListenerStats.AbandonedEvents]; nothing queued is handed
-// over after Close returned (since v1.22.0). Records and events after
+// over after Close returned (since v1.23.0). Records and events after
 // Close are dropped, counted. Close is idempotent.
 func (l *Listener) Close() error {
 	err := net.ErrClosed

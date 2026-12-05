@@ -372,7 +372,7 @@ next:
 // C11: Close called from a callback that goes on after Close returned
 // leaves no goroutine of the library behind besides the callback's own,
 // while the drain behind the callback is bounded: a timer ends it at
-// DrainTimeout. Before v1.22.0 a library goroutine waited for that bound
+// DrainTimeout. Before v1.23.0 a library goroutine waited for that bound
 // after Close returned.
 func TestClose_FromTheCallbackLeavesNoLibraryGoroutine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

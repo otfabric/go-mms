@@ -299,7 +299,7 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 func (s *Server) Serve(ctx context.Context, conn Transport) error
 func (s *Server) Shutdown(ctx context.Context) error
 func (s *Server) Abandoned() uint64
-func (s *Server) AbandonedRunning() int     // since v1.22.0
+func (s *Server) AbandonedRunning() int     // since v1.23.0
 func (s *Server) DroppedLogRecords() uint64 // since v1.19.0
 
 // Model registration.
@@ -1024,8 +1024,8 @@ var ErrDecisionEnded error
   dropped. A handshake goroutine that lingers past its deadline keeps no handshake
   place (since v1.20.0). `Listener.Close` hands over what is queued within the
   handshake timeout, then discards the rest (`DroppedEvents`) and counts a call still
-  running (`ListenerStats.AbandonedEvents`, `AbandonedEventsRunning`; since v1.22.0).
-- `WithHandshakeTimeout`: zero or a negative value means 10 s (since v1.22.0; before,
+  running (`ListenerStats.AbandonedEvents`, `AbandonedEventsRunning`; since v1.23.0).
+- `WithHandshakeTimeout`: zero or a negative value means 10 s (since v1.23.0; before,
   a negative value disabled the bound).
 
 ---
@@ -1163,9 +1163,9 @@ type ServerOptions struct {
     JournalProvider JournalProvider
     Metrics         Metrics       // nil → no metrics
     LegacyServiceUnknown bool     // since v1.14.0; true: InitializeJournal and GetDomainAttributes request events report ServiceUnknown, as before v1.13.0
-    AssociationTimeout time.Duration // AARQ → Authenticate → AARE; 0 or < 0 → 30s (< 0 disabled it before v1.22.0)
+    AssociationTimeout time.Duration // AARQ → Authenticate → AARE; 0 or < 0 → 30s (< 0 disabled it before v1.23.0)
     ReleaseTimeout     time.Duration // wait for FINISH after Conclude; 0 → 2s, < 0 does not wait
-    WriteTimeout       time.Duration // every server write; 0 or < 0 → 10s (< 0 disabled it before v1.22.0)
+    WriteTimeout       time.Duration // every server write; 0 or < 0 → 10s (< 0 disabled it before v1.23.0)
     RespondingAPTitle     APTitle    // non-empty: sent in the AARE with RespondingAEQualifier
     RespondingAEQualifier int
     MaxPeerNVLs        int // peer-defined VMD/domain NVLs per server; 0 → 4096, < 0 refuses them
@@ -1188,11 +1188,11 @@ ended and no further callback is called for it. Zero or a negative value means
 5 s; since v1.18.0 no value waits without a bound. `DrainTimeout` bounds
 `Shutdown`'s waits in the same way, also when its context has no deadline (since
 v1.19.0). `Server.Abandoned()` (since v1.18.0) counts the waits for application code
-that `Shutdown` and `ListenAndServe` gave up; since v1.22.0 also a `Serve` that
+that `Shutdown` and `ListenAndServe` gave up; since v1.23.0 also a `Serve` that
 `Shutdown` stopped waiting for outside a request, an `Authenticator` still running
 at `AssociationTimeout`, and a `Logger`, `SecurityEvents` or `Metrics` call still
 running when `Shutdown` ended their queues. `Server.AbandonedRunning()` (since
-v1.22.0) is how many of them still run. Every record of the server goes to the
+v1.23.0) is how many of them still run. Every record of the server goes to the
 `Logger`'s handler on a goroutine of its own (since v1.20.0; v1.19.0 did so for the
 accept loop, the join and `Shutdown`); `Server.DroppedLogRecords()` (since v1.19.0)
 counts those it could not hand over. An association gives its `MaxAssociations` slot

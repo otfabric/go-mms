@@ -61,7 +61,7 @@ func TestListener_CloseDeliversQueuedRecords(t *testing.T) {
 // within the handshake timeout. Close then discards the records queued
 // behind it, counted in DroppedEvents, and counts the blocked call in
 // AbandonedEvents and AbandonedEventsRunning until it returns; nothing
-// queued is handed to the handler after Close returned. Before v1.22.0
+// queued is handed to the handler after Close returned. Before v1.23.0
 // Close did not wait for the queued records, counted nothing, and they
 // were handed over whenever the blocked call returned.
 func TestListener_CloseBoundsAndAccountsABlockedLogHandler(t *testing.T) {

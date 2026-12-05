@@ -48,7 +48,7 @@ func (h laneHeldHandler) WithGroup(string) slog.Handler      { return h }
 // runs is waited for until DrainTimeout, then counted in Abandoned and
 // AbandonedRunning until it returns; what is queued behind it is
 // discarded, counted in the lane's Dropped counter, and never handed to
-// the application after Shutdown returned. Before v1.22.0 Shutdown did
+// the application after Shutdown returned. Before v1.23.0 Shutdown did
 // not touch the lanes: it counted nothing, and the queued calls ran
 // whenever the held one returned.
 func TestServer_ShutdownBoundsAndAccountsTheLanes(t *testing.T) {
@@ -183,7 +183,7 @@ func (p heldCloseFiles) Close(ctx context.Context, h FileHandle) error {
 // C11: a Serve held in application code outside a request, here the
 // FileProvider's Close of a handle its association left open, is waited
 // for by Shutdown until DrainTimeout, then counted in Abandoned, and in
-// AbandonedRunning until it returns. Before v1.22.0 Shutdown stopped
+// AbandonedRunning until it returns. Before v1.23.0 Shutdown stopped
 // waiting for it without counting it.
 func TestServer_ShutdownCountsAServeHeldOutsideARequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -228,7 +228,7 @@ func TestServer_ShutdownCountsAServeHeldOutsideARequest(t *testing.T) {
 // An Authenticator that has not returned at AssociationTimeout is
 // counted then in Abandoned, and in AbandonedRunning until it returns;
 // its peer is disconnected and a late accept refuses. Shutdown does not
-// count its Serve again. Before v1.22.0 the miss was counted nowhere.
+// count its Serve again. Before v1.23.0 the miss was counted nowhere.
 func TestServer_AuthenticatorPastAssociationTimeoutCounted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGate()
@@ -300,7 +300,7 @@ func TestServer_AuthenticatorInTimeNotCounted(t *testing.T) {
 }
 
 // A negative AssociationTimeout means the default (30s): a peer that
-// connects and stays silent is disconnected then. Before v1.22.0 a
+// connects and stays silent is disconnected then. Before v1.23.0 a
 // negative value disabled the limit and Serve waited for good.
 func TestServer_NegativeAssociationTimeoutMeansTheDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

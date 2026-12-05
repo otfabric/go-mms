@@ -983,7 +983,7 @@ func (s *Server) abandonServeLocked(sc *ServerConn) bool {
 // the association keeps its MaxAssociations slot until then. So is a
 // Serve that is still inside other application code at the bound, such
 // as a [FileProvider]'s Close of the handles its association left open
-// (since v1.22.0).
+// (since v1.23.0).
 //
 // Last, Shutdown hands what is queued for the [ServerOptions.Logger],
 // [ServerOptions.SecurityEvents] and [ServerOptions.Metrics] to the
@@ -993,7 +993,7 @@ func (s *Server) abandonServeLocked(sc *ServerConn) bool {
 // call still running is counted in Abandoned and AbandonedRunning until
 // it returns. Nothing queued is handed over after Shutdown returned;
 // records and events after Shutdown are dropped, counted (since
-// v1.22.0).
+// v1.23.0).
 //
 // The listeners are closed without waiting past that bound: a listener
 // whose Close waits for a handshake callback (a connection authorizer or
@@ -1152,10 +1152,10 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 //     application code, such as a [FileProvider]'s Close of the handles
 //     its association left open, or a custom [Transport];
 //   - each Serve whose [Authenticator] had not returned at
-//     [ServerOptions.AssociationTimeout], counted then (since v1.22.0);
+//     [ServerOptions.AssociationTimeout], counted then (since v1.23.0);
 //   - a call of the [ServerOptions.Logger], [ServerOptions.SecurityEvents]
 //     or [ServerOptions.Metrics] that Shutdown stopped waiting for
-//     (since v1.22.0);
+//     (since v1.23.0);
 //   - a listener Close that Shutdown stopped waiting for;
 //   - each Serve goroutine that [Server.ListenAndServe] left inside
 //     application code after [ServerOptions.ServeJoinTimeout].
@@ -1163,7 +1163,7 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 // Shutdown and the AssociationTimeout count a Serve once between them;
 // the join of ListenAndServe is a wait of its own and counts its
 // goroutines again. Each abandoned Serve keeps its association's MaxAssociations slot until it
-// returns. Before v1.22.0, a Serve outside a request and the calls on
+// returns. Before v1.23.0, a Serve outside a request and the calls on
 // the lanes were not counted.
 func (s *Server) Abandoned() uint64 {
 	return s.abandoned.Load()
@@ -1171,7 +1171,7 @@ func (s *Server) Abandoned() uint64 {
 
 // AbandonedRunning returns how many of the Serve calls and lane calls
 // counted in [Server.Abandoned] are still running now; it goes down as
-// each one returns. Since v1.22.0.
+// each one returns. Since v1.23.0.
 func (s *Server) AbandonedRunning() int {
 	n := int(s.abandonedServes.Load())
 	for _, l := range []*lane.Lane{&s.logs, &s.events, &s.metricsLane} {

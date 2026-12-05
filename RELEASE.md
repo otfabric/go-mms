@@ -28,7 +28,7 @@ go-iec61850, iec61850-explorer, iec61850ctl, go-mms-trace and iec61850-interop (
 
 ### Documentation
 
-docs/upgrading.md (To v1.22.0, with examples; examples added to To v1.21.0 and To v1.20.0), TIMEOUT_AND_CLOSE.md (Shutdown step 6, the listener's `Close`, the timeouts), LIMITS.md, OBSERVABILITY.md (two new Warn records), API.md, KNOWN_LIMITATIONS.md, TESTING.md (C4, C11; the new target), CONTRIBUTING.md, the documentation of `Server.Shutdown`, `Server.Abandoned`, `ServerOptions.Logger`, `SecurityEvents`, `Metrics`, `AssociationTimeout`, `WriteTimeout`, `iso.WithHandshakeTimeout`, `iso.Listener.Close`, `iso.ListenerStats`, `Client.Close`; docs/api. Two test comments named v1.20.0 where v1.21.0 was meant (`TestServer_HeldMetricsHoldsNoAssociation`, `TestServer_MetricsGoexitOnItsGoroutine`).
+docs/upgrading.md (To v1.23.0, with examples; examples added to To v1.21.0 and To v1.20.0), TIMEOUT_AND_CLOSE.md (Shutdown step 6, the listener's `Close`, the timeouts), LIMITS.md, OBSERVABILITY.md (two new Warn records), API.md, KNOWN_LIMITATIONS.md, TESTING.md (C4, C11; the new target), CONTRIBUTING.md, the documentation of `Server.Shutdown`, `Server.Abandoned`, `ServerOptions.Logger`, `SecurityEvents`, `Metrics`, `AssociationTimeout`, `WriteTimeout`, `iso.WithHandshakeTimeout`, `iso.Listener.Close`, `iso.ListenerStats`, `Client.Close`; docs/api. Two test comments named v1.20.0 where v1.21.0 was meant (`TestServer_HeldMetricsHoldsNoAssociation`, `TestServer_MetricsGoexitOnItsGoroutine`).
 
 ### Testing
 
