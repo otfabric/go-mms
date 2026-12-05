@@ -1167,7 +1167,7 @@ type ServerOptions struct {
     MaxNVLMembers      int // members of a peer-defined NVL; 0 → 1000, < 0 refuses DefineNamedVariableList
     MaxOpenFiles       int // open files per association; 0 → 32, < 0 refuses FileOpen
     MaxAssociations    int // associations held at a time; 0 → 100, < 0 refuses every association
-    MaxAssociationsPerSource int // since v1.21.0; associations one source holds at a time; ≤ 0 → no limit
+    MaxAssociationsPerSource int // since v1.21.0; associations one source (IPv4 address, IPv6 /64) holds at a time; ≤ 0 → 8 (since v1.21.2; before, no limit)
     IdleTimeout        time.Duration // since v1.21.0; aborts an association whose peer sends nothing that long; ≤ 0 → no limit
     ServeJoinTimeout   time.Duration // since v1.17.0; bounds ListenAndServe's wait for its Serve goroutines; ≤ 0 → 5s (before v1.18.0: 0 waited for all)
     DrainTimeout       time.Duration // since v1.19.0; bounds Shutdown's waits; ≤ 0 → 5s
@@ -1194,10 +1194,10 @@ Initiate-ErrorPDU resource capability-unavailable (ISO 9506-2 clause 7.4.1), bef
 matches `ErrLimitReached` and `ErrAssociationFailed`. The slot is given back when `Serve`
 returns. `math.MaxInt` keeps the behaviour before v1.11.0, which had no limit.
 `MaxAssociationsPerSource` (since v1.21.0) refuses one more association from a source
-(the host of the remote address) that holds that many, the same way. `IdleTimeout`
-(since v1.21.0) aborts an established association whose peer sends nothing for that
-long. Both are off by default: without an `Authenticator`, one source can then fill
-every slot with idle associations. See [LIMITS.md](LIMITS.md).
+(an IPv4 address, or an IPv6 /64) that holds that many, the same way; 8 by default
+since v1.21.2, and no value removes it. `IdleTimeout` (since v1.21.0) aborts an
+established association whose peer sends nothing for that long; it is off by
+default. See [LIMITS.md](LIMITS.md).
 
 The server's Initiate-Response advertises the services it implements
 (IEC 61850-8-1 Table 111): status, identify, getNameList, read, write,

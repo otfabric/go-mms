@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -165,8 +166,8 @@ type Server struct {
 	associations    int
 	maxAssociations int
 	// perSource counts the slots held per source (ServerConn.source);
-	// maxPerSource is ServerOptions.MaxAssociationsPerSource (<= 0: no
-	// limit).
+	// maxPerSource is ServerOptions.MaxAssociationsPerSource resolved
+	// (always positive).
 	perSource    map[string]int
 	maxPerSource int
 
@@ -271,7 +272,7 @@ func NewServer(opts ServerOptions) *Server {
 		},
 		conns:        make(map[*ServerConn]struct{}),
 		perSource:    make(map[string]int),
-		maxPerSource: opts.MaxAssociationsPerSource,
+		maxPerSource: perSourceOrDefault(opts.MaxAssociationsPerSource),
 		listeners:    make(map[TransportListener]struct{}),
 		serving:      make(map[*ServerConn]context.CancelCauseFunc),
 	}
@@ -801,7 +802,7 @@ func (s *Server) takeSlot(sc *ServerConn) (limit string, value int) {
 	if s.associations >= s.maxAssociations {
 		return "MaxAssociations", s.maxAssociations
 	}
-	if s.maxPerSource > 0 && sc.source != "" && s.perSource[sc.source] >= s.maxPerSource {
+	if sc.source != "" && s.perSource[sc.source] >= s.maxPerSource {
 		return "MaxAssociationsPerSource", s.maxPerSource
 	}
 	s.associations++
@@ -813,12 +814,39 @@ func (s *Server) takeSlot(sc *ServerConn) (limit string, value int) {
 }
 
 // sourceOf returns the source of a remote address that associations are
-// counted per: its host, or the whole address when it has no port.
+// counted per: an IPv4 address (IPv4-mapped included) on its own, an IPv6
+// address by its /64 (ipv6SourceBits), another host as it is; the whole
+// address when it has no port.
 func sourceOf(remote string) string {
-	if host, _, err := net.SplitHostPort(remote); err == nil {
+	host := remote
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		host = h
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
 		return host
 	}
-	return remote
+	ip = ip.WithZone("").Unmap()
+	if !ip.Is6() {
+		return ip.String()
+	}
+	p, _ := ip.Prefix(ipv6SourceBits) // an IPv6 address has 128 bits
+	return p.String()
+}
+
+// ipv6SourceBits is the prefix length that groups IPv6 sources: unicast
+// interface identifiers are 64 bits long (RFC 4291 section 2.5.1), so a
+// host, and every address it can take, lies in one /64. transport/iso
+// groups the peers of a Listener the same way.
+const ipv6SourceBits = 64
+
+// perSourceOrDefault resolves ServerOptions.MaxAssociationsPerSource: no
+// value removes the limit.
+func perSourceOrDefault(v int) int {
+	if v <= 0 {
+		return defaultMaxAssociationsPerSource
+	}
+	return v
 }
 
 // releaseSlot gives back the slot sc took, if any.

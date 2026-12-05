@@ -3285,8 +3285,8 @@ type Server struct {
 	// refuses every association).
 
 	// perSource counts the slots held per source (ServerConn.source);
-	// maxPerSource is ServerOptions.MaxAssociationsPerSource (<= 0: no
-	// limit).
+	// maxPerSource is ServerOptions.MaxAssociationsPerSource resolved
+	// (always positive).
 
 	// abandoned counts the waits that Shutdown ended at its context while
 	// application code still ran: a request handler (its association keeps
@@ -3757,15 +3757,17 @@ type ServerOptions struct {
 	// math.MaxInt keeps that behaviour.
 	MaxAssociations int
 
-	// MaxAssociationsPerSource, when positive, bounds the associations
-	// that one source holds at a time, counted like MaxAssociations
-	// (from the AARQ until [Server.Serve] returns) and refused the same
-	// way, logged with limit "MaxAssociationsPerSource". The source is
-	// the host of the transport's remote address (its IP address for
-	// TCP); a transport that reports no remote address is not counted.
-	// Zero or a negative value sets no limit per source (the default):
-	// without an Authenticator, one source can then take every
-	// MaxAssociations slot (see LIMITS.md).
+	// MaxAssociationsPerSource bounds the associations that one source
+	// holds at a time, counted like MaxAssociations (from the AARQ until
+	// [Server.Serve] returns) and refused the same way, logged with limit
+	// "MaxAssociationsPerSource". The source is the host of the
+	// transport's remote address: an IPv4 address (an IPv4-mapped IPv6
+	// address included) on its own, an IPv6 address by its /64, which
+	// holds every address one host can take, as the iso.Listener groups
+	// its peers; another host name on its own. A transport that reports
+	// no remote address is not counted. Zero or a negative value means 8
+	// (since v1.21.2; before, no limit per source, the default). A value
+	// of MaxAssociations or more lets one source take every slot.
 	MaxAssociationsPerSource int
 
 	// IdleTimeout, when positive, bounds how long an established

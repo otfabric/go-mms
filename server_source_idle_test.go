@@ -36,8 +36,8 @@ func dialFrom(t *testing.T, srv *Server, host string, port int) (*Client, <-chan
 
 // MaxAssociationsPerSource refuses one more association from a source
 // that holds that many, as MaxAssociations does, while other sources are
-// served; a source that ends one may associate again. Without it (the
-// default) one source may hold every slot.
+// served; a source that ends one may associate again. A share of
+// MaxAssociations or more lets one source hold every slot.
 func TestServer_MaxAssociationsPerSource(t *testing.T) {
 	t.Run("limited", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -80,14 +80,16 @@ func TestServer_MaxAssociationsPerSource(t *testing.T) {
 			_ = srv.Shutdown(context.Background())
 		})
 	})
-	t.Run("default", func(t *testing.T) {
+	t.Run("every slot", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			srv := NewServer(ServerOptions{MaxAssociations: 3})
+			// A share of MaxAssociations or more lets one source take
+			// every slot: the choice is the caller's.
+			srv := NewServer(ServerOptions{MaxAssociations: 3, MaxAssociationsPerSource: 3})
 			var held []*Client
 			for port := range 3 {
 				c, _, err := dialFrom(t, srv, "192.0.2.1", 1000+port)
 				if err != nil {
-					t.Fatalf("association %d from one source without a per-source limit: %v", port+1, err)
+					t.Fatalf("association %d from one source: %v", port+1, err)
 				}
 				held = append(held, c)
 			}
@@ -102,19 +104,99 @@ func TestServer_MaxAssociationsPerSource(t *testing.T) {
 	})
 }
 
+// With the default options one source holds at most 8 associations at a
+// time: the next one from it is refused, while another source is still
+// served a day later. Before v1.21.2 one source could take every
+// MaxAssociations slot (100) and keep them while it sent nothing.
+func TestServer_DefaultSourceShareLeavesSlotsForOtherSources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewServer(ServerOptions{})
+		srv.HandleIdentify(func(context.Context, IdentifyRequest) (*ServerIdentity, error) { return &ServerIdentity{}, nil })
+		var held []*Client
+		refused := 0
+		for port := range srv.maxAssociations {
+			c, _, err := dialFrom(t, srv, "198.51.100.7", 2000+port)
+			if err != nil {
+				var se *ServiceError
+				if !errors.As(err, &se) || se.Class != ErrorClassResource {
+					t.Fatalf("association %d from one source = %v, want a resource refusal", port+1, err)
+				}
+				refused++
+				continue
+			}
+			held = append(held, c)
+		}
+		if len(held) != defaultMaxAssociationsPerSource || refused != srv.maxAssociations-defaultMaxAssociationsPerSource {
+			t.Errorf("one source of %d tries: %d associated, %d refused; want %d associated", srv.maxAssociations, len(held), refused, defaultMaxAssociationsPerSource)
+		}
+		time.Sleep(24 * time.Hour) // the source sends nothing
+		synctest.Wait()
+		other, _, err := dialFrom(t, srv, "203.0.113.9", 3000)
+		if err != nil {
+			t.Fatalf("another source while one holds its share idle for a day: %v", err)
+		}
+		if _, err := other.Identify(context.Background()); err != nil {
+			t.Errorf("Identify from another source: %v", err)
+		}
+		_ = other.Close(context.Background())
+		for _, c := range held {
+			_ = c.Abort(context.Background())
+		}
+		_ = srv.Shutdown(context.Background())
+	})
+}
+
+// IPv6 sources share by their /64: two addresses of one /64 count as one
+// source, another /64 as another. An IPv4-mapped IPv6 address is its
+// IPv4 address.
+func TestServer_SourceShareGroupsIPv6By64(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewServer(ServerOptions{MaxAssociationsPerSource: 2})
+		var held []*Client
+		for i, host := range []string{"2001:db8::1", "2001:db8::2"} {
+			c, _, err := dialFrom(t, srv, host, 1000+i)
+			if err != nil {
+				t.Fatalf("association from %s: %v", host, err)
+			}
+			held = append(held, c)
+		}
+		if _, _, err := dialFrom(t, srv, "2001:db8::ffff", 1002); !errors.Is(err, ErrAssociationFailed) {
+			t.Errorf("a third address of the /64 = %v, want a refusal", err)
+		}
+		c, _, err := dialFrom(t, srv, "2001:db8:0:1::1", 1003)
+		if err != nil {
+			t.Errorf("another /64: %v", err)
+		} else {
+			held = append(held, c)
+		}
+		for _, c := range held {
+			_ = c.Close(context.Background())
+		}
+		_ = srv.Shutdown(context.Background())
+	})
+}
+
 // The option sets the server's per-source limit; zero and negative values
-// set none.
+// mean the default, 8: no value removes it.
 func TestServerOptions_MaxAssociationsPerSource(t *testing.T) {
-	for v, want := range map[int]int{0: 0, -1: -1, 3: 3} {
+	for v, want := range map[int]int{0: defaultMaxAssociationsPerSource, -1: defaultMaxAssociationsPerSource, 3: 3, 1000: 1000} {
 		if got := NewServer(ServerOptions{MaxAssociationsPerSource: v}).maxPerSource; got != want {
 			t.Errorf("MaxAssociationsPerSource %d: maxPerSource %d, want %d", v, got, want)
 		}
 	}
-	if s := sourceOf("192.0.2.1:102"); s != "192.0.2.1" {
-		t.Errorf("sourceOf(host:port) = %q", s)
-	}
-	if s := sourceOf("pipe"); s != "pipe" {
-		t.Errorf("sourceOf(no port) = %q", s)
+	for remote, want := range map[string]string{
+		"192.0.2.1:102":           "192.0.2.1",
+		"[::ffff:192.0.2.1]:102":  "192.0.2.1",
+		"[2001:db8::1]:102":       "2001:db8::/64",
+		"[2001:db8::2:3:4:5]:102": "2001:db8::/64",
+		"[fe80::1%eth0]:102":      "fe80::/64",
+		"[2001:db8:0:1::1]:102":   "2001:db8:0:1::/64",
+		"pipe":                    "pipe",
+		"host.example:102":        "host.example",
+	} {
+		if got := sourceOf(remote); got != want {
+			t.Errorf("sourceOf(%q) = %q, want %q", remote, got, want)
+		}
 	}
 }
 

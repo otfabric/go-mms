@@ -6,6 +6,25 @@ page has the changes that can stop a working installation, and what to do about 
 The library stays on v1. Changes that contain what one peer or one callback can hold
 are in minor releases, and have no option to restore the behaviour before.
 
+## To v1.21.2
+
+`ServerOptions.MaxAssociationsPerSource` is 8 by default, and an IPv6 source is
+its /64. No value removes the share.
+
+| Change | Who notices | What to do |
+|---|---|---|
+| One source (an IPv4 address, or an IPv6 /64) holds at most 8 associations at a time by default; the next one from it is refused like one beyond `MaxAssociations` (logged with limit `MaxAssociationsPerSource`, `Serve` returns an error matching `ErrLimitReached`). Zero or a negative value means 8; before, they meant no limit, the default | Servers that serve more than 8 associations at a time from one address or one IPv6 /64: a gateway, a proxy or NAT in front of many clients, or tests that connect many clients over real TCP from one host | Set `MaxAssociationsPerSource` to the number one source needs; `MaxAssociations` or more lets one source take every slot (example below) |
+| IPv6 sources are counted by their /64 for `MaxAssociationsPerSource`, as `iso.Listener` groups its peers; before, each address on its own | Servers with a per-source limit and IPv6 clients that share a /64 | Raise the limit for such networks |
+
+Allowing one gateway more associations:
+
+```go
+srv := mms.NewServer(mms.ServerOptions{
+	MaxAssociations:          100,
+	MaxAssociationsPerSource: 32, // a gateway in front of up to 32 clients
+})
+```
+
 ## To v1.21.0
 
 No server `Metrics` method runs on an association's goroutine; `Close` drains
