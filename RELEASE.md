@@ -1,5 +1,25 @@
 # go-mms Releases
 
+## v1.21.1
+
+**Date:** 2026-12-05
+**Previous release:** v1.21.0
+
+Built on go-cotp v1.4.4 (was v1.4.2). No exported identifier of go-mms is added, removed or changed, and nothing changes on the wire.
+
+### Dependencies
+
+- go-cotp v1.4.4 (was v1.4.2; go-cotp RELEASE.md, v1.4.3 and v1.4.4). For the COTP handshakes that `transport/iso` runs (`cotp.Accept` in `Listener`, `cotp.Connect` in `Dial` and `DialTCP`):
+  - A failed handshake closes its stream while the handshake's deadline is still set, so a `Close` that flushes to the peer is bounded by that deadline.
+  - `Accept` does not apply a connection decision (`WithConnectionAuthorizer`) that returns after its context ended. It sends no CC and closes the stream.
+  - A stream whose deadline setter or `Close` panics leaves no lock or reference held.
+
+### Testing
+
+- `TestListener_HandshakeTimeoutLogged` (`transport/iso`) runs over pipes in a `testing/synctest` bubble instead of real TCP with a 30 ms handshake timeout. On a loaded machine the healthy client's own handshake could exceed that timeout and be reset. The test asserts the same behaviour: the silent peer is disconnected at the deadline, the Warn record carries its remote address, and a healthy handshake follows. It fails when the timeout's record is not logged.
+
+---
+
 ## v1.21.0
 
 **Date:** 2026-12-05
