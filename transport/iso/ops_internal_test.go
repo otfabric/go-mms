@@ -138,43 +138,50 @@ func TestListen_BadAddress(t *testing.T) {
 	}
 }
 
+// A peer that stays silent past the handshake timeout is disconnected at
+// the deadline and logged at Warn level with its remote address; a healthy
+// client still connects afterwards. Deterministic: the listener runs over
+// pipes in a synctest bubble, so the 30ms deadline is the bubble's clock
+// and the healthy handshake does not race it.
 func TestListener_HandshakeTimeoutLogged(t *testing.T) {
-	var logs syncBuffer
-	ln, addr := startTestListener(t,
-		WithHandshakeTimeout(30*time.Millisecond),
-		WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
-	_ = ln
-	silent, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = silent.Close() }()
-	// The silent peer is disconnected by the listener.
-	_ = silent.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := silent.Read(make([]byte, 1)); err == nil {
-		t.Fatal("silent peer not disconnected")
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for !strings.Contains(logs.String(), "cotp handshake failed") {
-		if time.Now().After(deadline) {
-			t.Fatalf("no handshake warning logged: %q", logs.String())
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 30 * time.Millisecond
+		var logs syncBuffer
+		pl := newPipeListener(4)
+		ln := NewListener(pl, WithHandshakeTimeout(timeout), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+		defer func() { _ = ln.Close() }()
+		go func() {
+			for {
+				tr, err := ln.Accept(context.Background())
+				if err != nil {
+					return
+				}
+				_ = tr.Close()
+			}
+		}()
+
+		silent := silentPeers(t, pl, 1, peerAt("192.0.2.7"))[0]
+		start := time.Now()
+		if _, err := silent.Read(make([]byte, 1)); err == nil {
+			t.Fatal("silent peer not disconnected")
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !strings.Contains(logs.String(), "remote_addr=") {
-		t.Errorf("log lacks remote_addr: %q", logs.String())
-	}
+		if d := time.Since(start); d != timeout {
+			t.Errorf("silent peer disconnected after %v, want the handshake timeout %v", d, timeout)
+		}
+		synctest.Wait() // the record reaches the handler on the listener's goroutine
+		if got := logs.String(); !strings.Contains(got, "cotp handshake failed") || !strings.Contains(got, "level=WARN") {
+			t.Fatalf("no handshake warning logged: %q", got)
+		}
+		if got := logs.String(); !strings.Contains(got, "remote_addr=192.0.2.7") {
+			t.Errorf("log lacks remote_addr: %q", got)
+		}
 
-	// A healthy client still connects after the timeout.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	tr, err := DialTCP(ctx, addr)
-	if err != nil {
-		t.Fatalf("DialTCP after timeout: %v", err)
-	}
-	_ = tr.Close()
+		// A healthy client still connects after the timeout.
+		if err := <-opening(t, pl, peerAt("192.0.2.8")); err != nil {
+			t.Fatalf("handshake after the timeout: %v", err)
+		}
+	})
 }
-
 func TestListener_NoHandshakeTimeout(t *testing.T) {
 	_, addr := startTestListener(t, WithHandshakeTimeout(-1))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
