@@ -83,6 +83,17 @@ var (
 	// [Authenticator] that accepted after [ServerOptions.AssociationTimeout]
 	// or Shutdown. Such a decision refuses. Since v1.13.0.
 	ErrDecisionEnded = errors.New("mms: decision returned after the event that ended it")
+
+	// ErrOutcomeUnknown is matched by the error of a client write whose
+	// [Transport] Send had not returned at its bound: the earlier of
+	// [DialOptions.SendTimeout] and the deadline of the request (or of
+	// Close or Abort). The PDU may or may not have reached the peer, so
+	// whether the peer carried the request out is unknown. The
+	// association ends: the transport is closed, the Send is abandoned
+	// and counted in [Client.CloseStats], and the error also matches
+	// [ErrClosed] and the bound's cause, [context.DeadlineExceeded] for a
+	// deadline. Since v1.20.0.
+	ErrOutcomeUnknown = errors.New("mms: request outcome unknown")
 )
 
 // Phases reported in [ProtocolError.Phase].

@@ -78,10 +78,11 @@ func deadlineClient(t *testing.T, opts DialOptions) (*Client, *deadlineTransport
 }
 
 // The write of a request carries the request's deadline: the caller's, or
-// the one RequestTimeout sets. Without either the write has no deadline.
+// the one RequestTimeout sets, or SendTimeout when it is earlier. Without
+// either the write still has SendTimeout's deadline.
 func TestRequestWriteCarriesDeadline(t *testing.T) {
 	t.Run("caller deadline", func(t *testing.T) {
-		c, dt, _ := deadlineClient(t, DialOptions{})
+		c, dt, _ := deadlineClient(t, DialOptions{SendTimeout: 2 * time.Hour})
 		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 		defer cancel()
 		want, _ := ctx.Deadline()
@@ -93,7 +94,7 @@ func TestRequestWriteCarriesDeadline(t *testing.T) {
 		}
 	})
 	t.Run("RequestTimeout", func(t *testing.T) {
-		c, dt, _ := deadlineClient(t, DialOptions{RequestTimeout: time.Hour})
+		c, dt, _ := deadlineClient(t, DialOptions{RequestTimeout: time.Hour, SendTimeout: 2 * time.Hour})
 		before := time.Now()
 		if _, err := c.Identify(context.Background()); err != nil {
 			t.Fatal(err)
@@ -103,15 +104,26 @@ func TestRequestWriteCarriesDeadline(t *testing.T) {
 			t.Fatalf("write deadline %v, want one hour after the request", got)
 		}
 	})
-	t.Run("no deadline", func(t *testing.T) {
-		c, dt, _ := deadlineClient(t, DialOptions{})
-		if _, err := c.Identify(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if got := dt.lastDeadline(); !got.IsZero() {
-			t.Fatalf("write deadline %v, want none", got)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		opts DialOptions
+		want time.Duration
+	}{
+		{"no deadline", DialOptions{}, defaultSendTimeout},
+		{"SendTimeout earlier", DialOptions{RequestTimeout: time.Hour, SendTimeout: time.Minute}, time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, dt, _ := deadlineClient(t, tc.opts)
+			before := time.Now()
+			if _, err := c.Identify(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			got := dt.lastDeadline()
+			if got.Before(before.Add(tc.want)) || got.After(time.Now().Add(tc.want)) {
+				t.Fatalf("write deadline %v, want %v after the request", got, tc.want)
+			}
+		})
+	}
 }
 
 // A write that its deadline cuts ends the association: Done closes, Err

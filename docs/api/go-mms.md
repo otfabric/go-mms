@@ -338,6 +338,17 @@ var (
 	// [Authenticator] that accepted after [ServerOptions.AssociationTimeout]
 	// or Shutdown. Such a decision refuses. Since v1.13.0.
 	ErrDecisionEnded = errors.New("mms: decision returned after the event that ended it")
+
+	// ErrOutcomeUnknown is matched by the error of a client write whose
+	// [Transport] Send had not returned at its bound: the earlier of
+	// [DialOptions.SendTimeout] and the deadline of the request (or of
+	// Close or Abort). The PDU may or may not have reached the peer, so
+	// whether the peer carried the request out is unknown. The
+	// association ends: the transport is closed, the Send is abandoned
+	// and counted in [Client.CloseStats], and the error also matches
+	// [ErrClosed] and the bound's cause, [context.DeadlineExceeded] for a
+	// deadline. Since v1.20.0.
+	ErrOutcomeUnknown = errors.New("mms: request outcome unknown")
 )
 ```
 
@@ -1074,7 +1085,7 @@ Close is idempotent: the first call performs the conclude handshake; subsequent 
 func (c *Client) CloseStats() CloseStats
 ```
 
-CloseStats returns the accounting of Close and Abort. It is zero until one of them is called.
+CloseStats returns the accounting of Close and Abort. It is zero until one of them is called or a Send is abandoned at [DialOptions.SendTimeout](#func-dialoptions-sendtimeout).
 
 #### func (Client) DefineNamedVariableList
 
@@ -1509,7 +1520,8 @@ type CloseStats struct {
 	// Abort stopped waiting for while they still ran: an application
 	// callback on a delivery goroutine, the reader in a [Transport]'s
 	// Receive that had not returned, or a Transport's Close that had not
-	// returned.
+	// returned; and the Transport's Send calls that had not returned at
+	// [DialOptions.SendTimeout], also before Close or Abort was called.
 	Abandoned uint64
 
 	// Running is the number of the abandoned goroutines that still run
@@ -1772,6 +1784,23 @@ type DialOptions struct {
 	// are counted in [Client.CloseStats]. Zero or a negative value means
 	// 5s; no value makes the wait unbounded.
 	DrainTimeout time.Duration
+
+	// SendTimeout bounds each call of the [Transport]'s Send, whatever
+	// its context: the Send runs on a goroutine of its own, its context
+	// carries the earlier of SendTimeout and the request's deadline, and
+	// the client waits for it no longer than that (and, for the PDUs of
+	// Dial, Close and Abort, no longer than their context). A Send that
+	// has not returned by then is abandoned and counted in
+	// [Client.CloseStats]; the association ends and the transport is
+	// closed. A request whose Send was abandoned fails with an error
+	// matching [ErrOutcomeUnknown]: the PDU may have reached the peer. A
+	// Transport that honours its context (transport/iso does) returns at
+	// the deadline itself; the bound is for one that does not. A write
+	// of a large PDU over a slow link needs a SendTimeout above the time
+	// it takes. Zero or a negative value means 5s; no value makes a write
+	// unbounded. Before v1.20.0 a write without a request deadline had
+	// none. Since v1.20.0.
+	SendTimeout time.Duration
 
 	// ReportQueue sizes the queue through which the client delivers
 	// InformationReports to the [InformationReportHandler]: one goroutine
@@ -3263,10 +3292,13 @@ type Server struct {
 
 	// drainTimeout is ServerOptions.DrainTimeout.
 
-	// wlogger logs for the goroutines that other work waits for: the
-	// accept loop and the join of ListenAndServe, and Shutdown. Its
-	// records go through lane, so that these goroutines never call the
-	// application's slog.Handler.
+	// logs carries every record of the server to the application's
+	// slog.Handler (logger is built on it): no goroutine of the server,
+	// in particular none that holds a MaxAssociations slot or that other
+	// work waits for, calls the handler.
+
+	// events carries the calls of ServerOptions.SecurityEvents, for the
+	// same reason.
 
 }
 ```
@@ -3315,7 +3347,15 @@ Connections returns a snapshot of currently active server connections. Each [Ser
 func (s *Server) DroppedLogRecords() uint64
 ```
 
-DroppedLogRecords returns how many records of the accept loop, the join of [Server.ListenAndServe](#func-server-listenandserve) and [Server.Shutdown](#func-server-shutdown) were not handed to [ServerOptions.Logger](#func-serveroptions-logger): the queue was full, or the handler panicked or called runtime.Goexit.
+DroppedLogRecords returns how many records of the server were not handed to [ServerOptions.Logger](#func-serveroptions-logger): the queue was full, or the handler panicked or called runtime.Goexit.
+
+#### func (Server) DroppedSecurityEvents
+
+```go
+func (s *Server) DroppedSecurityEvents() uint64
+```
+
+DroppedSecurityEvents returns how many events were not handed to [ServerOptions.SecurityEvents](#func-serveroptions-securityevents): the queue was full, or the function called runtime.Goexit. Since v1.20.0.
 
 #### func (Server) HandleIdentify
 
@@ -3562,13 +3602,15 @@ type ServerOptions struct {
 	// transport/iso logging — use iso.WithLogger on the listener
 	// separately (see OBSERVABILITY.md).
 	//
-	// The records of the accept loop and the join of
-	// [Server.ListenAndServe] and those of [Server.Shutdown] are handed
-	// to the handler on a goroutine of their own (at most 256 queued; a
-	// record that finds the queue full, or whose Handle panics, is
-	// dropped and counted in [Server.DroppedLogRecords]), so a handler
-	// that blocks never holds accepting or Shutdown. The records of an
-	// association are written on that association's goroutine.
+	// Every record of the server is handed to the handler on a goroutine
+	// of the server's own, in order (at most 256 queued; a record that
+	// finds the queue full, or whose Handle panics or calls
+	// runtime.Goexit, is dropped and counted in
+	// [Server.DroppedLogRecords]), so a handler that blocks holds no
+	// association, no MaxAssociations slot, no accepting and no
+	// Shutdown. Enabled, WithAttrs and WithGroup of the handler are also
+	// called there. Before v1.20.0 the records of an association were
+	// written on that association's goroutine.
 	Logger *slog.Logger
 
 	// Authenticate is called during association establishment to
@@ -3588,12 +3630,14 @@ type ServerOptions struct {
 	// the server detects: associations accepted, refused and closed, the
 	// decisions of the Authenticator and the Authorizer, the Rejects it
 	// sends, and callbacks that called runtime.Goexit (see
-	// [SecurityEventKind]). It is called synchronously on the goroutine
-	// of the association's [Server.Serve]: while it runs, that
-	// association waits, so it must return at once; an application that
-	// forwards the events owns the queue and counts what it drops. A
-	// panic in it is logged and changes nothing the server does; the
-	// event is a copy. Since v1.13.0.
+	// [SecurityEventKind]). It is called on a goroutine of the server's
+	// own, in the order the events happened, never on a goroutine that
+	// serves an association or holds a MaxAssociations slot: at most 256
+	// events wait; one beyond, or one whose call ends in runtime.Goexit,
+	// is dropped and counted in [Server.DroppedSecurityEvents]. A panic
+	// in it is logged and changes nothing the server does; the event is
+	// a copy. Since v1.13.0; before v1.20.0 it was called on the
+	// association's goroutine, and a Goexit in it ended the association.
 	SecurityEvents func(SecurityEvent)
 
 	// FileProvider, if set, enables MMS file services (FileOpen,

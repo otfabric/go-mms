@@ -1,5 +1,55 @@
 # go-mms Releases
 
+## v1.20.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.19.0
+
+Application logging and security events never run while a shared admission place is held, and a client's `Transport.Send` is bounded by the library (otfabric/engineering ADR-0021; CONC-R01 and CONC-R02). On the server, every log record and every `SecurityEvents` call runs on a goroutine of the server's own, and an association gives its `MaxAssociations` slot back before the application is told that it ended or was refused. On an `iso.Listener`, log records and `WithSecurityEvents` run on a goroutine of the listener's own, after the handshake place was given back, and a handshake goroutine that lingers past its deadline keeps no handshake place. Minor: defaults and goroutines change, with no option that restores the behaviour before (see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1200)). New `DialOptions.SendTimeout`, `ErrOutcomeUnknown`, `Server.DroppedSecurityEvents`, `ListenerStats.DroppedEvents`.
+
+The policy pin is not moved in this release.
+
+### Breaking
+
+- **Every record of the server reaches the `slog.Handler` on a goroutine of the server**, in order, after the event; the handler's `Enabled`, `WithAttrs` and `WithGroup` are called there too. Before, the records of an association were written on its goroutine, with its `MaxAssociations` slot held. Those that do not fit (256 queued), or whose handler panics or calls `runtime.Goexit`, are counted in `Server.DroppedLogRecords`. Who notices: tests that read the log right after a request or an association ended.
+- **`ServerOptions.SecurityEvents` is called on a goroutine of the server**, in order, after the event; before, synchronously on the association's goroutine, where a `runtime.Goexit` in it ended the association. One that calls `runtime.Goexit` now loses its event, counted in `Server.DroppedSecurityEvents`; a panic is logged as before.
+- **An `iso.Listener` hands its log records (`WithLogger`) and `WithSecurityEvents` reports to the application on a goroutine of its own**, after the connection was closed and its handshake place given back; before, on the handshake goroutine, inside the opening. At most 256 wait; `ListenerStats.DroppedEvents` counts those dropped.
+- **A lingering handshake goroutine keeps no handshake place.** At its deadline or at `Close` a connection whose opening has not ended gives its place back, however many goroutines linger; each keeps its peer's share (8 per peer). Before, at most 64 lingered and a further connection at its deadline kept its place until its goroutine returned. `ListenerStats.Lingering` is no longer capped at 64.
+- **Each client `Transport.Send` is bounded by `DialOptions.SendTimeout`** (5 s by default) as well as the request's deadline, on a goroutine of its own; a write without a request deadline now has one. A Send that has not returned at its bound is abandoned and counted in `Client.CloseStats`, the association ends, and the request fails with an error matching `ErrOutcomeUnknown`, `ErrClosed` and `context.DeadlineExceeded`. `Close` and `Abort` send no PDU on an association that already ended.
+
+### Consumers
+
+go-iec61850, iec61850-explorer, iec61850ctl and go-mms-trace build unchanged (no API removed). Tests of them that read a server's log or security events right after the event must wait for them. A consumer that writes PDUs taking longer than 5 s sets `SendTimeout`.
+
+### Added
+
+- `DialOptions.SendTimeout`, `ErrOutcomeUnknown`.
+- `Server.DroppedSecurityEvents`.
+- `ListenerStats.DroppedEvents` (`transport/iso`).
+
+### Changed
+
+- An association gives its `MaxAssociations` slot back when it ends, and when its authentication is refused, before its records, `SecurityEvents`, `Metrics` and the `FileProvider`'s `Close` of its handles run.
+- The bounded queues of the server and the listener share one implementation (`internal/lane`); the handler's `WithAttrs` and `WithGroup` are applied on the queue's goroutine.
+- `ListenerStats.Lingering` counts lingering goroutines without a cap; the `maxLingering` bound is gone.
+
+### Documentation
+
+ERRORS.md (`ErrOutcomeUnknown`), OBSERVABILITY.md (the server's and the listener's lanes), RACE_NOTES.md (application callbacks), TIMEOUT_AND_CLOSE.md (listener, server; tested scenarios), KNOWN_LIMITATIONS.md, LIMITS.md, ARCHITECTURE.md, API.md, TESTING.md (C1, C5, C6, C10 rows), docs/upgrading.md (To v1.20.0), the documentation of `ServerOptions.Logger`, `ServerOptions.SecurityEvents`, `DialOptions.SendTimeout`, `ErrOutcomeUnknown`, `iso.WithLogger`, `iso.WithSecurityEvents`, `Listener`, `ListenerStats`; docs/api.
+
+### Testing
+
+Deterministic with gates and `testing/synctest`. Each of these fails at v1.19.0 and passes now:
+
+- `TestServer_HeldEndOfAssociationCallbackHoldsNoSlot` (8 cases: a held log record of a refused or ended association, a held `SecurityEvents` and a held `Metrics` call; with `MaxAssociations` 1 the next peer associates meanwhile).
+- `TestServer_SecurityEventsGoexitAndPanicOnTheirGoroutine`.
+- `TestListener_LingeringKeepsNoHandshakePlace`, `TestListener_BlockedSecurityEventsHoldsNoPlace`, `TestListener_BlockedLogHandlerHoldsNoPlace` (`transport/iso`).
+- `TestSend_HeldSendFailsAtSendTimeout`, `TestSend_HeldSendBoundsCloseAndAbort` (`Close`, `Abort`).
+
+New for the new behaviour: `TestServer_HeldHandlerHoldsOnlyItsAssociation` (a request handler holds its own association only; `Shutdown` bounds and counts it), `TestSend_ReturnAtTheBoundNotAbandoned`, `TestSend_ExitAtTheBoundNotAbandoned`, `TestSend_HeldAssociationRequestFailsDial` (the association request's `Send` bounded in `Dial` and `NewClient`), `TestLane_*` (`internal/lane`), `TestServer_DroppedSecurityEvents` (`e2e`). Changed: `TestRequestWriteCarriesDeadline` (SendTimeout caps the write's deadline), `TestCloseBoundedByContextWhileWriteStalled` and `TestReaderExitClosesTransport` (the stalled request has no deadline), `TestGoexit_ServerCallbacks` (a `SecurityEvents` that calls `runtime.Goexit` no longer ends the association); tests that read the server's log or security events wait for its queues. Replaced: `TestListener_LingeringIsBounded`, `TestListener_BlockedSecurityEventsGivesBackItsPlaceAtTheDeadline`, `TestLogLane_*`.
+
+---
+
 ## v1.19.0
 
 **Date:** 2026-12-05

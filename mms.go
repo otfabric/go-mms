@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -456,9 +457,11 @@ func (c *Client) Abort(ctx context.Context) error {
 	// A send stuck behind a slow peer must not block Abort past ctx: the
 	// transport is closed when ctx is done, which fails the send.
 	// ARU-PPDU carrying ABRT source acse-service-user (ISO 8823-1).
-	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
-	_ = c.sendControl(ctx, isostack.EncodeAbort())
-	stop()
+	if c.associationEnded() == nil {
+		stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
+		_ = c.sendControl(ctx, isostack.EncodeAbort())
+		stop()
+	}
 
 	c.tracker.Close(ErrClosed)
 	c.readerCancel()
@@ -652,6 +655,12 @@ func (c *Client) Negotiated() NegotiatedParameters {
 }
 
 func (c *Client) conclude(ctx context.Context) error {
+	// An association that already ended takes no Conclude: its
+	// transport is closed, and a Send of a custom Transport that ignores
+	// Close would only hold Close until SendTimeout.
+	if ended := c.associationEnded(); ended != nil {
+		return fmt.Errorf("mms: conclude: association ended: %w", ended)
+	}
 	concludeReq := codec.MarshalConcludeRequest()
 	data := isostack.EncodeDataRequest(concludeReq)
 
@@ -1002,8 +1011,9 @@ var errRequestEnded = errors.New("mms: request ended before it was sent")
 // every other request on the association. Instead the write runs on its
 // own goroutine and send returns when ctx is done; a write that has not
 // started by then is skipped. The deadline of ctx (RequestTimeout
-// included) does bound the write, as in transport/iso. A write that fails,
-// or that the deadline cuts, leaves the association unusable, so the
+// included), or SendTimeout when earlier, does bound the write, also for
+// a Transport whose Send ignores it (sendBounded). A write that fails,
+// or that the bound cuts, leaves the association unusable, so the
 // transport is closed, which stops the reader and fails the other pending
 // requests with ErrClosed. onWire reports whether the PDU was (or may
 // still be) written: false only when the write was skipped.
@@ -1044,8 +1054,8 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 		wctx, cancel := writeContext(ctx)
 		defer cancel()
 		reserved = c.reserveSendHook()
-		err := c.conn.Send(wctx, data)
-		if err != nil {
+		err := c.sendBounded(wctx, data)
+		if err != nil && !errors.Is(err, ErrOutcomeUnknown) {
 			_ = c.conn.Close()
 			err = classify(fmt.Errorf("mms: send request: %w", err), ErrClosed)
 		}
@@ -1709,7 +1719,7 @@ func (c *Client) writeControl(ctx context.Context, data []byte, observe bool) er
 			c.obs.fill(nil, 0) // the transport's Send did not return
 		}
 	}()
-	err := c.conn.Send(ctx, data)
+	err := c.sendBounded(ctx, data)
 	c.releaseSend()
 	hooked = true
 	if !observe && c.obs != nil {
@@ -1719,6 +1729,115 @@ func (c *Client) writeControl(ctx context.Context, data []byte, observe bool) er
 	c.sendHook(data, reserved)
 	return err
 }
+
+// sendBounded calls the Transport's Send on a goroutine of its own and
+// waits for it at most DialOptions.SendTimeout, and until ctx ends: a
+// custom Transport whose Send ignores both its context and Close cannot
+// hold the caller (a request's writer, Dial, Close or Abort). When Send
+// has not returned by then, it is abandoned and counted, the association
+// ends (sendAbandoned) and the error matches ErrOutcomeUnknown, ErrClosed
+// and the cause (context.DeadlineExceeded at SendTimeout). A Send that
+// calls runtime.Goexit ends the calling goroutine as before, as if it had
+// run there.
+func (c *Client) sendBounded(ctx context.Context, data []byte) error {
+	sctx, cancel := context.WithTimeoutCause(ctx, c.sendTimeout(), errSendTimeout)
+	defer cancel()
+	const (
+		running int32 = iota
+		returned
+		abandoned
+	)
+	var state atomic.Int32
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		ok := false
+		defer func() {
+			if !ok {
+				close(exited)
+			}
+			if !state.CompareAndSwap(running, returned) {
+				c.shutdown.sendsRunning.Add(-1)
+			}
+		}()
+		err := c.conn.Send(sctx, data)
+		ok = true
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-exited:
+		runtime.Goexit()
+	case <-sctx.Done():
+	}
+	if testHookSendBound != nil {
+		testHookSendBound()
+	}
+	c.shutdown.sendsRunning.Add(1)
+	if !state.CompareAndSwap(running, abandoned) {
+		// Send returned (or exited) as the bound came.
+		c.shutdown.sendsRunning.Add(-1)
+		select {
+		case err := <-done:
+			return err
+		case <-exited:
+			runtime.Goexit()
+		}
+	}
+	c.shutdown.sends.Add(1)
+	err := classify(fmt.Errorf("mms: send not returned: %w", context.Cause(sctx)), ErrOutcomeUnknown, ErrClosed)
+	c.sendAbandoned(err)
+	return err
+}
+
+// associationEnded returns why the association ended (the reader stopped
+// on an error, or a Send was abandoned), or nil.
+func (c *Client) associationEnded() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readerErr
+}
+
+// sendAbandoned ends the association after a Send was abandoned: the
+// pending requests fail with err, nothing more is written, the reader is
+// cancelled and the transport closed on a goroutine of its own (its
+// Close may not return either). The record goes through the observation
+// queue. During the association (Dial or NewClient) there is no tracker
+// and no reader yet: the transport is closed and the error returned.
+func (c *Client) sendAbandoned(err error) {
+	c.mu.Lock()
+	if c.readerErr == nil {
+		c.readerErr = err
+	}
+	c.mu.Unlock()
+	if c.tracker != nil {
+		c.tracker.Close(err)
+	}
+	if c.readerCancel != nil {
+		c.readerCancel()
+	}
+	c.closeConn()
+	c.rlog().Warn("mms: ending association: transport Send not returned", "timeout", c.sendTimeout())
+}
+
+// testHookSendBound, when set by a test, runs when a Send's bound ended,
+// before the Send is abandoned.
+var testHookSendBound func()
+
+// errSendTimeout is the cause of a Send's bound when SendTimeout ended
+// it. It matches context.DeadlineExceeded.
+var errSendTimeout = fmt.Errorf("send not returned within DialOptions.SendTimeout: %w", context.DeadlineExceeded)
+
+func (c *Client) sendTimeout() time.Duration {
+	if d := c.opts.SendTimeout; d > 0 {
+		return d
+	}
+	return defaultSendTimeout
+}
+
+// defaultSendTimeout is the default of DialOptions.SendTimeout.
+const defaultSendTimeout = 5 * time.Second
 
 // holdRelease takes, before Close sends the Conclude and while the reader
 // runs, a place in the observation queue for the RawHook observations of

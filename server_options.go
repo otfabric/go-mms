@@ -17,13 +17,15 @@ type ServerOptions struct {
 	// transport/iso logging — use iso.WithLogger on the listener
 	// separately (see OBSERVABILITY.md).
 	//
-	// The records of the accept loop and the join of
-	// [Server.ListenAndServe] and those of [Server.Shutdown] are handed
-	// to the handler on a goroutine of their own (at most 256 queued; a
-	// record that finds the queue full, or whose Handle panics, is
-	// dropped and counted in [Server.DroppedLogRecords]), so a handler
-	// that blocks never holds accepting or Shutdown. The records of an
-	// association are written on that association's goroutine.
+	// Every record of the server is handed to the handler on a goroutine
+	// of the server's own, in order (at most 256 queued; a record that
+	// finds the queue full, or whose Handle panics or calls
+	// runtime.Goexit, is dropped and counted in
+	// [Server.DroppedLogRecords]), so a handler that blocks holds no
+	// association, no MaxAssociations slot, no accepting and no
+	// Shutdown. Enabled, WithAttrs and WithGroup of the handler are also
+	// called there. Before v1.20.0 the records of an association were
+	// written on that association's goroutine.
 	Logger *slog.Logger
 
 	// Authenticate is called during association establishment to
@@ -43,12 +45,14 @@ type ServerOptions struct {
 	// the server detects: associations accepted, refused and closed, the
 	// decisions of the Authenticator and the Authorizer, the Rejects it
 	// sends, and callbacks that called runtime.Goexit (see
-	// [SecurityEventKind]). It is called synchronously on the goroutine
-	// of the association's [Server.Serve]: while it runs, that
-	// association waits, so it must return at once; an application that
-	// forwards the events owns the queue and counts what it drops. A
-	// panic in it is logged and changes nothing the server does; the
-	// event is a copy. Since v1.13.0.
+	// [SecurityEventKind]). It is called on a goroutine of the server's
+	// own, in the order the events happened, never on a goroutine that
+	// serves an association or holds a MaxAssociations slot: at most 256
+	// events wait; one beyond, or one whose call ends in runtime.Goexit,
+	// is dropped and counted in [Server.DroppedSecurityEvents]. A panic
+	// in it is logged and changes nothing the server does; the event is
+	// a copy. Since v1.13.0; before v1.20.0 it was called on the
+	// association's goroutine, and a Goexit in it ended the association.
 	SecurityEvents func(SecurityEvent)
 
 	// FileProvider, if set, enables MMS file services (FileOpen,

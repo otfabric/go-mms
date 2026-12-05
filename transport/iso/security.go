@@ -113,13 +113,14 @@ type SecurityEvent struct {
 }
 
 // WithSecurityEvents makes a [Listener] report the facts of
-// [SecurityEventKind] to f. f is called synchronously on the
-// connection's handshake goroutine, after the connection was closed; it
-// must return at once. A report is part of the connection's opening: an
-// f that does not return holds the handshake place until the handshake
-// deadline, like a connection authorizer. A panic in f is logged (with
+// [SecurityEventKind] to f. f is called on a goroutine of the listener's
+// own, in order, after the connection was closed and its handshake place
+// given back: an f that blocks holds no handshake place and no other
+// connection. At most 256 events wait; one beyond is dropped and counted
+// in [ListenerStats.DroppedEvents]. A panic in f is logged (with
 // [WithLogger]) and changes nothing; the event is a copy. Ignored by
-// [Dial] and [DialTCP]. Since v1.13.0.
+// [Dial] and [DialTCP]. Since v1.13.0; before v1.20.0 f was called on the
+// handshake goroutine and held the handshake place.
 func WithSecurityEvents(f func(SecurityEvent)) Option {
 	return func(o *Options) {
 		o.securityEvents = f
@@ -138,18 +139,21 @@ var errCallbackExited = errors.New("iso: a callback called runtime.Goexit")
 // that is a decision point.
 var errServerOption = errors.New("iso: WithConnectionAuthorizer is a Listener option")
 
-// observe reports e to WithSecurityEvents.
+// observe queues the report of e to WithSecurityEvents on the listener's
+// events lane: no goroutine of the listener calls it.
 func (l *Listener) observe(e SecurityEvent) {
 	f := l.opts.securityEvents
 	if f == nil {
 		return
 	}
-	defer func() {
-		if r := recover(); r != nil && l.opts.logger != nil {
-			l.opts.logger.Error("iso: SecurityEvents did not return normally", "value", panicval.String(r), "stack", string(debug.Stack()))
-		}
-	}()
-	f(e)
+	l.events.Put(func() {
+		defer func() {
+			if r := recover(); r != nil && l.log != nil {
+				l.log.Error("iso: SecurityEvents did not return normally", "value", panicval.String(r), "stack", string(debug.Stack()))
+			}
+		}()
+		f(e)
+	})
 }
 
 // onConnect returns the cotp.ServerConfig.OnConnect of a connection, nil
@@ -180,8 +184,8 @@ func (l *Listener) onConnect(conn net.Conn, refused *error) func(context.Context
 			return cotp.AcceptDecision{Action: cotp.ConnectAccept}, nil
 		}
 		*refused = err
-		if l.opts.logger != nil {
-			l.opts.logger.Info("iso: connection refused by the authorizer", "remote_addr", conn.RemoteAddr().String(), "error", err)
+		if l.log != nil {
+			l.log.Info("iso: connection refused by the authorizer", "remote_addr", conn.RemoteAddr().String(), "error", err)
 		}
 		return cotp.AcceptDecision{Action: cotp.ConnectReject, RejectReason: cotp.ReasonNotSpecified}, nil
 	}
@@ -191,8 +195,8 @@ func (l *Listener) onConnect(conn net.Conn, refused *error) func(context.Context
 func (l *Listener) decide(ctx context.Context, authorize func(context.Context, ConnectionRequest) error, req ConnectionRequest) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			if l.opts.logger != nil {
-				l.opts.logger.Error("iso: connection authorizer did not return normally", "remote_addr", req.RemoteAddr.String(), "value", panicval.String(r), "stack", string(debug.Stack()))
+			if l.log != nil {
+				l.log.Error("iso: connection authorizer did not return normally", "remote_addr", req.RemoteAddr.String(), "value", panicval.String(r), "stack", string(debug.Stack()))
 			}
 			err = fmt.Errorf("iso: connection authorizer did not return normally: %s", panicval.String(r))
 		}

@@ -280,6 +280,7 @@ func TestAuthenticatorNotReturningNormally(t *testing.T) {
 		}
 		return AuthResult{Accept: true}, nil
 	}})
+	logs.srv.Store(srv)
 	_, serveErr, err := dialServer(t, srv, DialOptions{})
 	if _, ok := errors.AsType[*RejectionError](err); !ok {
 		t.Fatalf("NewClient = %v, want a RejectionError", err)

@@ -91,6 +91,7 @@ func TestSpec_9506_A12_OrderlyRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	settleObservations(t, c)
 	if err := c.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -117,6 +118,7 @@ func TestSpec_9506_A12_ReleaseTolerance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		settleObservations(t, c)
 		if err := c.Close(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -190,6 +192,7 @@ func TestSpec_9506_A12_ReleaseTolerance(t *testing.T) {
 				srv.sendDataResponse(context.Background(), []byte{asn1util.TagConcludeResponse, 0x00})
 				mt.sendToClient(answer)
 			}()
+			settleObservations(t, c)
 			if err := c.Close(context.Background()); err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
@@ -232,6 +235,7 @@ func TestSpec_9506_24_3_ConcludeErrorAborts(t *testing.T) {
 		srv.handleDataRequest(context.Background())
 		srv.sendDataResponse(context.Background(), concludeErr)
 	}()
+	settleObservations(t, c)
 	err = c.Close(context.Background())
 	se, ok := errors.AsType[*ServiceError](err)
 	if !ok || se.Class != ErrorClassConclude || se.Code != 1 || se.CodeName() != "further-communication-required" {

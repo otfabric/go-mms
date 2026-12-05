@@ -149,7 +149,10 @@ type Listener struct {
 	// handshaken transports, handed to Accept
 	// semaphore of in-flight handshakes
 	// semaphore of handshaken transports waiting for Accept
-	// semaphore of handshake goroutines running after their opening expired
+	// handshake goroutines running after their opening expired
+
+	// events runs the log records and SecurityEvents of the listener;
+	// log queues its records there (nil without WithLogger).
 
 	// taken after a slot's mu, never before
 	// handshaking and lingering connections per peer
@@ -167,7 +170,9 @@ Listener accepts TCP connections, performs the TP0 handshake for each, and retur
 
 Handshakes run concurrently in the background, bounded by [WithHandshakeTimeout](#func-withhandshaketimeout), so a peer that connects and stays silent never blocks other connections. At most 64 connections handshake at a time, at most 8 of them from one peer: an IPv4 address, or an IPv6 /64, which holds every address one host can take. A connection beyond either is closed as soon as it is accepted, and the listener goes on accepting. Handshaken connections wait for Accept outside these places, at most 64; one beyond is closed. [Listener.Stats](#func-listener-stats) counts both.
 
-A connection holds its handshake place for at most the handshake deadline, application code included: at the deadline the listener closes a connection whose opening has not ended and gives its place back, even while a connection authorizer or a tls.Config callback is still running on it; what the callback returns later is discarded. Its goroutine lingers until the callback returns, counted in [ListenerStats.Lingering](#func-listenerstats-lingering), and keeps its peer's share. At most 64 goroutines linger; while all are taken, a further opening that reaches its deadline keeps its place until its goroutine returns, so goroutines stay bounded.
+A connection holds its handshake place for at most the handshake deadline, application code included: at the deadline the listener closes a connection whose opening has not ended and gives its place back, even while a connection authorizer or a tls.Config callback is still running on it; what the callback returns later is discarded. Its goroutine lingers until the callback returns, counted in [ListenerStats.Lingering](#func-listenerstats-lingering), and keeps its peer's share, never a handshake place.
+
+The listener's log records ([WithLogger](#func-withlogger)) and \[SecurityEvent]s ([WithSecurityEvents](#func-withsecurityevents)) are handed to the application on a goroutine of their own, in order, at most 256 queued; one beyond is dropped and counted in [ListenerStats.DroppedEvents](#func-listenerstats-droppedevents). A handler or function that blocks holds no handshake place and no other connection.
 
 Listener implements [mms.TransportListener](https://pkg.go.dev/github.com/otfabric/go-mms#TransportListener).
 
@@ -253,9 +258,16 @@ type ListenerStats struct {
 	// Lingering is the number of handshake goroutines still running now
 	// after their opening ended at its deadline or at [Listener.Close],
 	// for example inside a connection authorizer or a tls.Config callback
-	// that has not returned; at most 64. Each keeps its peer's share until
-	// it returns. Since v1.16.0.
+	// that has not returned. Each keeps its peer's share until it returns,
+	// so a peer has at most 8; none keeps a handshake place. Since
+	// v1.16.0; before v1.20.0 at most 64 lingered and a further opening
+	// that reached its deadline kept its handshake place.
 	Lingering int
+	// DroppedEvents counts the log records and [SecurityEvent]s of the
+	// listener that were not handed to the application: 256 were queued,
+	// or the handler or function called runtime.Goexit or a log handler
+	// panicked. Since v1.20.0.
+	DroppedEvents uint64
 }
 ```
 
@@ -335,7 +347,7 @@ WithHandshakeTimeout bounds the TLS and COTP handshakes of each connection accep
 func WithLogger(l *slog.Logger) Option
 ```
 
-WithLogger sets a structured logger for the ISO transport layer. Used by [Listener](#type-listener) to log per-connection handshake failures and by [DialTCP](#func-dialtcp) and [Dial](#func-dial) to log failed attempts retried under [WithRetry](#func-withretry).
+WithLogger sets a structured logger for the ISO transport layer. Used by [Listener](#type-listener) to log per-connection handshake failures and by [DialTCP](#func-dialtcp) and [Dial](#func-dial) to log failed attempts retried under [WithRetry](#func-withretry). A [Listener](#type-listener) hands its records to the logger's handler on a goroutine of its own, with its SecurityEvents (see [WithSecurityEvents](#func-withsecurityevents)): a handler that blocks holds no handshake place. Before v1.20.0 it was called on the handshake goroutine.
 
 #### func WithMaxTPDULength
 
@@ -359,7 +371,7 @@ WithRetry makes [DialTCP](#func-dialtcp) and [Dial](#func-dial) retry failed att
 func WithSecurityEvents(f func(SecurityEvent)) Option
 ```
 
-WithSecurityEvents makes a [Listener](#type-listener) report the facts of [SecurityEventKind](#type-securityeventkind) to f. f is called synchronously on the connection's handshake goroutine, after the connection was closed; it must return at once. A report is part of the connection's opening: an f that does not return holds the handshake place until the handshake deadline, like a connection authorizer. A panic in f is logged (with [WithLogger](#func-withlogger)) and changes nothing; the event is a copy. Ignored by [Dial](#func-dial) and [DialTCP](#func-dialtcp). Since v1.13.0.
+WithSecurityEvents makes a [Listener](#type-listener) report the facts of [SecurityEventKind](#type-securityeventkind) to f. f is called on a goroutine of the listener's own, in order, after the connection was closed and its handshake place given back: an f that blocks holds no handshake place and no other connection. At most 256 events wait; one beyond is dropped and counted in [ListenerStats.DroppedEvents](#func-listenerstats-droppedevents). A panic in f is logged (with [WithLogger](#func-withlogger)) and changes nothing; the event is a copy. Ignored by [Dial](#func-dial) and [DialTCP](#func-dialtcp). Since v1.13.0; before v1.20.0 f was called on the handshake goroutine and held the handshake place.
 
 #### func WithTLSConfig
 

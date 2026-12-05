@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-mms/internal/lane"
+
 	"github.com/otfabric/go-mms/internal/acse"
 	"github.com/otfabric/go-mms/internal/asn1util"
 	"github.com/otfabric/go-mms/internal/berutil"
@@ -174,12 +176,15 @@ type Server struct {
 	// drainTimeout is ServerOptions.DrainTimeout.
 	drainTimeout time.Duration
 
-	// wlogger logs for the goroutines that other work waits for: the
-	// accept loop and the join of ListenAndServe, and Shutdown. Its
-	// records go through lane, so that these goroutines never call the
-	// application's slog.Handler.
-	wlogger *slog.Logger
-	lane    logLane
+	// logs carries every record of the server to the application's
+	// slog.Handler (logger is built on it): no goroutine of the server,
+	// in particular none that holds a MaxAssociations slot or that other
+	// work waits for, calls the handler.
+	logs lane.Lane
+
+	// events carries the calls of ServerOptions.SecurityEvents, for the
+	// same reason.
+	events lane.Lane
 }
 
 // ServerConn represents an active server-side MMS association. It can
@@ -260,9 +265,8 @@ func NewServer(opts ServerOptions) *Server {
 		listeners: make(map[TransportListener]struct{}),
 		serving:   make(map[*ServerConn]context.CancelCauseFunc),
 	}
-	s.wlogger = logger
 	if opts.Logger != nil {
-		s.wlogger = slog.New(laneHandler{h: logger.Handler(), lane: &s.lane})
+		s.logger = slog.New(lane.NewHandler(logger.Handler(), &s.logs))
 	}
 	return s
 }
@@ -464,6 +468,7 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 		} else if ctx.Err() != nil {
 			err = errors.Join(ctx.Err(), err)
 		}
+		s.releaseSlot(sc)
 		logger.Info("mms: association failed", "error", err)
 		s.metrics.ObserveConnection(ConnectionEvent{Role: RoleServer, State: ConnectionRejected, RemoteAddr: remote, Err: err, AssociationID: sc.id})
 		s.observeConn(sc, SecurityEvent{Kind: SecurityAssociationRefused, Err: err})
@@ -496,6 +501,10 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 	}
 
 	err = c.Serve(svcCtx)
+	// The association has ended: its slot is given back before the
+	// application is told (log, Metrics, SecurityEvents, the
+	// FileProvider's Close of its handles).
+	s.releaseSlot(sc)
 	if err != nil {
 		err = classify(fmt.Errorf("mms: serve: %w", err), ErrClosed)
 		if ctx.Err() != nil {
@@ -564,6 +573,10 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 			// An accept after the association timeout or Shutdown refuses.
 			logger.Warn("mms: authenticator accepted after the association ended", "error", context.Cause(actx))
 			reason = classify(&AuthenticationError{Reason: ErrDecisionEnded.Error()}, ErrDecisionEnded)
+		}
+		if reason != nil {
+			// A refused peer holds no slot while it is told.
+			s.releaseSlot(sc)
 		}
 		s.observeConn(sc, SecurityEvent{Kind: SecurityAuthentication, Err: reason})
 		if reason != nil {
@@ -777,11 +790,11 @@ func (s *Server) takeSlot(sc *ServerConn) bool {
 
 // releaseSlot gives back the slot sc took, if any.
 func (s *Server) releaseSlot(sc *ServerConn) {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
 	if !sc.slot {
 		return
 	}
-	s.connsMu.Lock()
-	defer s.connsMu.Unlock()
 	s.associations--
 	sc.slot = false
 }
@@ -966,7 +979,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		case <-lnsClosed:
 		case <-bound.Done():
 			s.abandoned.Add(1)
-			s.wlogger.Warn("mms: shutdown stopped waiting for a listener to close", "error", bound.Err())
+			s.logger.Warn("mms: shutdown stopped waiting for a listener to close", "error", bound.Err())
 		}
 	}
 	err := bound.Err()
@@ -979,7 +992,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		cancel()
 		conns = append(conns, own)
 	}
-	s.wlogger.Info("mms: server shut down", "aborted", len(conns))
+	s.logger.Info("mms: server shut down", "aborted", len(conns))
 	return err
 }
 
@@ -1003,12 +1016,18 @@ func (s *Server) Abandoned() uint64 {
 	return s.abandoned.Load()
 }
 
-// DroppedLogRecords returns how many records of the accept loop, the
-// join of [Server.ListenAndServe] and [Server.Shutdown] were not handed
-// to [ServerOptions.Logger]: the queue was full, or the handler panicked
-// or called runtime.Goexit.
+// DroppedLogRecords returns how many records of the server were not
+// handed to [ServerOptions.Logger]: the queue was full, or the handler
+// panicked or called runtime.Goexit.
 func (s *Server) DroppedLogRecords() uint64 {
-	return s.lane.dropped.Load()
+	return s.logs.Dropped()
+}
+
+// DroppedSecurityEvents returns how many events were not handed to
+// [ServerOptions.SecurityEvents]: the queue was full, or the function
+// called runtime.Goexit. Since v1.20.0.
+func (s *Server) DroppedSecurityEvents() uint64 {
+	return s.events.Dropped()
 }
 
 // Connections returns a snapshot of currently active server connections.
@@ -1398,7 +1417,7 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 		_ = ln.Close()
 	}()
 
-	s.wlogger.Info("mms: server listening", "addr", ln.Addr().String())
+	s.logger.Info("mms: server listening", "addr", ln.Addr().String())
 	var retry acceptRetry
 	for {
 		conn, err := ln.Accept(ctx)
@@ -1410,7 +1429,7 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 				return ErrServerClosed
 			}
 			if isTemporary(err) && !errors.Is(err, net.ErrClosed) {
-				if !retry.wait(ctx, s.wlogger, err) {
+				if !retry.wait(ctx, s.logger, err) {
 					return ctx.Err()
 				}
 				continue
@@ -1538,7 +1557,7 @@ func (s *Server) joinServes(w *serveSet) {
 		w.mu.Unlock()
 		if n > 0 {
 			s.abandoned.Add(uint64(n))
-			s.wlogger.Warn("mms: ListenAndServe stopped waiting for connections inside application code", "connections", n, "timeout", s.serveJoinTimeout)
+			s.logger.Warn("mms: ListenAndServe stopped waiting for connections inside application code", "connections", n, "timeout", s.serveJoinTimeout)
 		}
 	}
 }

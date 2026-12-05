@@ -103,6 +103,23 @@ type DialOptions struct {
 	// 5s; no value makes the wait unbounded.
 	DrainTimeout time.Duration
 
+	// SendTimeout bounds each call of the [Transport]'s Send, whatever
+	// its context: the Send runs on a goroutine of its own, its context
+	// carries the earlier of SendTimeout and the request's deadline, and
+	// the client waits for it no longer than that (and, for the PDUs of
+	// Dial, Close and Abort, no longer than their context). A Send that
+	// has not returned by then is abandoned and counted in
+	// [Client.CloseStats]; the association ends and the transport is
+	// closed. A request whose Send was abandoned fails with an error
+	// matching [ErrOutcomeUnknown]: the PDU may have reached the peer. A
+	// Transport that honours its context (transport/iso does) returns at
+	// the deadline itself; the bound is for one that does not. A write
+	// of a large PDU over a slow link needs a SendTimeout above the time
+	// it takes. Zero or a negative value means 5s; no value makes a write
+	// unbounded. Before v1.20.0 a write without a request deadline had
+	// none. Since v1.20.0.
+	SendTimeout time.Duration
+
 	// ReportQueue sizes the queue through which the client delivers
 	// InformationReports to the [InformationReportHandler]: one goroutine
 	// of the client drains it, so a handler that takes its time or blocks

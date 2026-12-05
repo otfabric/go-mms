@@ -58,7 +58,7 @@ imports.
 | per-association `Serve` | `Server.ListenAndServe` | its context ends or the association ends; it closes the transport. `ListenAndServe` waits for them at most `ServeJoinTimeout` (5 s by default) after its accept loop stopped, counting one still in application code as abandoned (`Server.Abandoned`); `Shutdown` waits for every `Serve` within its context |
 | abort of one connection | `Server.Shutdown` | the abort finishes (bounded to one second); `Shutdown` waits for all of them |
 | accept loop (one per listener) | first `iso.Listener.Accept` | the listener closes; `Listener.Close` waits for it |
-| handshake, plus a watcher | accept loop, per TCP connection | the handshake ends or times out; at the deadline or `Listener.Close` the watcher closes the connection and gives its handshake place back. `Listener.Close` waits for the watchers and for handshakes whose opening ended, not for a handshake goroutine still in application code, which lingers, counted (`ListenerStats.Lingering`, at most 64), until that code returns |
+| handshake, plus a watcher | accept loop, per TCP connection | the handshake ends or times out; at the deadline or `Listener.Close` the watcher closes the connection and gives its handshake place back. `Listener.Close` waits for the watchers and for handshakes whose opening ended, not for a handshake goroutine still in application code, which lingers, counted (`ListenerStats.Lingering`), with its peer's share and no handshake place, until that code returns. Log records and security events go to a lane of the listener |
 
 `Serve` blocks, so a caller without `ListenAndServe` runs it on its own
 goroutine. Who closes the transport, and in what order, is in

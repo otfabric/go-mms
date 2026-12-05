@@ -7,12 +7,15 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/otfabric/go-mms/internal/lane"
 
 	"github.com/otfabric/go-cotp"
 	mms "github.com/otfabric/go-mms"
@@ -28,15 +31,13 @@ const defaultHandshakeTimeout = 10 * time.Second
 // IPv6 /64, see peerPrefix), lingering goroutines included. A connection
 // beyond either is closed when it is accepted. Handshaken connections
 // waiting for Accept do not count: maxAdmitted limits them, and one beyond
-// it is closed after its handshake. maxLingering limits the handshake
-// goroutines still running after their opening ended at its deadline or
-// at Close; while all are taken, an opening that reaches its deadline
-// keeps its handshake place until its goroutine returns.
+// it is closed after its handshake. A handshake goroutine still running
+// after its opening ended at its deadline or at Close (lingering) keeps
+// no handshake place, only its peer's share.
 const (
 	maxPendingHandshakes = 64
 	maxPendingPerPeer    = 8
 	maxAdmitted          = 64
-	maxLingering         = 64
 )
 
 // ipv6PeerBits is the prefix length that groups IPv6 peers: unicast
@@ -72,9 +73,16 @@ type ListenerStats struct {
 	// Lingering is the number of handshake goroutines still running now
 	// after their opening ended at its deadline or at [Listener.Close],
 	// for example inside a connection authorizer or a tls.Config callback
-	// that has not returned; at most 64. Each keeps its peer's share until
-	// it returns. Since v1.16.0.
+	// that has not returned. Each keeps its peer's share until it returns,
+	// so a peer has at most 8; none keeps a handshake place. Since
+	// v1.16.0; before v1.20.0 at most 64 lingered and a further opening
+	// that reached its deadline kept its handshake place.
 	Lingering int
+	// DroppedEvents counts the log records and [SecurityEvent]s of the
+	// listener that were not handed to the application: 256 were queued,
+	// or the handler or function called runtime.Goexit or a log handler
+	// panicked. Since v1.20.0.
+	DroppedEvents uint64
 }
 
 // Listener accepts TCP connections, performs the TP0 handshake for each,
@@ -95,10 +103,14 @@ type ListenerStats struct {
 // back, even while a connection authorizer or a tls.Config callback is
 // still running on it; what the callback returns later is discarded. Its
 // goroutine lingers until the callback returns, counted in
-// [ListenerStats.Lingering], and keeps its peer's share. At most 64
-// goroutines linger; while all are taken, a further opening that reaches
-// its deadline keeps its place until its goroutine returns, so goroutines
-// stay bounded.
+// [ListenerStats.Lingering], and keeps its peer's share, never a
+// handshake place.
+//
+// The listener's log records ([WithLogger]) and [SecurityEvent]s
+// ([WithSecurityEvents]) are handed to the application on a goroutine of
+// their own, in order, at most 256 queued; one beyond is dropped and
+// counted in [ListenerStats.DroppedEvents]. A handler or function that
+// blocks holds no handshake place and no other connection.
 //
 // Listener implements [mms.TransportListener].
 type Listener struct {
@@ -109,7 +121,12 @@ type Listener struct {
 	ready     chan mms.Transport // handshaken transports, handed to Accept
 	pending   chan struct{}      // semaphore of in-flight handshakes
 	admitted  chan struct{}      // semaphore of handshaken transports waiting for Accept
-	lingering chan struct{}      // semaphore of handshake goroutines running after their opening expired
+	lingering atomic.Int64       // handshake goroutines running after their opening expired
+
+	// events runs the log records and SecurityEvents of the listener;
+	// log queues its records there (nil without WithLogger).
+	events lane.Lane
+	log    *slog.Logger
 
 	peerMu sync.Mutex           // taken after a slot's mu, never before
 	peers  map[netip.Prefix]int // handshaking and lingering connections per peer
@@ -139,17 +156,20 @@ func Listen(addr string, opts ...Option) (*Listener, error) {
 // This is useful when the caller manages the TCP listener directly (e.g.
 // for testing, custom bind logic, or fault injection).
 func NewListener(ln net.Listener, opts ...Option) *Listener {
-	return &Listener{
-		ln:        ln,
-		opts:      applyOptions(opts),
-		ready:     make(chan mms.Transport),
-		pending:   make(chan struct{}, maxPendingHandshakes),
-		admitted:  make(chan struct{}, maxAdmitted),
-		lingering: make(chan struct{}, maxLingering),
-		peers:     make(map[netip.Prefix]int),
-		done:      make(chan struct{}),
-		closed:    make(chan struct{}),
+	l := &Listener{
+		ln:       ln,
+		opts:     applyOptions(opts),
+		ready:    make(chan mms.Transport),
+		pending:  make(chan struct{}, maxPendingHandshakes),
+		admitted: make(chan struct{}, maxAdmitted),
+		peers:    make(map[netip.Prefix]int),
+		done:     make(chan struct{}),
+		closed:   make(chan struct{}),
 	}
+	if lg := l.opts.logger; lg != nil {
+		l.log = slog.New(lane.NewHandler(lg.Handler(), &l.events))
+	}
+	return l
 }
 
 // Accept returns the next connection that completed the TCP, optional
@@ -290,7 +310,7 @@ type slot struct {
 	state     slotState
 	place     bool // holds a handshake place
 	share     bool // holds a share of its peer
-	lingering bool // holds a lingering place
+	lingering bool // counted in the listener's lingering goroutines
 	waited    bool // counted in the listener's handshakes
 }
 
@@ -318,30 +338,23 @@ func (s *slot) end(ctx context.Context) bool {
 }
 
 // expire ends the opening at its deadline or at Close if it has not
-// ended. It reports whether it did, and whether the slot keeps its
-// handshake place because no lingering place was free; at Close the
-// place is always given back.
-func (s *slot) expire(timedOut bool) (expired, held bool) {
+// ended, and reports whether it did. The handshake place is given back at
+// once; the goroutine, if it still runs, lingers with its peer's share.
+func (s *slot) expire(timedOut bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state != slotOpening {
-		return false, false
+		return false
 	}
 	s.state = slotExpired
 	close(s.expired)
 	if timedOut {
 		s.l.timedOut.Add(1)
 	}
-	select {
-	case s.l.lingering <- struct{}{}:
-		s.lingering = true
-	default:
-		if !s.l.isClosed() {
-			return true, true
-		}
-	}
+	s.lingering = true
+	s.l.lingering.Add(1)
 	s.abandonLocked()
-	return true, false
+	return true
 }
 
 // openingDone gives the handshake place and the peer's share back once
@@ -351,14 +364,6 @@ func (s *slot) openingDone() {
 	defer s.mu.Unlock()
 	s.releasePlaceLocked()
 	s.releaseShareLocked()
-}
-
-// abandon gives back the handshake place of an expired slot whose
-// goroutine still runs, and ends Close's wait for it.
-func (s *slot) abandon() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.abandonLocked()
 }
 
 func (s *slot) abandonLocked() {
@@ -392,7 +397,7 @@ func (s *slot) exit() {
 	}
 	if s.lingering {
 		s.lingering = false
-		<-s.l.lingering
+		s.l.lingering.Add(-1)
 	}
 	s.releaseShareLocked()
 	close(s.done)
@@ -408,7 +413,8 @@ func (l *Listener) Stats() ListenerStats {
 		RefusedPeer:     l.refusedPeer.Load(),
 		RefusedAdmitted: l.refusedAdmitted.Load(),
 		TimedOut:        l.timedOut.Load(),
-		Lingering:       len(l.lingering),
+		Lingering:       int(l.lingering.Load()),
+		DroppedEvents:   l.events.Dropped(),
 	}
 }
 
@@ -429,8 +435,8 @@ func (l *Listener) handshake(conn net.Conn, s *slot) {
 	defer func() {
 		if r := recover(); r != nil {
 			_ = conn.Close()
-			if l.opts.logger != nil {
-				l.opts.logger.Error("iso: handshake callback did not return normally, closing connection",
+			if l.log != nil {
+				l.log.Error("iso: handshake callback did not return normally, closing connection",
 					"remote_addr", conn.RemoteAddr().String(), "value", panicval.String(r), "stack", string(debug.Stack()))
 			}
 			l.observe(SecurityEvent{Kind: HandshakeFailed, RemoteAddr: conn.RemoteAddr(), Err: fmt.Errorf("iso: handshake callback did not return normally: %s", panicval.String(r))})
@@ -438,8 +444,8 @@ func (l *Listener) handshake(conn net.Conn, s *slot) {
 		}
 		if !returned {
 			_ = conn.Close()
-			if l.opts.logger != nil {
-				l.opts.logger.Error("iso: handshake callback called runtime.Goexit, closing connection",
+			if l.log != nil {
+				l.log.Error("iso: handshake callback called runtime.Goexit, closing connection",
 					"remote_addr", conn.RemoteAddr().String())
 			}
 			l.observe(SecurityEvent{Kind: CallbackExited, RemoteAddr: conn.RemoteAddr(), Err: errCallbackExited})
@@ -477,8 +483,7 @@ func (l *Listener) handshakeServe(conn net.Conn, s *slot) {
 		err = ctx.Err()
 	}
 	if err != nil {
-		// The report is part of the opening: the deadline bounds a
-		// WithSecurityEvents that does not return.
+		// Queued: the report holds no handshake place.
 		l.observeFailure(conn, refused, err)
 		s.end(ctx)
 		return
@@ -505,26 +510,15 @@ func (l *Listener) handshakeServe(conn net.Conn, s *slot) {
 // watch ends the opening of s at its deadline or at Close if it has not
 // ended: it closes conn, so the peer learns at once, and gives the
 // handshake place back even while application code still runs on the
-// connection's goroutine. Without a free lingering place it keeps the
-// handshake place until that goroutine returns or the listener is closed.
+// connection's goroutine.
 func (l *Listener) watch(ctx context.Context, cancel context.CancelFunc, conn net.Conn, s *slot) {
 	select {
 	case <-l.closed:
 		cancel()
 	case <-ctx.Done():
 	}
-	expired, held := s.expire(errors.Is(ctx.Err(), context.DeadlineExceeded))
-	if !expired {
-		return
-	}
-	_ = conn.Close()
-	if !held {
-		return
-	}
-	select {
-	case <-s.done:
-	case <-l.closed:
-		s.abandon()
+	if s.expire(errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		_ = conn.Close()
 	}
 }
 
@@ -574,8 +568,8 @@ func (l *Listener) handshakeConn(ctx context.Context, conn net.Conn) (_ mms.Tran
 }
 
 func (l *Listener) logWarn(msg string, conn net.Conn, err error) {
-	if l.opts.logger != nil {
-		l.opts.logger.Warn(msg, "remote_addr", conn.RemoteAddr().String(), "error", err)
+	if l.log != nil {
+		l.log.Warn(msg, "remote_addr", conn.RemoteAddr().String(), "error", err)
 	}
 }
 

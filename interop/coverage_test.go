@@ -85,19 +85,20 @@ var interopAPICoverage = map[string][]string{
 // interopAPIExempt lists methods with no wire behaviour of their own, or
 // none that libiec61850 can exercise. Each is covered by the e2e suite.
 var interopAPIExempt = map[string]string{
-	"Client.ObservationStats":     "client-local counters of the observation queue; no wire behaviour",
-	"Client.ReportStats":          "client-local counters of the report queue; no wire behaviour",
-	"Client.FlushObservations":    "waits for the client's observation goroutine; no wire behaviour",
-	"Server.Abandoned":            "server-local count of ListenAndServe's abandoned Serve goroutines; no wire behaviour",
-	"Server.DroppedLogRecords":    "server-local count of log records not handed to the handler; no wire behaviour",
-	"Client.CloseStats":           "client-local accounting of Close and Abort; no wire behaviour",
-	"Server.Connections":          "server-local accessor; no wire behaviour",
-	"Server.Serve":                "exercised on every connection through ListenAndServe",
-	"Server.SetVariableRead":      "swaps a local read handler; the wire path is RegisterVariable's",
-	"ServerConn.AuthContext":      "server-local accessor of what the Authenticator saw; no wire behaviour",
-	"ServerConn.AuthToken":        "server-local accessor; libiec61850 sends no authentication value",
-	"ServerConn.ID":               "server-local identifier of the association; no wire behaviour",
-	"ServerConn.RegisterVariable": "libiec61850 has no API to address association-specific variables",
+	"Client.ObservationStats":      "client-local counters of the observation queue; no wire behaviour",
+	"Client.ReportStats":           "client-local counters of the report queue; no wire behaviour",
+	"Client.FlushObservations":     "waits for the client's observation goroutine; no wire behaviour",
+	"Server.Abandoned":             "server-local count of ListenAndServe's abandoned Serve goroutines; no wire behaviour",
+	"Server.DroppedLogRecords":     "server-local count of log records not handed to the handler; no wire behaviour",
+	"Server.DroppedSecurityEvents": "server-local count of security events not handed to the application; no wire behaviour",
+	"Client.CloseStats":            "client-local accounting of Close and Abort; no wire behaviour",
+	"Server.Connections":           "server-local accessor; no wire behaviour",
+	"Server.Serve":                 "exercised on every connection through ListenAndServe",
+	"Server.SetVariableRead":       "swaps a local read handler; the wire path is RegisterVariable's",
+	"ServerConn.AuthContext":       "server-local accessor of what the Authenticator saw; no wire behaviour",
+	"ServerConn.AuthToken":         "server-local accessor; libiec61850 sends no authentication value",
+	"ServerConn.ID":                "server-local identifier of the association; no wire behaviour",
+	"ServerConn.RegisterVariable":  "libiec61850 has no API to address association-specific variables",
 }
 
 // interopServiceCoverage maps every confirmed service the server dispatches
