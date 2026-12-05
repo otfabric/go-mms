@@ -19,7 +19,7 @@ import (
 //
 // On a client, methods are called synchronously on the goroutine that
 // completed the operation; on a server, on a goroutine of the server's
-// own, in order, after the operation (since v1.20.0): at most 256 events
+// own, in order, after the operation (since v1.21.0): at most 256 events
 // wait, and one beyond, or one whose method calls runtime.Goexit, is
 // dropped and counted in [Server.DroppedMetricsEvents]. Implementations
 // must be safe for concurrent use and should return quickly. Embed [NopMetrics] in your implementation so that methods
@@ -39,7 +39,7 @@ type Metrics interface {
 	// goroutine after it; the other states on the goroutine of Dial. On a
 	// server, every state is reported on the server's metrics goroutine,
 	// after the association's MaxAssociations slot was given back for
-	// ConnectionRejected and ConnectionClosed (since v1.20.0; before, on
+	// ConnectionRejected and ConnectionClosed (since v1.21.0; before, on
 	// the association's Serve goroutine).
 	ObserveConnection(ConnectionEvent)
 }

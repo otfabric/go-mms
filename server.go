@@ -1063,7 +1063,7 @@ func (s *Server) DroppedLogRecords() uint64 {
 
 // DroppedMetricsEvents returns how many request and connection events
 // were not handed to [ServerOptions.Metrics]: the queue was full, or the
-// method called runtime.Goexit. Since v1.20.0.
+// method called runtime.Goexit. Since v1.21.0.
 func (s *Server) DroppedMetricsEvents() uint64 {
 	return s.metricsLane.Dropped()
 }

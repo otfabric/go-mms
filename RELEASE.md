@@ -1,5 +1,42 @@
 # go-mms Releases
 
+## v1.21.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.20.0
+
+The server's `Metrics` no longer runs on an association's goroutine, `Client.Close` drains what is queued within its bounds also behind a callback that is running, and two optional server limits bound what one source holds (otfabric/engineering ADR-0021; CONC-R01). Minor: goroutines and the timing of `Close` change, with no option that restores the behaviour before (see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1210)). New `Server.DroppedMetricsEvents`, `ServerOptions.MaxAssociationsPerSource`, `ServerOptions.IdleTimeout`; both options are off by default.
+
+### Breaking
+
+- **The server's `Metrics` methods are called on a goroutine of the server**, in order, after the event, like its log records and `SecurityEvents` since v1.20.0. Before, `ObserveRequest` and `ObserveConnection` ran on the association's goroutine, with its `MaxAssociations` slot held. Those that do not fit (256 queued), or whose method calls `runtime.Goexit`, are counted in `Server.DroppedMetricsEvents`; a method that calls `runtime.Goexit` no longer ends the association. The client's `Metrics` is unchanged.
+- **`Client.Close` waits for a callback that is running**, within its context and `DialOptions.DrainTimeout`, and delivers what is queued behind it; only past that bound is the rest discarded and the callback abandoned, both counted in `Client.CloseStats`. Before, `Close` discarded the queue at once behind an observation or report callback that was running when it was called and still running after the release, also when that callback was only slow. Called from a callback (of this client or another), `Close` recognises it and does not wait for it: it returns, counts the callback as abandoned, and the queue drains behind it within the same bound. `Abort` is unchanged.
+
+### Consumers
+
+go-iec61850, iec61850-explorer, iec61850ctl and go-mms-trace build unchanged (no API removed). Tests of them that read a server's metrics right after the event must wait for them. A program that calls `Close` from another goroutine while its callbacks are slow may see `Close` take up to `DrainTimeout`.
+
+### Added
+
+- `Server.DroppedMetricsEvents`.
+- `ServerOptions.MaxAssociationsPerSource`: at most that many associations per source (the host of the remote address), refused like `MaxAssociations`. Zero or negative: no limit (the default).
+- `ServerOptions.IdleTimeout`: an established association whose peer sends nothing for that long is aborted. Zero or negative: no limit (the default).
+
+### Documentation
+
+LIMITS.md (without an `Authenticator`, one source can fill `MaxAssociations` with idle associations; the two new options), OBSERVABILITY.md (the server's metrics lane), TIMEOUT_AND_CLOSE.md (`Close` waits for a running callback; `Close` from a callback), RACE_NOTES.md, KNOWN_LIMITATIONS.md, API.md, TESTING.md (C1, C4, C5, C10, C11 rows), docs/upgrading.md (To v1.21.0), the documentation of `Client.Close`, `Client.Abort`, `Metrics`, `ObservationQueueOptions`, `ReportQueueOptions`, `InformationReportHandler`, `SetInformationReportInterceptor`; docs/api.
+
+### Testing
+
+Deterministic with gates and `testing/synctest`. Each of these fails at v1.20.0 and passes now:
+
+- `TestServer_HeldMetricsHoldsNoAssociation` (`ObserveRequest`, `ObserveConnection` established: with `MaxAssociations` 2 and every call held, four peers in turn associate and are served), `TestServer_MetricsGoexitOnItsGoroutine`.
+- `TestClose_SlowCallbackRunningDeliversTheQueue`, `TestClose_BlockedCallbackAbandonedAtTheBound`, `TestClose_FromTheCallbackDoesNotWaitForItself`, `TestClose_FromAnotherClientsCallback`.
+
+New: `TestOnCallbackGoroutine` (also with `-gcflags=all=-l`), `TestRunAppNotInlined`, `TestServer_MaxAssociationsPerSource`, `TestServerOptions_MaxAssociationsPerSource`, `TestServer_IdleTimeout`, `TestServer_DroppedMetricsEvents` (`e2e`). Changed: `TestClose_RecvHookHeld_ReturnsAtContext`, `TestClose_LoggerHoldsReader_ReturnsAtContext` (`Close` returns at its context), `TestGoexit_ServerCallbacks` (a `Metrics` method that calls `runtime.Goexit` no longer ends the association), `TestServer_AssociationTimeout` (`e2e`); tests that read the server's metrics wait for its queue.
+
+---
+
 ## v1.20.0
 
 **Date:** 2026-12-05
