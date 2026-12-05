@@ -253,6 +253,24 @@ const (
 UTCTime quality byte bit masks (IEC 61850-8-1 TimeQuality).
 
 ```go
+const DefaultAuthorizeTimeout = 5 * time.Second
+```
+
+DefaultAuthorizeTimeout is the bound of a call of the [Authorizer](#type-authorizer) when [ServerOptions.AuthorizeTimeout](#func-serveroptions-authorizetimeout) is zero. Since v1.25.0.
+
+```go
+const MaxAssociationsLimit = 65535
+```
+
+MaxAssociationsLimit is the largest [ServerOptions.MaxAssociations](#func-serveroptions-maxassociations): [ServerOptions.Validate](#func-serveroptions-validate) refuses a larger one, so that no value removes the bound. Since v1.25.0.
+
+```go
+const MaxAuthorizeTimeout = time.Minute
+```
+
+MaxAuthorizeTimeout is the largest [ServerOptions.AuthorizeTimeout](#func-serveroptions-authorizetimeout): [ServerOptions.Validate](#func-serveroptions-validate) refuses a larger one. Since v1.25.0.
+
+```go
 const MaxIdentifierLength = 64
 ```
 
@@ -355,6 +373,12 @@ var (
 Sentinel errors for major failure categories.
 
 Use [errors.Is](https://pkg.go.dev/errors#Is) to test against these values. All errors returned by the library wrap one of these sentinels or a typed error struct that can be inspected with [errors.As](https://pkg.go.dev/errors#As).
+
+```go
+var ErrDecisionTimedOut = errors.New("mms: the authorizer did not decide within its bound")
+```
+
+ErrDecisionTimedOut is matched by the reason of a request the server refused without the [Authorizer](#type-authorizer)'s decision: the Authorizer had not returned within [ServerOptions.AuthorizeTimeout](#func-serveroptions-authorizetimeout), or it was not called because a call of it for the same association that had not returned within its bound still ran. Such a request is refused like any other (ServiceError access, object-access-denied). Since v1.25.0.
 
 ```go
 var ErrFileAccessDenied = errors.New("mms: file access denied")
@@ -822,9 +846,34 @@ The refusal, ISO 9506-2 clause 7.4 and IEC 61850-8-1 clause 8.1.3.5:
 
 The association goes on after a refusal. The error text stays local: it is logged and reported in [SecurityEvent](#type-securityevent), and is not sent.
 
-It runs on the goroutine of the association's [Server.Serve](#func-server-serve): while it runs, that association's next request waits and the other associations go on; [Server.Shutdown](#func-server-shutdown) waits for it, since it waits for the request in progress, within its context. ctx is the context of Serve, carrying the association ([ServerConnFromContext](#func-serverconnfromcontext), [InvokeIDFromContext](#func-invokeidfromcontext)); it has no deadline of the library's and ends when Serve's context ends, when [Server.Shutdown](#func-server-shutdown) stops waiting for the request (cause ErrServerClosed) and when the association is aborted ([ServerConn.Abort](#func-serverconn-abort), cause ErrServerConnClosed) or ends. A decision that does not let the request start: an error; a panic; a call of runtime.Goexit, which ends the association (ErrCallbackExited); and a nil returned after Shutdown started, after the association was aborted ([ServerConn.Abort](#func-serverconn-abort)) or after ctx ended (ErrDecisionEnded). A decision that blocks grants nothing and holds the association, its MaxAssociations slot and the request until it returns or Shutdown's context ends. It must not call Shutdown itself except in a new goroutine: Shutdown waits for the request.
+It runs on a goroutine of its own, one call at a time per association, and the association's [Server.Serve](#func-server-serve) waits for it at most [ServerOptions.AuthorizeTimeout](#func-serveroptions-authorizetimeout) (5s by default; no value waits without a bound): while it runs, that association's next request waits and the other associations go on. ctx carries the association ([ServerConnFromContext](#func-serverconnfromcontext), [InvokeIDFromContext](#func-invokeidfromcontext)); its deadline is the AuthorizeTimeout, and it also ends when Serve's context ends, when [Server.Shutdown](#func-server-shutdown) stops waiting for the request (cause ErrServerClosed) and when the association is aborted ([ServerConn.Abort](#func-serverconn-abort), cause ErrServerConnClosed) or ends. A decision that does not let the request start: an error; a panic; a call of runtime.Goexit, which ends the association (ErrCallbackExited); a nil returned after Shutdown started, after the association was aborted ([ServerConn.Abort](#func-serverconn-abort)) or after ctx ended (ErrDecisionEnded); and no decision within the bound (ErrDecisionTimedOut). A call that has not returned at the bound, or when ctx ends first, is abandoned: the request is refused and answered at once, the call is counted in [Server.AuthorizerStats](#func-server-authorizerstats), [Server.Abandoned](#func-server-abandoned) and [Server.AbandonedRunning](#func-server-abandonedrunning), it holds one place of [ServerOptions.MaxAssociations](#func-serveroptions-maxassociations) until it returns (also after its association ended), the association's further requests are refused without calling the Authorizer while it runs, and what it returns is discarded. Before v1.25.0 the server waited for it until it returned or Shutdown's context ended. It must not call Shutdown itself except in a new goroutine: Shutdown waits for the request.
 
 It must be safe for concurrent use: the associations call it at the same time.
+
+### type AuthorizerStats
+
+```go
+type AuthorizerStats struct {
+	// Abandoned counts the calls that had not returned within their
+	// bound: their request was refused. It only grows; each is also
+	// counted in [Server.Abandoned].
+	Abandoned uint64
+	// Running is the number of the calls counted in Abandoned that have
+	// not returned yet; each is also counted in [Server.AbandonedRunning]
+	// and holds one place of [ServerOptions.MaxAssociations] until it
+	// returns.
+	Running int
+	// Late counts the abandoned calls that have returned since: their
+	// decision was discarded.
+	Late uint64
+	// NotCalled counts the requests refused without calling the
+	// Authorizer, because an abandoned call for their association still
+	// ran.
+	NotCalled uint64
+}
+```
+
+AuthorizerStats counts the calls of the [Authorizer](#type-authorizer) that the server did not wait for; see [ServerOptions.AuthorizeTimeout](#func-serveroptions-authorizetimeout). Since v1.25.0.
 
 ### type Captured
 
@@ -1035,9 +1084,10 @@ type Client struct {
 	// observation queue, in the place they hold there (nil without a
 	// Logger).
 
-	// closeConn closes the transport once for Close and Abort, on a
-	// goroutine of its own, so that they wait for a Transport's Close
-	// only within their bounds. connClosed is closed when it returned.
+	// closeConn closes the transport once, on a goroutine of its own, so
+	// that no goroutine of the client waits for a Transport's Close past
+	// a bound. connClosed is closed when it returned. closeBound is the
+	// timer of endTransport.
 
 	// shutdown accounts what Close and Abort did not deliver or did not
 	// wait for (CloseStats).
@@ -3288,7 +3338,9 @@ const (
 	SecurityAuthentication
 	// SecurityDecision: the [Authorizer] decided a request: Err nil
 	// allows, any other refuses ([ErrDecisionEnded] for a decision
-	// returned too late, [ErrCallbackFailed] for one that panicked).
+	// returned too late, [ErrCallbackFailed] for one that panicked,
+	// [ErrDecisionTimedOut] for none within
+	// [ServerOptions.AuthorizeTimeout]).
 	// Reported after the decision and before the request is carried out
 	// or answered: it is not the answer, which [Metrics] reports when it
 	// is written.
@@ -3351,6 +3403,13 @@ type Server struct {
 	// abandoned Serve calls that have not returned yet (counted once per
 	// Serve, ServerConn.abandonedServe).
 
+	// held is the number of abandoned calls of application code that
+	// still run and hold a place of maxAssociations (abandonWork);
+	// guarded by connsMu.
+
+	// authorizeTimeout is ServerOptions.AuthorizeTimeout resolved; the
+	// auth counters are AuthorizerStats.
+
 	// serveJoinTimeout is ServerOptions.ServeJoinTimeout.
 
 	// drainTimeout is ServerOptions.DrainTimeout.
@@ -3394,9 +3453,11 @@ Abandoned returns how many waits for application code the server gave up so far.
   - each Serve whose [Authenticator](#type-authenticator) had not returned at [ServerOptions.AssociationTimeout](#func-serveroptions-associationtimeout), counted then (since v1.23.0);
   - a call of the [ServerOptions.Logger](#func-serveroptions-logger), [ServerOptions.SecurityEvents](#func-serveroptions-securityevents) or [ServerOptions.Metrics](#func-serveroptions-metrics) that Shutdown stopped waiting for (since v1.23.0);
   - a listener Close that Shutdown stopped waiting for;
-  - each Serve goroutine that [Server.ListenAndServe](#func-server-listenandserve) left inside application code after [ServerOptions.ServeJoinTimeout](#func-serveroptions-servejointimeout).
+  - each Serve goroutine that [Server.ListenAndServe](#func-server-listenandserve) left inside application code after [ServerOptions.ServeJoinTimeout](#func-serveroptions-servejointimeout);
+  - each call of the [Authorizer](#type-authorizer) that had not returned at [ServerOptions.AuthorizeTimeout](#func-serveroptions-authorizetimeout), or when Shutdown or the end of its association ended the wait (since v1.25.0; see [Server.AuthorizerStats](#func-server-authorizerstats));
+  - each call of a custom [Transport](#type-transport)'s Send that had not returned at the bound of its write ([ServerOptions.WriteTimeout](#func-serveroptions-writetimeout), or the earlier deadline of an unsolicited send, or the 1s of the ABRT of [ServerOptions.IdleTimeout](#func-serveroptions-idletimeout)), and each Close of the idle abort that had not returned 2s after it started (since v1.25.0): the association ends without waiting for it.
 
-Shutdown and the AssociationTimeout count a Serve once between them; the join of ListenAndServe is a wait of its own and counts its goroutines again. Each abandoned Serve keeps its association's MaxAssociations slot until it returns. Before v1.23.0, a Serve outside a request and the calls on the lanes were not counted.
+Shutdown and the AssociationTimeout count a Serve once between them; the join of ListenAndServe is a wait of its own and counts its goroutines again, and a Serve that Shutdown stopped waiting for while it waited for an Authorizer is counted again when the Authorizer call is abandoned. Each abandoned Serve keeps its association's MaxAssociations slot until it returns; each abandoned Authorizer or Transport call holds one place of MaxAssociations until it returns, also after its association ended, so new associations are refused while associations and such calls take every place. A Send that returns just as its bound passes may be counted too. Before v1.23.0, a Serve outside a request and the calls on the lanes were not counted.
 
 #### func (Server) AbandonedRunning
 
@@ -3404,7 +3465,15 @@ Shutdown and the AssociationTimeout count a Serve once between them; the join of
 func (s *Server) AbandonedRunning() int
 ```
 
-AbandonedRunning returns how many of the Serve calls and lane calls counted in [Server.Abandoned](#func-server-abandoned) are still running now; it goes down as each one returns. Since v1.23.0.
+AbandonedRunning returns how many of the Serve calls, lane calls, Authorizer calls and Transport calls counted in [Server.Abandoned](#func-server-abandoned) are still running now; it goes down as each one returns. Since v1.23.0; the Authorizer and Transport calls since v1.25.0.
+
+#### func (Server) AuthorizerStats
+
+```go
+func (s *Server) AuthorizerStats() AuthorizerStats
+```
+
+AuthorizerStats returns the counts of the calls of the [Authorizer](#type-authorizer) that the server did not wait for. Since v1.25.0.
 
 #### func (Server) Broadcast
 
@@ -3543,7 +3612,7 @@ Shutdown stops the server gracefully: it closes the listeners of every running [
 
 Shutdown waits for application code within ctx and at most [ServerOptions.DrainTimeout](#func-serveroptions-draintimeout) (default 5s), whichever ends first: no context, also one without a deadline, makes it wait longer. When that bound ends before all in-flight requests finish, the remaining associations are aborted immediately and Shutdown returns the bound's error (ctx.Err(), or [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded) when DrainTimeout ended it) without waiting further for Serve to return. The context of a request still running then is cancelled with cause ErrServerClosed, and the server calls no further Variable, provider or Authorizer for it: a multi-variable Write stops before the next variable. Its goroutine returns when the application code returns, it is counted in [Server.Abandoned](#func-server-abandoned) and [Server.AbandonedRunning](#func-server-abandonedrunning), and the association keeps its MaxAssociations slot until then. So is a Serve that is still inside other application code at the bound, such as a [FileProvider](#type-fileprovider)'s Close of the handles its association left open (since v1.23.0).
 
-Last, Shutdown hands what is queued for the [ServerOptions.Logger](#func-serveroptions-logger), [ServerOptions.SecurityEvents](#func-serveroptions-securityevents) and [ServerOptions.Metrics](#func-serveroptions-metrics) to the application, within the same bound. What is still queued then is discarded, counted in [Server.DroppedLogRecords](#func-server-droppedlogrecords), [Server.DroppedSecurityEvents](#func-server-droppedsecurityevents) and [Server.DroppedMetricsEvents](#func-server-droppedmetricsevents), and a call still running is counted in Abandoned and AbandonedRunning until it returns. Nothing queued is handed over after Shutdown returned; records and events after Shutdown are dropped, counted (since v1.23.0).
+Last, Shutdown hands what is queued for the [ServerOptions.Logger](#func-serveroptions-logger), [ServerOptions.SecurityEvents](#func-serveroptions-securityevents) and [ServerOptions.Metrics](#func-serveroptions-metrics) to the application, within the same bound. What is still queued then is discarded, counted in [Server.DroppedLogRecords](#func-server-droppedlogrecords), [Server.DroppedSecurityEvents](#func-server-droppedsecurityevents) and [Server.DroppedMetricsEvents](#func-server-droppedmetricsevents), and a call still running is counted in Abandoned and AbandonedRunning until it returns. Nothing queued is handed over after Shutdown returned; records and events after Shutdown are dropped, counted (since v1.23.0). Shutdown's error is that of the wait for the in-flight requests: a Shutdown that spent its bound only on one of these calls returns nil and counts the call.
 
 The listeners are closed without waiting past that bound: a listener whose Close waits for a handshake callback (a connection authorizer or a TLS callback of transport/iso) is left to finish it.
 
@@ -3559,7 +3628,7 @@ type ServerConn struct {
 	// held while a confirmed request is handled
 
 	// holds one of the MaxAssociations slots; owned by Serve
-	// the host of remote, counted per source; "" for none
+	// the source sc is counted against
 
 	// ID(): the number of this Serve call
 	// what the Authenticator saw, without the password
@@ -3575,6 +3644,9 @@ type ServerConn struct {
 
 	// current is inRequest|invokeID while a request is handled, else 0
 	// (InvokeIDFromContext).
+
+	// authPending is the done channel of an abandoned Authorizer call of
+	// this association that may still run; owned by Serve's goroutine.
 
 }
 ```
@@ -3710,7 +3782,9 @@ type ServerOptions struct {
 	// Shutdown. Enabled, WithAttrs and WithGroup of the handler are also
 	// called there. Before v1.20.0 the records of an association were
 	// written on that association's goroutine. [Server.Shutdown] ends
-	// this queue within its bound (since v1.23.0).
+	// this queue within its bound (since v1.23.0); a handler that calls
+	// Shutdown waits for itself until that bound and is then counted as
+	// abandoned, so it calls Shutdown in a new goroutine.
 	Logger *slog.Logger
 
 	// Authenticate is called during association establishment to
@@ -3726,6 +3800,17 @@ type ServerOptions struct {
 	// is answered. Since v1.13.0.
 	Authorize Authorizer
 
+	// AuthorizeTimeout bounds each call of Authorize: a call that has not
+	// returned by then refuses its request (the reason matches
+	// [ErrDecisionTimedOut]), and is abandoned and counted
+	// ([Server.AuthorizerStats], [Server.Abandoned]); see [Authorizer].
+	// Zero means [DefaultAuthorizeTimeout] (5s); a negative value, or one
+	// above [MaxAuthorizeTimeout] (1 minute), is refused
+	// ([ServerOptions.Validate]). No value waits without a bound. Since
+	// v1.25.0; before, the server waited for the Authorizer until it
+	// returned or [Server.Shutdown] stopped waiting.
+	AuthorizeTimeout time.Duration
+
 	// SecurityEvents, when non-nil, receives the security-relevant facts
 	// the server detects: associations accepted, refused and closed, the
 	// decisions of the Authenticator and the Authorizer, the Rejects it
@@ -3738,7 +3823,9 @@ type ServerOptions struct {
 	// in it is logged and changes nothing the server does; the event is
 	// a copy. Since v1.13.0; before v1.20.0 it was called on the
 	// association's goroutine, and a Goexit in it ended the association.
-	// [Server.Shutdown] ends this queue within its bound (since v1.23.0).
+	// [Server.Shutdown] ends this queue within its bound (since v1.23.0);
+	// a call that calls Shutdown waits for itself until that bound and is
+	// then counted as abandoned, so it calls Shutdown in a new goroutine.
 	SecurityEvents func(SecurityEvent)
 
 	// FileProvider, if set, enables MMS file services (FileOpen,
@@ -3753,7 +3840,9 @@ type ServerOptions struct {
 
 	// Metrics, when non-nil, receives request and connection events (see
 	// [Metrics]). Nil means no metrics. [Server.Shutdown] ends the queue of
-	// the server's events within its bound (since v1.23.0).
+	// the server's events within its bound (since v1.23.0); a method that
+	// calls Shutdown waits for itself until that bound and is then
+	// counted as abandoned, so it calls Shutdown in a new goroutine.
 	Metrics Metrics
 
 	// LegacyServiceUnknown, when true, reports InitializeJournal and
@@ -3844,8 +3933,10 @@ type ServerOptions struct {
 	// means 100: libiec61850's MMS server accepts 100 connections by
 	// default (its IEC 61850 server 5), and a device serves a few
 	// clients (SCADA, gateway, engineering tool). A negative value
-	// refuses every association. Before v1.11.0 there was no limit;
-	// math.MaxInt keeps that behaviour.
+	// refuses every association. A value above [MaxAssociationsLimit]
+	// (65535) is refused ([ServerOptions.Validate]): no value removes the
+	// bound. Before v1.11.0 there was no limit; from v1.11.0 to v1.24.0
+	// any value was taken, math.MaxInt included.
 	MaxAssociations int
 
 	// MaxAssociationsPerSource bounds the associations that one source
@@ -3855,11 +3946,22 @@ type ServerOptions struct {
 	// transport's remote address: an IPv4 address (an IPv4-mapped IPv6
 	// address included) on its own, an IPv6 address by its /64, which
 	// holds every address one host can take, as the iso.Listener groups
-	// its peers; another host name on its own. A transport that reports
-	// no remote address is not counted. Zero or a negative value means 8
-	// (since v1.22.0; before, no limit per source, the default). Set it
-	// to MaxAssociations to restore the behaviour before: one source may
-	// then take every slot.
+	// its peers; another host name on its own. Every connection is
+	// counted against a source.
+	//
+	// When MaxAssociations (resolved: zero means 100) is above 1, the
+	// share is below it, so that one source never holds every slot: a
+	// share of MaxAssociations or more is refused
+	// ([ServerOptions.Validate]), and zero or a negative value means 8,
+	// or MaxAssociations-1 when that is smaller (1 for a MaxAssociations
+	// of 2). When MaxAssociations is 1, the one association is the
+	// source's. Neither an [Authenticator] nor IdleTimeout lifts the
+	// share: the slot is taken before the Authenticator runs. A device
+	// that serves one upstream, such as a gateway, with every slot sets
+	// MaxAssociations to 1, or lets that upstream take its share. Since
+	// v1.22.0 (before, no limit per source); since v1.25.0 the default
+	// stays below MaxAssociations and a share of MaxAssociations or more
+	// is refused.
 	MaxAssociationsPerSource int
 
 	// IdleTimeout, when positive, bounds how long an established
@@ -3878,8 +3980,8 @@ type ServerOptions struct {
 	// once its accept loop has stopped (after [Server.Shutdown], a
 	// cancelled context or a fatal accept error), for the [Server.Serve]
 	// goroutines it started. A Serve goroutine still running then is
-	// inside application code (a handler, Variable, provider or
-	// Authorizer that has not returned although its context is done):
+	// inside application code (a handler, Variable or provider that has
+	// not returned although its context is done):
 	// ListenAndServe returns without it, counts it as abandoned
 	// ([Server.Abandoned]) and logs one Warn line ("mms: ListenAndServe
 	// stopped waiting for connections inside application code"). The
@@ -3913,7 +4015,14 @@ ServerOptions configures the MMS server.
 func (o ServerOptions) Validate() error
 ```
 
-Validate reports the timeouts of o that the [Server](#type-server) refuses, with an error matching ErrInvalidArgument: a negative [ServerOptions.AssociationTimeout](#func-serveroptions-associationtimeout) or [ServerOptions.WriteTimeout](#func-serveroptions-writetimeout). A timeout of zero means its default. [NewServer](#func-newserver) keeps the error of the options it was given, and [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) then return it at once, before they read or accept anything. Call Validate to check options where they are built. Since v1.24.0.
+Validate reports the options of o that the [Server](#type-server) refuses, with an error matching ErrInvalidArgument:
+
+  - a negative [ServerOptions.AssociationTimeout](#func-serveroptions-associationtimeout) or [ServerOptions.WriteTimeout](#func-serveroptions-writetimeout) (since v1.24.0);
+  - a negative [ServerOptions.AuthorizeTimeout](#func-serveroptions-authorizetimeout), or one above MaxAuthorizeTimeout (since v1.25.0);
+  - a [ServerOptions.MaxAssociations](#func-serveroptions-maxassociations) above MaxAssociationsLimit (since v1.25.0);
+  - a [ServerOptions.MaxAssociationsPerSource](#func-serveroptions-maxassociationspersource) of MaxAssociations or more when MaxAssociations (zero means 100) is above 1 (since v1.25.0).
+
+A timeout or limit of zero means its default. [NewServer](#func-newserver) keeps the error of the options it was given, and [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) then return it at once, before they read or accept anything. Call Validate to check options where they are built. Since v1.24.0.
 
 ### type ServerStatus
 

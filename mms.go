@@ -89,12 +89,14 @@ type Client struct {
 	// observation queue, in the place they hold there (nil without a
 	// Logger).
 	closeLogger *slog.Logger
-	// closeConn closes the transport once for Close and Abort, on a
-	// goroutine of its own, so that they wait for a Transport's Close
-	// only within their bounds. connClosed is closed when it returned.
+	// closeConn closes the transport once, on a goroutine of its own, so
+	// that no goroutine of the client waits for a Transport's Close past
+	// a bound. connClosed is closed when it returned. closeBound is the
+	// timer of endTransport.
 	connCloseOnce sync.Once
 	connClosed    chan struct{}
 	connCloseErr  error
+	closeBound    sync.Once
 	// shutdown accounts what Close and Abort did not deliver or did not
 	// wait for (CloseStats).
 	shutdown shutdownAccount
@@ -487,7 +489,7 @@ func (c *Client) Abort(ctx context.Context) error {
 	// transport is closed when ctx is done, which fails the send.
 	// ARU-PPDU carrying ABRT source acse-service-user (ISO 8823-1).
 	if c.associationEnded() == nil {
-		stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
+		stop := context.AfterFunc(ctx, func() { c.closeConn() })
 		_ = c.sendControl(ctx, isostack.EncodeAbort())
 		stop()
 	}
@@ -646,11 +648,10 @@ func (c *Client) clog() *slog.Logger {
 	return c.logger
 }
 
-// closeConn closes the transport once for Close and Abort, on a goroutine
-// of its own, and returns a channel closed when the transport's Close
-// returned: Close and Abort wait for a custom Transport's Close only
-// within their bounds. (Other paths close the transport directly; a
-// Transport's Close may be called more than once.)
+// closeConn closes the transport once, on a goroutine of its own, and
+// returns a channel closed when the transport's Close returned: Close and
+// Abort wait for a custom Transport's Close only within their bounds, and
+// the other paths that end the association (endTransport) not at all.
 func (c *Client) closeConn() <-chan struct{} {
 	c.connCloseOnce.Do(func() {
 		c.connClosed = make(chan struct{})
@@ -660,6 +661,37 @@ func (c *Client) closeConn() <-chan struct{} {
 		}()
 	})
 	return c.connClosed
+}
+
+// endTransport closes the transport for a path that ends the association
+// outside Close and Abort (the reader, the AbandonedRequestTimeout timer,
+// a failed write): through closeConn, without waiting for it. A Transport
+// whose Close has not returned within DialOptions.DrainTimeout is then
+// abandoned and counted in CloseStats, by a timer that runs library code
+// only.
+func (c *Client) endTransport() {
+	closed := c.closeConn()
+	c.closeBound.Do(func() {
+		t := time.AfterFunc(c.drainTimeout(), func() { c.closeOverdue(closed) })
+		go func() {
+			// Library code only: the timer is not needed once Close
+			// returned.
+			<-closed
+			t.Stop()
+		}()
+	})
+}
+
+// closeOverdue abandons and counts the Transport's Close at the bound of
+// endTransport, unless it has returned (closed is closed) meanwhile.
+func (c *Client) closeOverdue(closed <-chan struct{}) {
+	select {
+	case <-closed:
+		return
+	default:
+	}
+	c.shutdown.abandonTransportClose()
+	c.rlog().Warn("mms: transport Close not returned", "timeout", c.drainTimeout())
 }
 
 // drainTimeout returns DialOptions.DrainTimeout or its default.
@@ -740,7 +772,7 @@ func (c *Client) conclude(ctx context.Context) error {
 	// A request write stuck behind a peer that stopped reading holds the
 	// write slot. As in Abort, the transport is closed when the bound
 	// ends, which fails that write and releases the slot.
-	stop := context.AfterFunc(cctx, func() { _ = c.conn.Close() })
+	stop := context.AfterFunc(cctx, func() { c.closeConn() })
 	sendErr := c.sendControl(cctx, data)
 	stop()
 	if sendErr != nil {
@@ -1035,8 +1067,11 @@ func (c *Client) watchAbandoned(invokeID codec.InvokeID) {
 			return
 		}
 		c.abandonedTimedOut.Store(true)
+		// The reader is cancelled before the transport is closed, and
+		// the transport is closed on a goroutine of its own (endTransport):
+		// a custom Transport's Close that does not return holds neither
+		// this timer goroutine nor the end of the association (Done, Err).
 		c.stopReader(err)
-		c.readerCancel() // a read that does not end when the transport closes
 		// Logged through the observation queue, after the association
 		// ended: no application code runs on this timer goroutine.
 		c.rlog().Warn("mms: ending association: abandoned request unanswered", "invoke_id", invokeID, "timeout", d)
@@ -1127,7 +1162,7 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 		reserved = c.reserveSendHook()
 		err := c.sendBounded(wctx, data)
 		if err != nil && !errors.Is(err, ErrOutcomeUnknown) {
-			_ = c.conn.Close()
+			c.endTransport()
 			err = classify(fmt.Errorf("mms: send request: %w", err), ErrClosed)
 		}
 		return err, true
@@ -1145,7 +1180,7 @@ func (c *Client) sendRequest(ctx context.Context, data []byte, markSent func() b
 				if reserved && !hooked {
 					c.obs.fill(nil, 0) // the transport's Send did not return
 				}
-				_ = c.conn.Close()
+				c.endTransport()
 				c.rlog().Error("mms: a callback called runtime.Goexit on the writer; association ended", "error", err)
 				done <- err // buffered; nothing was sent on done yet
 			}
@@ -1371,9 +1406,11 @@ func (c *Client) readerExitErr() error {
 }
 
 // stopReader records why the reader loop is exiting, fails the pending
-// requests and closes the transport: with no reader the association can
-// never complete another request, and a write stalled on a peer that
-// stopped reading would otherwise hold the write slot for good.
+// requests, cancels the reader and closes the transport (endTransport):
+// with no reader the association can never complete another request, and
+// a write stalled on a peer that stopped reading would otherwise hold the
+// write slot for good. It runs no application code: the transport's Close
+// runs on a goroutine of its own.
 func (c *Client) stopReader(err error) {
 	c.mu.Lock()
 	if c.readerErr == nil {
@@ -1381,7 +1418,10 @@ func (c *Client) stopReader(err error) {
 	}
 	c.mu.Unlock()
 	c.tracker.Close(err)
-	_ = c.conn.Close()
+	if c.readerCancel != nil { // nil only for a client built without a reader
+		c.readerCancel() // a read that does not end when the transport closes
+	}
+	c.endTransport()
 }
 
 // checkPDUSize enforces the negotiated maximum on an MMS PDU. The limit
@@ -1888,7 +1928,7 @@ func (c *Client) sendAbandoned(err error) {
 	if c.readerCancel != nil {
 		c.readerCancel()
 	}
-	c.closeConn()
+	c.endTransport()
 	c.rlog().Warn("mms: ending association: transport Send not returned", "timeout", c.sendTimeout())
 }
 

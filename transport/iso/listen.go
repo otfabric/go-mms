@@ -78,6 +78,11 @@ type ListenerStats struct {
 	// v1.16.0; before v1.20.0 at most 64 lingered and a further opening
 	// that reached its deadline kept its handshake place.
 	Lingering int
+	// LingeringTotal counts the handshake goroutines counted in
+	// Lingering, whether or not they have returned since: those whose
+	// opening ended at its deadline (also counted in TimedOut) and those
+	// whose opening [Listener.Close] ended. It only grows. Since v1.25.0.
+	LingeringTotal uint64
 	// DroppedEvents counts the log records and [SecurityEvent]s of the
 	// listener that were not handed to the application: 256 were queued,
 	// or the handler or function called runtime.Goexit or a log handler
@@ -112,7 +117,7 @@ type ListenerStats struct {
 // back, even while a connection authorizer or a tls.Config callback is
 // still running on it; what the callback returns later is discarded. Its
 // goroutine lingers until the callback returns, counted in
-// [ListenerStats.Lingering], and keeps its peer's share, never a
+// [ListenerStats.Lingering] and [ListenerStats.LingeringTotal], and keeps its peer's share, never a
 // handshake place.
 //
 // The listener's log records ([WithLogger]) and [SecurityEvent]s
@@ -134,6 +139,8 @@ type Listener struct {
 	pending   chan struct{}      // semaphore of in-flight handshakes
 	admitted  chan struct{}      // semaphore of handshaken transports waiting for Accept
 	lingering atomic.Int64       // handshake goroutines running after their opening expired
+	// lingeringTotal counts the openings that expired (ListenerStats.LingeringTotal).
+	lingeringTotal atomic.Uint64
 
 	// events runs the log records and SecurityEvents of the listener;
 	// log queues its records there (nil without WithLogger).
@@ -380,6 +387,7 @@ func (s *slot) expire(timedOut bool) bool {
 	}
 	s.lingering = true
 	s.l.lingering.Add(1)
+	s.l.lingeringTotal.Add(1)
 	s.abandonLocked()
 	return true
 }
@@ -441,6 +449,7 @@ func (l *Listener) Stats() ListenerStats {
 		RefusedAdmitted: l.refusedAdmitted.Load(),
 		TimedOut:        l.timedOut.Load(),
 		Lingering:       int(l.lingering.Load()),
+		LingeringTotal:  l.lingeringTotal.Load(),
 		DroppedEvents:   l.events.Dropped(),
 
 		AbandonedEvents:        l.events.Abandoned(),

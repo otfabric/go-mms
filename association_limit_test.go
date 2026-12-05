@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -92,8 +93,8 @@ func TestMaxAssociationsResolve(t *testing.T) {
 // rejected-transient and Initiate-Error resource capability-unavailable,
 // its Serve returns an error matching ErrLimitReached and
 // ErrAssociationFailed, and a slot is given back when a Serve returns. A
-// negative limit answers the first AARQ so; math.MaxInt keeps the
-// behaviour of v1.10.0, which had no limit.
+// negative limit answers the first AARQ so; MaxAssociationsLimit, the
+// largest value taken, still bounds them.
 func TestServerLimitMaxAssociations(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -103,7 +104,7 @@ func TestServerLimitMaxAssociations(t *testing.T) {
 		{"max", testLimit, testLimit},
 		{"max+1", testLimit, testLimit + 1},
 		{"negative", -1, 1},
-		{"MaxInt", math.MaxInt, testLimit + 1},
+		{"MaxAssociationsLimit", MaxAssociationsLimit, testLimit + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -114,7 +115,7 @@ func TestServerLimitMaxAssociations(t *testing.T) {
 				var clients []*Client
 				var served []<-chan error
 				for i := range tc.n {
-					c, serveErr, err := dialServer(t, srv, DialOptions{})
+					c, serveErr, err := dialServerFrom(t, srv, DialOptions{}, fmt.Sprintf("192.0.2.%d", i+1))
 					if i < tc.limit {
 						if err != nil {
 							t.Fatalf("association %d of a limit of %d: %v", i+1, tc.limit, err)
@@ -149,7 +150,7 @@ func TestServerLimitMaxAssociations(t *testing.T) {
 					t.Fatal(err)
 				}
 				_ = waitServe(t, served[0])
-				c, _, err := dialServer(t, srv, DialOptions{})
+				c, _, err := dialServerFrom(t, srv, DialOptions{}, "192.0.2.1")
 				if err != nil {
 					t.Fatalf("association after one ended: %v", err)
 				}

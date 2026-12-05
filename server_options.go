@@ -26,7 +26,9 @@ type ServerOptions struct {
 	// Shutdown. Enabled, WithAttrs and WithGroup of the handler are also
 	// called there. Before v1.20.0 the records of an association were
 	// written on that association's goroutine. [Server.Shutdown] ends
-	// this queue within its bound (since v1.23.0).
+	// this queue within its bound (since v1.23.0); a handler that calls
+	// Shutdown waits for itself until that bound and is then counted as
+	// abandoned, so it calls Shutdown in a new goroutine.
 	Logger *slog.Logger
 
 	// Authenticate is called during association establishment to
@@ -42,6 +44,17 @@ type ServerOptions struct {
 	// is answered. Since v1.13.0.
 	Authorize Authorizer
 
+	// AuthorizeTimeout bounds each call of Authorize: a call that has not
+	// returned by then refuses its request (the reason matches
+	// [ErrDecisionTimedOut]), and is abandoned and counted
+	// ([Server.AuthorizerStats], [Server.Abandoned]); see [Authorizer].
+	// Zero means [DefaultAuthorizeTimeout] (5s); a negative value, or one
+	// above [MaxAuthorizeTimeout] (1 minute), is refused
+	// ([ServerOptions.Validate]). No value waits without a bound. Since
+	// v1.25.0; before, the server waited for the Authorizer until it
+	// returned or [Server.Shutdown] stopped waiting.
+	AuthorizeTimeout time.Duration
+
 	// SecurityEvents, when non-nil, receives the security-relevant facts
 	// the server detects: associations accepted, refused and closed, the
 	// decisions of the Authenticator and the Authorizer, the Rejects it
@@ -54,7 +67,9 @@ type ServerOptions struct {
 	// in it is logged and changes nothing the server does; the event is
 	// a copy. Since v1.13.0; before v1.20.0 it was called on the
 	// association's goroutine, and a Goexit in it ended the association.
-	// [Server.Shutdown] ends this queue within its bound (since v1.23.0).
+	// [Server.Shutdown] ends this queue within its bound (since v1.23.0);
+	// a call that calls Shutdown waits for itself until that bound and is
+	// then counted as abandoned, so it calls Shutdown in a new goroutine.
 	SecurityEvents func(SecurityEvent)
 
 	// FileProvider, if set, enables MMS file services (FileOpen,
@@ -69,7 +84,9 @@ type ServerOptions struct {
 
 	// Metrics, when non-nil, receives request and connection events (see
 	// [Metrics]). Nil means no metrics. [Server.Shutdown] ends the queue of
-	// the server's events within its bound (since v1.23.0).
+	// the server's events within its bound (since v1.23.0); a method that
+	// calls Shutdown waits for itself until that bound and is then
+	// counted as abandoned, so it calls Shutdown in a new goroutine.
 	Metrics Metrics
 
 	// LegacyServiceUnknown, when true, reports InitializeJournal and
@@ -160,8 +177,10 @@ type ServerOptions struct {
 	// means 100: libiec61850's MMS server accepts 100 connections by
 	// default (its IEC 61850 server 5), and a device serves a few
 	// clients (SCADA, gateway, engineering tool). A negative value
-	// refuses every association. Before v1.11.0 there was no limit;
-	// math.MaxInt keeps that behaviour.
+	// refuses every association. A value above [MaxAssociationsLimit]
+	// (65535) is refused ([ServerOptions.Validate]): no value removes the
+	// bound. Before v1.11.0 there was no limit; from v1.11.0 to v1.24.0
+	// any value was taken, math.MaxInt included.
 	MaxAssociations int
 
 	// MaxAssociationsPerSource bounds the associations that one source
@@ -171,11 +190,22 @@ type ServerOptions struct {
 	// transport's remote address: an IPv4 address (an IPv4-mapped IPv6
 	// address included) on its own, an IPv6 address by its /64, which
 	// holds every address one host can take, as the iso.Listener groups
-	// its peers; another host name on its own. A transport that reports
-	// no remote address is not counted. Zero or a negative value means 8
-	// (since v1.22.0; before, no limit per source, the default). Set it
-	// to MaxAssociations to restore the behaviour before: one source may
-	// then take every slot.
+	// its peers; another host name on its own. Every connection is
+	// counted against a source.
+	//
+	// When MaxAssociations (resolved: zero means 100) is above 1, the
+	// share is below it, so that one source never holds every slot: a
+	// share of MaxAssociations or more is refused
+	// ([ServerOptions.Validate]), and zero or a negative value means 8,
+	// or MaxAssociations-1 when that is smaller (1 for a MaxAssociations
+	// of 2). When MaxAssociations is 1, the one association is the
+	// source's. Neither an [Authenticator] nor IdleTimeout lifts the
+	// share: the slot is taken before the Authenticator runs. A device
+	// that serves one upstream, such as a gateway, with every slot sets
+	// MaxAssociations to 1, or lets that upstream take its share. Since
+	// v1.22.0 (before, no limit per source); since v1.25.0 the default
+	// stays below MaxAssociations and a share of MaxAssociations or more
+	// is refused.
 	MaxAssociationsPerSource int
 
 	// IdleTimeout, when positive, bounds how long an established
@@ -194,8 +224,8 @@ type ServerOptions struct {
 	// once its accept loop has stopped (after [Server.Shutdown], a
 	// cancelled context or a fatal accept error), for the [Server.Serve]
 	// goroutines it started. A Serve goroutine still running then is
-	// inside application code (a handler, Variable, provider or
-	// Authorizer that has not returned although its context is done):
+	// inside application code (a handler, Variable or provider that has
+	// not returned although its context is done):
 	// ListenAndServe returns without it, counts it as abandoned
 	// ([Server.Abandoned]) and logs one Warn line ("mms: ListenAndServe
 	// stopped waiting for connections inside application code"). The
@@ -232,6 +262,11 @@ const (
 	// when it is not positive: the share of one peer of an iso.Listener.
 	defaultMaxAssociationsPerSource = 8
 )
+
+// MaxAssociationsLimit is the largest [ServerOptions.MaxAssociations]:
+// [ServerOptions.Validate] refuses a larger one, so that no value removes
+// the bound. Since v1.25.0.
+const MaxAssociationsLimit = 65535
 
 // serverLimits holds the resolved limits of [ServerOptions]; a value
 // < 0 refuses the operation, otherwise it is the maximum.

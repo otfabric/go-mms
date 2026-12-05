@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-mms/internal/berutil"
@@ -152,6 +154,14 @@ type MMSOptions struct {
 	// none), the reject type and the reason. It runs on the Serve
 	// goroutine.
 	Rejected func(invokeID codec.InvokeID, hasInvokeID bool, rejectType, reason int)
+
+	// Abandon, when set, is called when the connection stopped waiting
+	// for a call of the transport that has not returned at its bound: a
+	// Send past the write's bound, or the transport's Close of an idle
+	// abort past idleAbortTimeout. It runs library code only, on the
+	// goroutine that stopped waiting, and returns the function the
+	// abandoned call's own goroutine calls when the call finally returns.
+	Abandon func() (returned func())
 }
 
 // New creates a new server connection.
@@ -200,37 +210,57 @@ var ErrIdle = fmt.Errorf("serverconn: association idle: %w", context.DeadlineExc
 const idleAbortTimeout = time.Second
 
 // receive waits for the peer's next PDU, at most MMSOptions.IdleTimeout
-// when it is positive: the association is then aborted, the transport
-// closed (which also ends a Receive that does not watch its context), and
-// the error matches ErrIdle.
+// when it is positive: the association is then aborted (ABRT, bounded by
+// idleAbortTimeout), the transport closed (which also ends a Receive that
+// does not watch its context), and the error matches ErrIdle. The abort
+// runs once, started by the idle timer or, when Receive saw the timeout
+// first, by receive itself, so that the ABRT is always attempted. receive
+// waits for it at most 2*idleAbortTimeout: a transport whose Send or
+// Close ignores its context and Close is then abandoned and counted
+// (MMSOptions.Abandon), and the association ends all the same.
 func (c *Conn) receive(ctx context.Context) ([]byte, error) {
 	if c.mmsOpts.IdleTimeout <= 0 {
 		return c.transport.Receive(ctx)
 	}
 	rctx, cancel := context.WithTimeoutCause(ctx, c.mmsOpts.IdleTimeout, ErrIdle)
 	defer cancel()
-	aborted := make(chan struct{})
-	stop := context.AfterFunc(rctx, func() {
-		defer close(aborted)
-		if !errors.Is(context.Cause(rctx), ErrIdle) {
+	idle := func() bool { return errors.Is(context.Cause(rctx), ErrIdle) }
+	call := c.watch()
+	var started atomic.Bool
+	abort := func() {
+		if !started.CompareAndSwap(false, true) {
 			return
 		}
+		defer call.finish()
 		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), idleAbortTimeout)
 		defer cancel()
 		_ = c.SendAbort(actx)
 		_ = c.transport.Close()
+	}
+	stop := context.AfterFunc(rctx, func() {
+		if idle() {
+			abort()
+		}
 	})
 	data, err := c.transport.Receive(rctx)
-	if !stop() {
-		<-aborted
+	stop()
+	if !idle() {
+		return data, err
 	}
-	if errors.Is(context.Cause(rctx), ErrIdle) {
-		if err == nil {
-			err = errors.New("PDU read as the association was aborted")
+	go abort() // returns at once when the timer started it
+	t := time.NewTimer(2 * idleAbortTimeout)
+	select {
+	case <-call.done:
+	case <-t.C:
+		if !call.abandon() {
+			<-call.done
 		}
-		return nil, errors.Join(ErrIdle, err)
 	}
-	return data, err
+	t.Stop()
+	if err == nil {
+		err = errors.New("PDU read as the association was aborted")
+	}
+	return nil, errors.Join(ErrIdle, err)
 }
 
 // errConcluded ends Serve after a Conclude exchange.
@@ -411,7 +441,9 @@ func (c *Conn) release() { <-c.sendSem }
 // write sends one encoded frame under the send lock, bounded by ctx and
 // the write timeout. When the lock or the write is not obtained in time
 // the writer of the association is stalled, or the stream is broken:
-// the transport is closed, which ends Serve.
+// the transport is closed, which ends Serve. The transport's Send runs on
+// a goroutine of its own (sendBounded): one that ignores its context and
+// Close is abandoned at the bound.
 func (c *Conn) write(ctx context.Context, data []byte) error {
 	wctx, cancel := c.writeContext(ctx)
 	defer cancel()
@@ -419,12 +451,111 @@ func (c *Conn) write(ctx context.Context, data []byte) error {
 		_ = c.transport.Close()
 		return err
 	}
-	defer c.release()
-	err := c.transport.Send(wctx, data)
+	err := c.sendBounded(wctx, data)
 	if err != nil {
 		_ = c.transport.Close()
 	}
 	return err
+}
+
+// ErrSendAbandoned is matched by the error of a write whose transport
+// Send had not returned at its bound (the write timeout, or the earlier
+// deadline of the caller): it was abandoned and counted
+// (MMSOptions.Abandon), whether the frame reached the peer is unknown,
+// and the transport is closed. It also matches the bound's cause,
+// context.DeadlineExceeded for a deadline.
+var ErrSendAbandoned = errors.New("serverconn: transport Send not returned at its bound")
+
+// sendBounded calls the transport's Send with the send lock held, on a
+// goroutine of its own that gives the lock back when Send returns, and
+// waits for it until ctx ends; when ctx has ended already, Send is not
+// called. A Send that has not returned by then is
+// abandoned (MMSOptions.Abandon): it keeps the send lock, so nothing more
+// is written on the association, until it returns. A Send that calls
+// runtime.Goexit ends the calling goroutine, as if it had run there.
+func (c *Conn) sendBounded(ctx context.Context, data []byte) error {
+	if err := contextEnded(ctx); err != nil {
+		// The bound has passed before the write started: nothing is
+		// written.
+		c.release()
+		return err
+	}
+	call := c.watch()
+	var err error
+	go func() {
+		defer call.finish()
+		defer c.release()
+		err = c.transport.Send(ctx, data)
+		call.returned = true
+	}()
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+		if call.abandon() {
+			return fmt.Errorf("%w: %w", ErrSendAbandoned, context.Cause(ctx))
+		}
+		<-call.done
+	}
+	if !call.returned {
+		runtime.Goexit()
+	}
+	return err
+}
+
+// testHookBound, when set by a test, runs when the connection stops
+// waiting for a call, before the call is abandoned.
+var testHookBound func(*watchedCall)
+
+// The states of a watched call.
+const (
+	callRunning int32 = iota
+	callFinished
+	callAbandoned
+)
+
+// watchedCall is a call of the transport on a goroutine that the
+// connection may stop waiting for. done is closed when the goroutine
+// finished it, returned is set before when the call returned (not
+// runtime.Goexit).
+type watchedCall struct {
+	c        *Conn
+	state    atomic.Int32
+	done     chan struct{}
+	recorded chan struct{} // closed once abandon recorded the call
+	returned bool
+	release  func()
+}
+
+func (c *Conn) watch() *watchedCall {
+	return &watchedCall{c: c, done: make(chan struct{}), recorded: make(chan struct{})}
+}
+
+// finish ends the call on its own goroutine; a call that was abandoned
+// gives back what abandon took.
+func (w *watchedCall) finish() {
+	if !w.state.CompareAndSwap(callRunning, callFinished) {
+		<-w.recorded
+		if w.release != nil {
+			w.release()
+		}
+	}
+	close(w.done)
+}
+
+// abandon stops waiting for the call and reports whether it still ran;
+// false: it finished as the bound came, and done is (about to be) closed.
+func (w *watchedCall) abandon() bool {
+	if testHookBound != nil {
+		testHookBound(w)
+	}
+	if !w.state.CompareAndSwap(callRunning, callAbandoned) {
+		return false
+	}
+	if a := w.c.mmsOpts.Abandon; a != nil {
+		w.release = a()
+	}
+	close(w.recorded)
+	return true
 }
 
 func (c *Conn) sendData(ctx context.Context, mmsPdu []byte) error {
@@ -468,8 +599,7 @@ func (c *Conn) SendUnconfirmed(ctx context.Context, mmsPdu []byte) error {
 	done := make(chan error, 1)
 	go func() {
 		defer cancel()
-		defer c.release()
-		err := c.transport.Send(wctx, data)
+		err := c.sendBounded(wctx, data)
 		if err != nil {
 			_ = c.transport.Close()
 		}

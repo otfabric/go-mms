@@ -7,6 +7,47 @@ The library stays on v1. Changes that contain what one peer or one callback can 
 are in minor releases, and have no option to restore the behaviour before unless the
 section names one.
 
+## To v1.25.0
+
+The server's `Authorizer` decides each request within `ServerOptions.AuthorizeTimeout`
+(5 s by default); a server association ends without waiting for a custom
+`Transport`'s `Send` that ignores its context and `Close`; the per-source share stays
+below `MaxAssociations`, and `MaxAssociations` has an upper limit. A client whose
+association ends on its own closes a custom `Transport` without waiting for its
+`Close`. No option restores the behaviour before.
+
+| Change | Who notices | What to do |
+|---|---|---|
+| An `Authorizer` call that has not returned within `ServerOptions.AuthorizeTimeout` (zero: 5 s) refuses its request (ServiceError access, object-access-denied; the reason matches `ErrDecisionTimedOut`) and is abandoned: counted in `Server.AuthorizerStats`, `Abandoned` and `AbandonedRunning`, holding one place of `MaxAssociations` until it returns. The association's next requests are refused without calling the Authorizer while it runs. A negative value, or one above `MaxAuthorizeTimeout` (1 minute), is refused by `ServerOptions.Validate`. Before, the server waited for the Authorizer until it returned or `Shutdown` stopped waiting | Servers whose Authorizer can take longer than 5 s, such as one that asks a remote directory: those requests are now refused | Make the decision within the bound, honour its `ctx` (it now carries the deadline), or set `AuthorizeTimeout` up to 1 minute; watch `AuthorizerStats` (example below) |
+| A server write whose custom `Transport` `Send` ignores its context and `Close` is abandoned at its bound (`WriteTimeout`, the deadline of an unsolicited send, or the 1 s of the ABRT of `IdleTimeout`); the transport is closed and `Serve` returns, giving back the association's slot and share. The `Send` is counted in `Abandoned` and `AbandonedRunning` and holds one place of `MaxAssociations` until it returns. Before, `Serve` waited for it | Servers on a custom `Transport` whose `Send` can block past its context: `Serve` now returns where it waited, and new associations may be refused while such calls hold places | Make `Send` return when its context ends or the transport is closed; watch `AbandonedRunning` |
+| `MaxAssociationsPerSource` stays below `MaxAssociations` when `MaxAssociations` is above 1. An explicit share of `MaxAssociations` or more is refused (`ServerOptions.Validate`, so `Serve` and `ListenAndServe` return the error before they read or accept), whatever `Authenticate` and `IdleTimeout` are. Zero or a negative share means 8, or `MaxAssociations` − 1 when that is smaller (1 for 2). `MaxAssociations` 1 is unchanged | Servers with `MaxAssociations` from 2 to 8 and the default share: one source now holds `MaxAssociations` − 1. Servers that set the share to `MaxAssociations` or more: they no longer serve | Leave the share below `MaxAssociations`. A device that gives every association to one upstream sets `MaxAssociations` to 1 or accepts the share (example below) |
+| Every connection is counted against a source for `MaxAssociationsPerSource`. Before, not every connection served was | Programs and test harnesses that serve more associations than the share at a time from one peer over a transport of their own | Keep such a peer below the share, or set `MaxAssociations` to 1 for a device with one upstream |
+| `MaxAssociations` above `MaxAssociationsLimit` (65535) is refused by `ServerOptions.Validate`. Before, any value was taken, `math.MaxInt` included, which removed the bound | Servers that set a larger value, `math.MaxInt` in particular | Set the number of associations the device serves |
+| A client whose association ends on its own (the peer closes, `AbandonedRequestTimeout`, a failed read or write) cancels its reader first and closes a custom `Transport` on a goroutine of its own: `Done` and `Err` report the end at once; a `Close` that has not returned within `DrainTimeout` is counted in `CloseStats` until it returns. Before, the goroutine that ended the association called the `Transport`'s `Close` and waited for it, so a `Close` that blocked kept `Done` open | Clients on a custom `Transport` whose `Close` blocks; code that checks right after `Done` that the transport was closed | Make `Close` return; read `CloseStats` |
+| `iso.ListenerStats.LingeringTotal` counts every handshake goroutine counted in `Lingering`, also those that `Listener.Close` left | Nobody; monitoring may read it | Nothing |
+
+Bounding and watching the Authorizer:
+
+```go
+srv := mms.NewServer(mms.ServerOptions{
+	Authorize:        policy.Authorize,
+	AuthorizeTimeout: 2 * time.Second, // zero: 5 s; at most mms.MaxAuthorizeTimeout
+})
+// ...
+if st := srv.AuthorizerStats(); st.Running > 0 {
+	log.Printf("authorizer: %d calls past their bound still run (%d in all, %d returned late, %d requests refused without a call)",
+		st.Running, st.Abandoned, st.Late, st.NotCalled)
+}
+```
+
+A device that serves one upstream with every association:
+
+```go
+// Before: MaxAssociations: 4, MaxAssociationsPerSource: 4 (now refused).
+srv := mms.NewServer(mms.ServerOptions{MaxAssociations: 1}) // the one association is the upstream's
+// Or keep MaxAssociations 4: the upstream holds 3 (the default share), one stays free.
+```
+
 ## To v1.24.0
 
 A request whose caller gave up after it was sent holds its outstanding-request slot
@@ -102,12 +143,13 @@ ln, err := iso.Listen(":102", iso.WithHandshakeTimeout(time.Minute)) // was -1
 ## To v1.22.0
 
 `ServerOptions.MaxAssociationsPerSource` is 8 by default, and an IPv6 source is
-its /64. No zero or negative value removes the share; setting it to
-`MaxAssociations` restores the behaviour before.
+its /64. No zero or negative value removes the share. Since v1.25.0 a share of
+`MaxAssociations` or more is refused (see To v1.25.0): no setting lets one source
+take every slot of a server of more than one association.
 
 | Change | Who notices | What to do |
 |---|---|---|
-| One source (an IPv4 address, or an IPv6 /64) holds at most 8 associations at a time by default; the next one from it is refused like one beyond `MaxAssociations` (logged with limit `MaxAssociationsPerSource`, `Serve` returns an error matching `ErrLimitReached`). Zero or a negative value means 8; before, they meant no limit, the default | Servers that serve more than 8 associations at a time from one address or one IPv6 /64: a gateway, a proxy or NAT in front of many clients, or tests that connect many clients over real TCP from one host | Set `MaxAssociationsPerSource` to the number one source needs; `MaxAssociations` lets one source take every slot, as before (examples below) |
+| One source (an IPv4 address, or an IPv6 /64) holds at most 8 associations at a time by default; the next one from it is refused like one beyond `MaxAssociations` (logged with limit `MaxAssociationsPerSource`, `Serve` returns an error matching `ErrLimitReached`). Zero or a negative value means 8; before, they meant no limit, the default | Servers that serve more than 8 associations at a time from one address or one IPv6 /64: a gateway, a proxy or NAT in front of many clients, or tests that connect many clients over real TCP from one host | Set `MaxAssociationsPerSource` to the number one source needs, below `MaxAssociations` (example below) |
 | IPv6 sources are counted by their /64 for `MaxAssociationsPerSource`, as `iso.Listener` groups its peers; before, each address on its own | Servers with a per-source limit and IPv6 clients that share a /64 | Raise the limit for such networks |
 
 Allowing one gateway more associations:
@@ -116,16 +158,6 @@ Allowing one gateway more associations:
 srv := mms.NewServer(mms.ServerOptions{
 	MaxAssociations:          100,
 	MaxAssociationsPerSource: 32, // a gateway in front of up to 32 clients
-})
-```
-
-Restoring the behaviour before (one source may take every slot):
-
-```go
-const maxAssociations = 100 // the default of MaxAssociations
-srv := mms.NewServer(mms.ServerOptions{
-	MaxAssociations:          maxAssociations,
-	MaxAssociationsPerSource: maxAssociations,
 })
 ```
 

@@ -161,6 +161,7 @@ type Listener struct {
 	// semaphore of in-flight handshakes
 	// semaphore of handshaken transports waiting for Accept
 	// handshake goroutines running after their opening expired
+	// lingeringTotal counts the openings that expired (ListenerStats.LingeringTotal).
 
 	// events runs the log records and SecurityEvents of the listener;
 	// log queues its records there (nil without WithLogger).
@@ -181,7 +182,7 @@ Listener accepts TCP connections, performs the TP0 handshake for each, and retur
 
 Handshakes run concurrently in the background, bounded by [WithHandshakeTimeout](#func-withhandshaketimeout), so a peer that connects and stays silent never blocks other connections. At most 64 connections handshake at a time, at most 8 of them from one peer: an IPv4 address, or an IPv6 /64, which holds every address one host can take. A connection beyond either is closed as soon as it is accepted, and the listener goes on accepting. Handshaken connections wait for Accept outside these places, at most 64; one beyond is closed. [Listener.Stats](#func-listener-stats) counts both.
 
-A connection holds its handshake place for at most the handshake deadline, application code included: at the deadline the listener closes a connection whose opening has not ended and gives its place back, even while a connection authorizer or a tls.Config callback is still running on it; what the callback returns later is discarded. Its goroutine lingers until the callback returns, counted in [ListenerStats.Lingering](#func-listenerstats-lingering), and keeps its peer's share, never a handshake place.
+A connection holds its handshake place for at most the handshake deadline, application code included: at the deadline the listener closes a connection whose opening has not ended and gives its place back, even while a connection authorizer or a tls.Config callback is still running on it; what the callback returns later is discarded. Its goroutine lingers until the callback returns, counted in [ListenerStats.Lingering](#func-listenerstats-lingering) and [ListenerStats.LingeringTotal](#func-listenerstats-lingeringtotal), and keeps its peer's share, never a handshake place.
 
 The listener's log records ([WithLogger](#func-withlogger)) and \[SecurityEvent]s ([WithSecurityEvents](#func-withsecurityevents)) are handed to the application on a goroutine of their own, in order, at most 256 queued; one beyond is dropped and counted in [ListenerStats.DroppedEvents](#func-listenerstats-droppedevents). A handler or function that blocks holds no handshake place and no other connection.
 
@@ -278,6 +279,11 @@ type ListenerStats struct {
 	// v1.16.0; before v1.20.0 at most 64 lingered and a further opening
 	// that reached its deadline kept its handshake place.
 	Lingering int
+	// LingeringTotal counts the handshake goroutines counted in
+	// Lingering, whether or not they have returned since: those whose
+	// opening ended at its deadline (also counted in TimedOut) and those
+	// whose opening [Listener.Close] ended. It only grows. Since v1.25.0.
+	LingeringTotal uint64
 	// DroppedEvents counts the log records and [SecurityEvent]s of the
 	// listener that were not handed to the application: 256 were queued,
 	// or the handler or function called runtime.Goexit or a log handler

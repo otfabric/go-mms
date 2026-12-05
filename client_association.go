@@ -214,7 +214,7 @@ func (c *Client) release(ctx context.Context) error {
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// A stalled peer must not hold Close past the release timeout.
-	stop := context.AfterFunc(rctx, func() { _ = c.conn.Close() })
+	stop := context.AfterFunc(rctx, func() { c.closeConn() })
 	defer stop()
 
 	err := c.sendReleaseControl(rctx, isostack.EncodeReleaseRequest())
@@ -256,7 +256,7 @@ func (c *Client) concludeError(content []byte) error {
 }
 
 func (c *Client) abortAfterConclude(ctx context.Context) {
-	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
+	stop := context.AfterFunc(ctx, func() { c.closeConn() })
 	defer stop()
 	_ = c.sendReleaseControl(ctx, isostack.EncodeAbort())
 }

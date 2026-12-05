@@ -37,7 +37,7 @@ func dialFrom(t *testing.T, srv *Server, host string, port int) (*Client, <-chan
 // MaxAssociationsPerSource refuses one more association from a source
 // that holds that many, as MaxAssociations does, while other sources are
 // served; a source that ends one may associate again. A share of
-// MaxAssociations or more lets one source hold every slot.
+// MaxAssociations or more is refused.
 func TestServer_MaxAssociationsPerSource(t *testing.T) {
 	t.Run("limited", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -82,24 +82,15 @@ func TestServer_MaxAssociationsPerSource(t *testing.T) {
 	})
 	t.Run("every slot", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			// A share of MaxAssociations or more lets one source take
-			// every slot: the choice is the caller's.
+			// A share of MaxAssociations or more is refused (since
+			// v1.25.0): no source may take every slot.
 			srv := NewServer(ServerOptions{MaxAssociations: 3, MaxAssociationsPerSource: 3})
-			var held []*Client
-			for port := range 3 {
-				c, _, err := dialFrom(t, srv, "192.0.2.1", 1000+port)
-				if err != nil {
-					t.Fatalf("association %d from one source: %v", port+1, err)
-				}
-				held = append(held, c)
+			cl, sv := loopbackPair()
+			defer func() { _ = cl.Close() }()
+			addr := &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1000}
+			if err := srv.Serve(context.Background(), sourceTransport{sv, addr}); !errors.Is(err, ErrInvalidArgument) {
+				t.Errorf("Serve with a share of MaxAssociations = %v, want ErrInvalidArgument", err)
 			}
-			if _, _, err := dialFrom(t, srv, "192.0.2.2", 1000); !errors.Is(err, ErrAssociationFailed) {
-				t.Errorf("another source when one holds every slot = %v, want a refusal", err)
-			}
-			for _, c := range held {
-				_ = c.Close(context.Background())
-			}
-			_ = srv.Shutdown(context.Background())
 		})
 	})
 }
@@ -179,7 +170,7 @@ func TestServer_SourceShareGroupsIPv6By64(t *testing.T) {
 // The option sets the server's per-source limit; zero and negative values
 // mean the default, 8: no value removes it.
 func TestServerOptions_MaxAssociationsPerSource(t *testing.T) {
-	for v, want := range map[int]int{0: defaultMaxAssociationsPerSource, -1: defaultMaxAssociationsPerSource, 3: 3, 1000: 1000} {
+	for v, want := range map[int]int{0: defaultMaxAssociationsPerSource, -1: defaultMaxAssociationsPerSource, 3: 3, 99: 99} {
 		if got := NewServer(ServerOptions{MaxAssociationsPerSource: v}).maxPerSource; got != want {
 			t.Errorf("MaxAssociationsPerSource %d: maxPerSource %d, want %d", v, got, want)
 		}
