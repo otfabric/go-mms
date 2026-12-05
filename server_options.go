@@ -157,15 +157,18 @@ type ServerOptions struct {
 	// math.MaxInt keeps that behaviour.
 	MaxAssociations int
 
-	// MaxAssociationsPerSource, when positive, bounds the associations
-	// that one source holds at a time, counted like MaxAssociations
-	// (from the AARQ until [Server.Serve] returns) and refused the same
-	// way, logged with limit "MaxAssociationsPerSource". The source is
-	// the host of the transport's remote address (its IP address for
-	// TCP); a transport that reports no remote address is not counted.
-	// Zero or a negative value sets no limit per source (the default):
-	// without an Authenticator, one source can then take every
-	// MaxAssociations slot (see LIMITS.md).
+	// MaxAssociationsPerSource bounds the associations that one source
+	// holds at a time, counted like MaxAssociations (from the AARQ until
+	// [Server.Serve] returns) and refused the same way, logged with limit
+	// "MaxAssociationsPerSource". The source is the host of the
+	// transport's remote address: an IPv4 address (an IPv4-mapped IPv6
+	// address included) on its own, an IPv6 address by its /64, which
+	// holds every address one host can take, as the iso.Listener groups
+	// its peers; another host name on its own. A transport that reports
+	// no remote address is not counted. Zero or a negative value means 8
+	// (since v1.22.0; before, no limit per source, the default). Set it
+	// to MaxAssociations to restore the behaviour before: one source may
+	// then take every slot.
 	MaxAssociationsPerSource int
 
 	// IdleTimeout, when positive, bounds how long an established
@@ -218,6 +221,9 @@ const (
 	defaultMaxNVLMembers      = 1000
 	defaultMaxOpenFiles       = 32
 	defaultMaxAssociations    = 100
+	// defaultMaxAssociationsPerSource is ServerOptions.MaxAssociationsPerSource
+	// when it is not positive: the share of one peer of an iso.Listener.
+	defaultMaxAssociationsPerSource = 8
 )
 
 // serverLimits holds the resolved limits of [ServerOptions]; a value

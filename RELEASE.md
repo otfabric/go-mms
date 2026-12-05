@@ -1,5 +1,39 @@
 # go-mms Releases
 
+## v1.22.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.21.1
+
+A default share per source: `ServerOptions.MaxAssociationsPerSource` is 8 by default, and an IPv6 source is its /64, as `iso.Listener` groups its peers. Minor under otfabric/engineering ADR-0021: Decision 1 (a change of a v1 default that bounds a resource, made for a defect the regression tests below demonstrate: with the default options one source could hold every `MaxAssociations` slot) and Decision 3 (no zero value leaves a bound off). No exported identifier is added, removed or changed, and nothing changes on the wire. See Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1220).
+
+### Breaking
+
+- **`ServerOptions.MaxAssociationsPerSource` is 8 by default.** Zero or a negative value means 8; before, they meant no limit, the default. The ninth association from one source is refused like one beyond `MaxAssociations` (AARE rejected-transient with an Initiate-ErrorPDU resource capability-unavailable; logged with limit `MaxAssociationsPerSource`; `Serve` returns an error matching `ErrLimitReached` and `ErrAssociationFailed`). Servers that serve more than 8 associations at a time from one address, such as through a gateway, or tests that connect many clients over TCP from one host, set it.
+  - **Restoring the behaviour before:** set `MaxAssociationsPerSource` to `MaxAssociations` (100 by default, or the value you set): one source may then take every slot again. No zero or negative value restores it.
+- **IPv6 sources are counted by their /64**: every address of a /64 is one source. An IPv4-mapped IPv6 address is its IPv4 address. Before, each IPv6 address was a source of its own. With `MaxAssociationsPerSource` set to `MaxAssociations` the grouping makes no difference.
+
+`IdleTimeout` stays off by default.
+
+### Consumers
+
+go-iec61850, iec61850-explorer, iec61850ctl, go-mms-trace and iec61850-interop (`own/go-iec61850`) build unchanged. None of them sets `MaxAssociationsPerSource` (searched across the organisation's code). A program of theirs that serves more than 8 associations at a time from one address over TCP sets it; servers over in-memory transports without a remote address are not counted.
+
+### Documentation
+
+LIMITS.md, API.md, TESTING.md (C5), docs/upgrading.md (To v1.22.0, with examples), the documentation of `ServerOptions.MaxAssociationsPerSource`; docs/api.
+
+### Testing
+
+Deterministic with `testing/synctest`. Each of these fails at v1.21.1 and passes now:
+
+- `TestServer_DefaultSourceShareLeavesSlotsForOtherSources` (default options: one source of 100 tries holds 8, the rest refused; another source is served a day later).
+- `TestServer_SourceShareGroupsIPv6By64`, `TestServerOptions_MaxAssociationsPerSource` (zero and negative mean 8; the source of IPv4, IPv4-mapped, IPv6 with and without a zone, and other hosts).
+
+Changed: `TestServer_MaxAssociationsPerSource` ("default" replaced by "every slot": a share of `MaxAssociations` lets one source take every slot, the behaviour before).
+
+---
+
 ## v1.21.1
 
 **Date:** 2026-12-05
