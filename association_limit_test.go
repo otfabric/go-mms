@@ -10,6 +10,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,6 +23,7 @@ const testLimit = 3
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
+	srv atomic.Pointer[Server] // its records are flushed before String
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
@@ -31,6 +33,9 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *lockedBuffer) String() string {
+	if srv := b.srv.Load(); srv != nil {
+		srv.flushLanes()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
@@ -54,6 +59,7 @@ func limitServer(t *testing.T, opts ServerOptions) (*Server, *eventLog, *lockedB
 	ev := &eventLog{}
 	opts.Metrics, opts.Logger = ev, logs.logger()
 	srv := NewServer(opts)
+	logs.srv.Store(srv)
 	if err := srv.RegisterDomain("LD"); err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +110,7 @@ func TestServerLimitMaxAssociations(t *testing.T) {
 				var logs lockedBuffer
 				srvLog := &eventLog{}
 				srv := NewServer(ServerOptions{MaxAssociations: tc.limit, Metrics: srvLog, Logger: logs.logger()})
+				logs.srv.Store(srv)
 				var clients []*Client
 				var served []<-chan error
 				for i := range tc.n {

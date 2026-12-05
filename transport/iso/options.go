@@ -150,6 +150,10 @@ func WithTLSConfig(cfg *tls.Config) Option {
 // WithLogger sets a structured logger for the ISO transport layer.
 // Used by [Listener] to log per-connection handshake failures and by
 // [DialTCP] and [Dial] to log failed attempts retried under [WithRetry].
+// A [Listener] hands its records to the logger's handler on a goroutine
+// of its own, with its SecurityEvents (see [WithSecurityEvents]): a
+// handler that blocks holds no handshake place. Before v1.20.0 it was
+// called on the handshake goroutine.
 func WithLogger(l *slog.Logger) Option {
 	return func(o *Options) {
 		o.logger = l

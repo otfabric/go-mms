@@ -174,16 +174,6 @@ func TestGoexit_ServerCallbacks(t *testing.T) {
 			metrics: &exitMetrics{onState: ConnectionEstablished},
 			assoc:   true,
 		},
-		"SecurityEvents": {
-			opts: func(_ *effects, g *goexitOnce) ServerOptions {
-				return ServerOptions{SecurityEvents: func(e SecurityEvent) {
-					if e.Kind == SecurityDecision {
-						g.maybe()
-					}
-				}, Authorize: func(context.Context, AuthorizationRequest) error { return nil }}
-			},
-			call: read,
-		},
 	}
 	for name, k := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -254,10 +244,9 @@ func TestGoexit_ServerCallbacks(t *testing.T) {
 			if !errors.Is(last.Err, ErrCallbackExited) || !errors.Is(last.Err, ErrCallbackFailed) || last.AssociationID == 0 {
 				t.Fatalf("last connection event = %+v", last)
 			}
-			if name != "SecurityEvents" {
-				if e := sec.of(SecurityCallbackExited); len(e) != 1 || !errors.Is(e[0].Err, ErrCallbackExited) {
-					t.Fatalf("callback-exited events = %+v (kinds %v)", e, sec.kinds())
-				}
+			srv.flushLanes()
+			if e := sec.of(SecurityCallbackExited); len(e) != 1 || !errors.Is(e[0].Err, ErrCallbackExited) {
+				t.Fatalf("callback-exited events = %+v (kinds %v)", e, sec.kinds())
 			}
 
 			// The slot was given back: the next association is served.

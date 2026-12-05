@@ -285,7 +285,8 @@ func (s *Server) observeConn(sc *ServerConn, e SecurityEvent) {
 		return
 	}
 	e.AssociationID, e.RemoteAddr = sc.id, sc.remote
-	_ = guard(s.logger, "SecurityEvents", func() { s.securityEvents(e) })
+	// On the events lane: no goroutine of the server waits for it.
+	s.events.Put(func() { _ = guard(s.logger, "SecurityEvents", func() { s.securityEvents(e) }) })
 }
 
 // authorize asks the Authorizer about req and returns nil when it allows,

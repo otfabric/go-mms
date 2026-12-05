@@ -96,6 +96,7 @@ func TestLegacyServiceUnknown_Serve(t *testing.T) {
 				t.Fatalf("request events: Service = %v, want %v", got, want)
 			}
 
+			srv.flushLanes()
 			var lines []string
 			for _, l := range bytes.Split(logs.Bytes(), []byte("\n")) {
 				var line requestLogLine
@@ -123,6 +124,7 @@ func TestLegacyServiceUnknown_Serve(t *testing.T) {
 				t.Fatalf("Authorizer asked for %v, want %v", asked, own)
 			}
 			var decided []Service
+			srv.flushLanes()
 			for _, e := range sec.of(SecurityDecision) {
 				decided = append(decided, e.Service)
 			}
@@ -175,6 +177,7 @@ func TestLegacyServiceUnknown_CallbackExited(t *testing.T) {
 			if len(requests) != 1 || requests[0].Service != want || !errors.Is(requests[0].Err, ErrCallbackExited) {
 				t.Fatalf("request events = %+v, want one with Service %s", requests, want)
 			}
+			srv.flushLanes()
 			if e := sec.of(SecurityCallbackExited); len(e) != 1 || e[0].Service != ServiceGetDomainAttributes {
 				t.Fatalf("callback-exited events = %+v", e)
 			}

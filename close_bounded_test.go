@@ -20,9 +20,10 @@ import (
 // the socket buffers are full.
 type stallTransport struct {
 	Transport
-	stall  atomic.Bool
-	closed chan struct{}
-	once   sync.Once
+	stall   atomic.Bool
+	writing atomic.Bool // a stalled Send has started
+	closed  chan struct{}
+	once    sync.Once
 }
 
 func newStallTransport(inner Transport) *stallTransport {
@@ -31,6 +32,7 @@ func newStallTransport(inner Transport) *stallTransport {
 
 func (s *stallTransport) Send(ctx context.Context, b []byte) error {
 	if s.stall.Load() {
+		s.writing.Store(true)
 		<-s.closed
 		return net.ErrClosed
 	}
@@ -40,6 +42,23 @@ func (s *stallTransport) Send(ctx context.Context, b []byte) error {
 func (s *stallTransport) Close() error {
 	s.once.Do(func() { close(s.closed) })
 	return s.Transport.Close()
+}
+
+// identifyUntilWriting starts an Identify with ctx, waits until its write
+// is stalled in st's Send, cancels ctx and returns the result.
+func identifyUntilWriting(c *Client, st *stallTransport, ctx context.Context, cancel context.CancelFunc) (*ServerIdentity, error) {
+	type result struct {
+		r   *ServerIdentity
+		err error
+	}
+	done := make(chan result, 1)
+	go func() { r, err := c.Identify(ctx); done <- result{r, err} }()
+	for !st.writing.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	res := <-done
+	return res.r, res.err
 }
 
 // connectStallClient returns a client on a stallTransport and the server
@@ -52,8 +71,11 @@ func connectStallClient(t *testing.T) (*Client, *stallTransport, Transport) {
 	st := newStallTransport(clientConn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// The writes are bounded by their context alone here: a stalled one
+	// holds the write slot until then.
 	c, err := NewClient(ctx, st, DialOptions{
-		Logger: slog.New(slog.NewTextHandler(newTestWriter(t), nil)),
+		Logger:      slog.New(slog.NewTextHandler(newTestWriter(t), nil)),
+		SendTimeout: time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("new client: %v", err)
@@ -70,11 +92,11 @@ func TestCloseBoundedByContextWhileWriteStalled(t *testing.T) {
 	c, st, peer := connectStallClient(t)
 	st.stall.Store(true)
 
-	rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, err := c.Identify(rctx)
-	rcancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Identify over stalled write: %v, want DeadlineExceeded", err)
+	// A request without a deadline: its write holds the write slot.
+	rctx, rcancel := context.WithCancel(context.Background())
+	_, err := identifyUntilWriting(c, st, rctx, rcancel)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Identify over stalled write: %v, want Canceled", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -111,9 +133,8 @@ func TestReaderExitClosesTransport(t *testing.T) {
 	c, st, peer := connectStallClient(t)
 	st.stall.Store(true)
 
-	rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, _ = c.Identify(rctx) // leaves a write stalled, holding the send lock
-	rcancel()
+	rctx, rcancel := context.WithCancel(context.Background())
+	_, _ = identifyUntilWriting(c, st, rctx, rcancel) // leaves a write stalled, holding the send lock
 
 	// The peer sends a frame that is not a session SPDU.
 	if err := peer.Send(context.Background(), []byte{0xff, 0x00}); err != nil {

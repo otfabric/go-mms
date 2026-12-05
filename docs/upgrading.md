@@ -6,6 +6,21 @@ page has the changes that can stop a working installation, and what to do about 
 The library stays on v1. Changes that contain what one peer or one callback can hold
 are in minor releases, and have no option to restore the behaviour before.
 
+## To v1.20.0
+
+No application log handler or security-events function runs while a handshake
+place of an `iso.Listener` or a `MaxAssociations` slot of the server is held, and
+a client's `Transport.Send` is bounded by the library. No option restores the
+behaviour before.
+
+| Change | Who notices | What to do |
+|---|---|---|
+| Every record of the server reaches the `slog.Handler` on a goroutine of the server, after the event, in order; so do the records of an `iso.Listener`. `Enabled`, `WithAttrs` and `WithGroup` of the handler are called there too. Ones that do not fit (256) are counted (`Server.DroppedLogRecords`, `ListenerStats.DroppedEvents`) | Tests that read a server's or listener's log right after the operation | Wait for the record itself |
+| `ServerOptions.SecurityEvents` and `iso.WithSecurityEvents` are called on a goroutine of their own, after the event, in order; one that calls `runtime.Goexit` loses its event (`Server.DroppedSecurityEvents`, `ListenerStats.DroppedEvents`) and no longer ends the association | Code that read the events synchronously after a request, or relied on the call running on the association's goroutine | Wait for the event; do not rely on the goroutine |
+| An association gives its `MaxAssociations` slot back before the application is told that it ended or was refused (records, `SecurityEvents`, `Metrics`, the `FileProvider`'s `Close` of its handles) | Nobody, unless a program counted on the slot being held until those returned | Nothing |
+| A handshake goroutine of an `iso.Listener` that lingers past its deadline keeps no handshake place; `ListenerStats.Lingering` is no longer capped at 64 (each peer has at most 8) | Programs that read `Lingering` as bounded by 64 | Read it as a gauge; limit connections per source network at the edge |
+| Each client `Transport.Send` runs on a goroutine of its own and is bounded by `DialOptions.SendTimeout` (5 s by default) as well as the request's deadline: a write without a request deadline now has one. A Send that has not returned by then is abandoned (`Client.CloseStats`), the association ends, and the request fails with `ErrOutcomeUnknown` (also `ErrClosed`, `context.DeadlineExceeded`) | Applications writing PDUs that take more than 5 s on a slow link | Raise `SendTimeout`. Treat `ErrOutcomeUnknown` as "the request may have been carried out" |
+
 ## To v1.19.0
 
 No application code runs on the client's reader in any configuration, and no

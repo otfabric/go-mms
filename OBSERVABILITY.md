@@ -343,14 +343,20 @@ server messages carry `role=server`, and per-association ones
 
 ### Logging on the server's shared goroutines
 
-The records of the accept loop of `ListenAndServe` (`mms: server listening`,
-`mms: temporary accept error, retrying`), of its join and of `Server.Shutdown`
-(`mms: server shut down`, `mms: shutdown stopped waiting for a listener to close`)
-are handed to the handler of `ServerOptions.Logger` on a goroutine of the server
-(since v1.19.0), so a handler that blocks holds neither accepting nor `Shutdown`.
-The queue holds 256 records; a record it cannot take, or whose `Handle` panics or
-calls `runtime.Goexit`, is counted in `Server.DroppedLogRecords()`. The records of
-an association are written on that association's goroutine.
+Every record of the server, those of its associations included, is handed to the
+handler of `ServerOptions.Logger` on a goroutine of the server, in order (since
+v1.20.0; v1.19.0 did so for the accept loop, the join of `ListenAndServe` and
+`Server.Shutdown`), so a handler that blocks holds no association, no
+`MaxAssociations` slot, no accepting and no `Shutdown`. The handler's `Enabled`,
+`WithAttrs` and `WithGroup` are called there too. The queue holds 256 records; a
+record it cannot take, or whose `Handle` panics or calls `runtime.Goexit`, is
+counted in `Server.DroppedLogRecords()`. `ServerOptions.SecurityEvents` is called on
+a second such goroutine (`Server.DroppedSecurityEvents()`).
+
+An `iso.Listener` hands its records (`iso.WithLogger`) and its security events
+(`iso.WithSecurityEvents`) to the application on a goroutine of its own, in order,
+after the connection was closed and its handshake place given back; 256 wait, and
+`ListenerStats.DroppedEvents` counts those dropped (since v1.20.0).
 
 #### Client — Debug Level
 

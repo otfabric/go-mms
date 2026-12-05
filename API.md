@@ -456,8 +456,9 @@ vmd-state vmd-operational-problem. A nil returned after `Shutdown` started, afte
 `ServerConn.Abort` or after Serve's context ended refuses (`ErrDecisionEnded`). It runs
 on the association's Serve goroutine; that association waits meanwhile.
 
-`ServerOptions.SecurityEvents` receives the facts synchronously on the same goroutine
-and must return at once.
+`ServerOptions.SecurityEvents` receives the facts on a goroutine of the server's own,
+in order (since v1.20.0; before, synchronously on the association's goroutine); at most
+256 wait, and `Server.DroppedSecurityEvents()` counts those dropped.
 
 ---
 
@@ -1010,7 +1011,11 @@ var ErrDecisionEnded error
   deadline in `ctx`. `Dial` and `DialTCP` fail with `mms.ErrInvalidArgument` when it is
   set.
 - `WithSecurityEvents` reports handshakes that failed, connections refused and
-  callbacks that called `runtime.Goexit`, synchronously on the handshake goroutine.
+  callbacks that called `runtime.Goexit`, on a goroutine of the listener's own, in
+  order, with the listener's log records (since v1.20.0; before, synchronously on the
+  handshake goroutine). At most 256 wait; `ListenerStats.DroppedEvents` counts those
+  dropped. A handshake goroutine that lingers past its deadline keeps no handshake
+  place (since v1.20.0).
 
 ---
 
@@ -1170,9 +1175,11 @@ ended and no further callback is called for it. Zero or a negative value means
 5 s; since v1.18.0 no value waits without a bound. `DrainTimeout` bounds
 `Shutdown`'s waits in the same way, also when its context has no deadline (since
 v1.19.0). `Server.Abandoned()` (since v1.18.0) counts the waits for application code
-that `Shutdown` and `ListenAndServe` gave up. The records of the accept loop, the join
-and `Shutdown` go to the `Logger`'s handler on a goroutine of their own;
-`Server.DroppedLogRecords()` (since v1.19.0) counts those it could not hand over.
+that `Shutdown` and `ListenAndServe` gave up. Every record of the server goes to the
+`Logger`'s handler on a goroutine of its own (since v1.20.0; v1.19.0 did so for the
+accept loop, the join and `Shutdown`); `Server.DroppedLogRecords()` (since v1.19.0)
+counts those it could not hand over. An association gives its `MaxAssociations` slot
+back before the application is told that it ended or was refused (since v1.20.0).
 
 The AARQ beyond `MaxAssociations` is answered with AARE rejected-transient and an
 Initiate-ErrorPDU resource capability-unavailable (ISO 9506-2 clause 7.4.1), before the

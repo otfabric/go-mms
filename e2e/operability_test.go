@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -307,6 +308,24 @@ func TestServer_DroppedLogRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "the listening record dropped", func() bool { return srv.DroppedLogRecords() >= 1 })
+}
+
+// A SecurityEvents that calls runtime.Goexit loses its event, counted in
+// Server.DroppedSecurityEvents; the association goes on.
+func TestServer_DroppedSecurityEvents(t *testing.T) {
+	srv := mms.NewServer(mms.ServerOptions{SecurityEvents: func(e mms.SecurityEvent) {
+		if e.Kind == mms.SecurityAssociationAccepted {
+			runtime.Goexit()
+		}
+	}})
+	srv.HandleIdentify(func(context.Context, mms.IdentifyRequest) (*mms.ServerIdentity, error) {
+		return &mms.ServerIdentity{Vendor: "v"}, nil
+	})
+	c := dial(t, serve(t, srv))
+	if _, err := c.Identify(timeout(t)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the accepted event dropped", func() bool { return srv.DroppedSecurityEvents() == 1 })
 }
 
 // Metrics receives request and connection events on both sides.

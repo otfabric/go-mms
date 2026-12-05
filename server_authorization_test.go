@@ -475,6 +475,7 @@ func TestAuthorizer_LateAllow(t *testing.T) {
 			if got := fx.list(); len(got) != 0 {
 				t.Fatalf("effects reached: %v", got)
 			}
+			srv.flushLanes()
 			d := sec.of(SecurityDecision)
 			if len(d) != 1 || !errors.Is(d[0].Err, ErrDecisionEnded) || d[0].Service != ServiceWrite || !d[0].HasInvokeID {
 				t.Fatalf("decision events: %+v", d)
@@ -540,6 +541,7 @@ func TestAuthorizer_Unset(t *testing.T) {
 	if _, err := c.Read(context.Background(), ReadRequest{DomainID: "LD", ItemID: "V"}); err != nil {
 		t.Fatal(err)
 	}
+	srv.flushLanes()
 	if len(sec.of(SecurityDecision)) != 0 {
 		t.Fatal("a decision was reported without an Authorizer")
 	}
@@ -688,6 +690,7 @@ func TestSecurityEvents_Association(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []SecurityEventKind{SecurityAuthentication, SecurityAssociationAccepted, SecurityDecision, SecurityRejected, SecurityAssociationClosed}
+	srv.flushLanes()
 	if got := sec.kinds(); !slices.Equal(got, want) {
 		t.Fatalf("kinds = %v, want %v", got, want)
 	}
@@ -726,9 +729,11 @@ func TestSecurityEvents_RefusedAssociations(t *testing.T) {
 			t.Fatal("association accepted")
 		}
 		_ = waitServe(t, serveErr)
+		srv.flushLanes()
 		if got := sec.kinds(); !slices.Equal(got, []SecurityEventKind{SecurityAuthentication, SecurityAssociationRefused}) {
 			t.Fatalf("kinds = %v", got)
 		}
+		srv.flushLanes()
 		if e := sec.of(SecurityAuthentication)[0]; !errors.Is(e.Err, ErrAuthenticationFailed) {
 			t.Fatalf("authentication Err = %v", e.Err)
 		}
@@ -747,6 +752,7 @@ func TestSecurityEvents_RefusedAssociations(t *testing.T) {
 		if err := waitServe(t, serveErr); !errors.Is(err, ErrDecisionEnded) || !errors.Is(err, ErrAuthenticationFailed) {
 			t.Fatalf("Serve = %v", err)
 		}
+		srv.flushLanes()
 		if e := sec.of(SecurityAuthentication); len(e) != 1 || !errors.Is(e[0].Err, ErrDecisionEnded) {
 			t.Fatalf("authentication events = %+v", e)
 		}
@@ -776,6 +782,7 @@ func TestSecurityEvents_RefusedAssociations(t *testing.T) {
 			t.Fatal("association accepted")
 		}
 		_ = waitServe(t, serveErr)
+		srv.flushLanes()
 		if e := sec.of(SecurityAssociationRefused); len(e) != 1 || !errors.Is(e[0].Err, ErrLimitReached) {
 			t.Fatalf("refused events = %+v", e)
 		}
@@ -945,6 +952,7 @@ func TestSecurityEvents_RefusedAtRegistration(t *testing.T) {
 	if err := srv.Serve(context.Background(), tr); !errors.Is(err, ErrServerClosed) {
 		t.Fatalf("Serve = %v, want ErrServerClosed", err)
 	}
+	srv.flushLanes()
 	refused := log.of(SecurityAssociationRefused)
 	if len(refused) != 1 || !errors.Is(refused[0].Err, ErrServerClosed) || refused[0].AssociationID == 0 {
 		t.Fatalf("events %v", log.kinds())

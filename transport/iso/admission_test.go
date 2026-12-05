@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"sync/atomic"
@@ -222,50 +223,40 @@ func TestListener_LingeringKeepsThePeerShare(t *testing.T) {
 	})
 }
 
-// C5: lingering goroutines are bounded. With 64 lingering, a further
-// opening that reaches its deadline keeps its handshake place until its
-// goroutine returns or the listener is closed, and new connections are
-// refused at once at the bound.
-func TestListener_LingeringIsBounded(t *testing.T) {
+// C5: a lingering goroutine keeps no handshake place. With 64 openings
+// lingering past their deadline, 64 more that reach theirs give their
+// places back too, and a new connection is served. Before v1.20.0 at most
+// 64 lingered: the second openings kept their places until their
+// goroutines returned, and every new connection was refused.
+func TestListener_LingeringKeepsNoHandshakePlace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+		const n = 2 * maxPendingHandshakes
+		release := make(chan struct{})
 		var asked atomic.Int32
 		auth := func(context.Context, ConnectionRequest) error {
-			if asked.Add(1) <= maxLingering {
-				<-releaseFirst
-			} else {
-				<-releaseSecond
+			if asked.Add(1) <= n {
+				<-release
 			}
 			return nil
 		}
-		pl := newPipeListener(maxPendingHandshakes + 1)
+		pl := newPipeListener(n + 1)
 		l := NewListener(pl, WithHandshakeTimeout(openingTimeout), WithConnectionAuthorizer(auth))
 		startAcceptLoop(l)
-		for range maxLingering {
-			opening(t, pl, nil)
+		for range 2 {
+			for range maxPendingHandshakes {
+				opening(t, pl, nil)
+			}
+			synctest.Wait()
+			time.Sleep(openingTimeout)
+			synctest.Wait()
 		}
-		synctest.Wait()
-		time.Sleep(openingTimeout)
-		synctest.Wait()
-		for range maxPendingHandshakes {
-			opening(t, pl, nil)
+		if st := l.Stats(); st.Handshaking != 0 || lingeringOf(l) != n || timedOutOf(l) != n {
+			t.Fatalf("%+v, lingering %d, timed out %d; want no place held, %d lingering", st, lingeringOf(l), timedOutOf(l), n)
 		}
+		served := opening(t, pl, nil)
 		synctest.Wait()
-		time.Sleep(openingTimeout)
-		synctest.Wait()
-		if st := l.Stats(); st.Handshaking != maxPendingHandshakes || lingeringOf(l) != maxLingering || timedOutOf(l) != maxLingering+maxPendingHandshakes {
-			t.Fatalf("%+v, lingering %d, timed out %d; want the second openings holding their places", st, lingeringOf(l), timedOutOf(l))
-		}
-		refused := silentPeers(t, pl, 1, nil)
-		synctest.Wait()
-		if !closedByListener(refused[0]) || l.Stats().RefusedCapacity != 1 {
-			t.Errorf("%+v; want a new connection refused at the bound", l.Stats())
-		}
-
-		releaseSecond <- struct{}{} // one of the second openings returns
-		synctest.Wait()
-		if st := l.Stats(); st.Handshaking != maxPendingHandshakes-1 {
-			t.Errorf("%+v; want the returned opening's place given back", st)
+		if err := <-served; err != nil || l.Stats().RefusedCapacity != 0 {
+			t.Errorf("new connection: %v, %+v; want it served", err, l.Stats())
 		}
 
 		closed := make(chan error, 1)
@@ -277,13 +268,9 @@ func TestListener_LingeringIsBounded(t *testing.T) {
 				t.Fatal(err)
 			}
 		default:
-			t.Fatal("Close waits for openings past their deadline")
+			t.Fatal("Close waits for lingering openings")
 		}
-		if st := l.Stats(); st.Handshaking != 0 {
-			t.Errorf("%+v after Close; want no place held", st)
-		}
-		close(releaseFirst)
-		close(releaseSecond)
+		close(release)
 		synctest.Wait()
 		if lingeringOf(l) != 0 {
 			t.Errorf("lingering %d after every authorizer returned", lingeringOf(l))
@@ -430,36 +417,92 @@ func testCertificate(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-// C5: a WithSecurityEvents function that blocks, against its contract,
-// while it is told of a refused connection holds the handshake place for
-// at most the deadline, as a connection authorizer does: the report is
-// part of the opening.
-func TestListener_BlockedSecurityEventsGivesBackItsPlaceAtTheDeadline(t *testing.T) {
+// C5: a WithSecurityEvents function that blocks while it is told of a
+// refused connection holds no handshake place: the report is queued, the
+// opening ends at once, and further failures queue behind it. Before
+// v1.20.0 the report was part of the opening and held the place until
+// the deadline (with no deadline, for good).
+func TestListener_BlockedSecurityEventsHoldsNoPlace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
-		pl := newPipeListener(1)
-		l := NewListener(pl, WithHandshakeTimeout(openingTimeout),
+		pl := newPipeListener(maxPendingHandshakes + 1)
+		l := NewListener(pl, WithHandshakeTimeout(-1),
 			WithConnectionAuthorizer(func(context.Context, ConnectionRequest) error { return errors.New("refused") }),
 			WithSecurityEvents(func(SecurityEvent) { <-release }))
 		startAcceptLoop(l)
-		result := opening(t, pl, nil)
-		synctest.Wait()
-		if err := <-result; err == nil {
-			t.Fatal("the refused connection opened")
+		for range maxPendingHandshakes + 1 {
+			result := opening(t, pl, nil)
+			synctest.Wait()
+			if err := <-result; err == nil {
+				t.Fatal("the refused connection opened")
+			}
 		}
-		if st := l.Stats(); st.Handshaking != 1 {
-			t.Fatalf("%+v; want the place held while the report runs", st)
-		}
-		time.Sleep(openingTimeout)
-		synctest.Wait()
-		if st := l.Stats(); st.Handshaking != 0 || lingeringOf(l) != 1 || timedOutOf(l) != 1 {
-			t.Errorf("after the deadline: %+v, lingering %d, timed out %d; want 0, 1, 1", st, lingeringOf(l), timedOutOf(l))
+		if st := l.Stats(); st.Handshaking != 0 || st.RefusedCapacity != 0 || lingeringOf(l) != 0 {
+			t.Errorf("%+v; want no place held while the reports are blocked", st)
 		}
 		if err := l.Close(); err != nil {
 			t.Fatal(err)
 		}
 		close(release)
+		synctest.Wait()
 	})
+}
+
+// C5: a log handler (WithLogger) that blocks on the record of a failed
+// handshake holds no handshake place: a peer that fails handshakes
+// cannot keep other peers out. Before v1.20.0 the record was written on
+// the handshake goroutine, inside the opening.
+func TestListener_BlockedLogHandlerHoldsNoPlace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &blockingHandler{release: make(chan struct{})}
+		pl := newPipeListener(maxPendingHandshakes + 1)
+		l := NewListener(pl, WithHandshakeTimeout(-1), WithLogger(slog.New(h)))
+		startAcceptLoop(l)
+		for range maxPendingHandshakes {
+			garbagePeer(t, pl)
+		}
+		synctest.Wait()
+		if st := l.Stats(); st.Handshaking != 0 || h.entered.Load() != 1 {
+			t.Fatalf("%+v, handler entered %d; want no place held while the handler blocks", st, h.entered.Load())
+		}
+		served := opening(t, pl, nil)
+		synctest.Wait()
+		if err := <-served; err != nil {
+			t.Errorf("new connection: %v; want it served", err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		close(h.release)
+		synctest.Wait()
+		if d := l.Stats().DroppedEvents; d != 0 {
+			t.Errorf("DroppedEvents = %d, want 0", d)
+		}
+	})
+}
+
+// blockingHandler blocks every record until release is closed.
+type blockingHandler struct {
+	entered atomic.Int32
+	release chan struct{}
+}
+
+func (h *blockingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *blockingHandler) Handle(context.Context, slog.Record) error {
+	h.entered.Add(1)
+	<-h.release
+	return nil
+}
+func (h *blockingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *blockingHandler) WithGroup(string) slog.Handler      { return h }
+
+// garbagePeer connects a peer that sends bytes that are no TPKT.
+func garbagePeer(t *testing.T, pl *pipeListener) {
+	t.Helper()
+	c, s := net.Pipe()
+	t.Cleanup(func() { _ = c.Close() })
+	pl.conns <- s
+	go func() { _, _ = c.Write([]byte{0xff, 0xff, 0xff, 0xff}) }()
 }
 
 // timedOutOf and lingeringOf read the counters of the handshake deadline.
