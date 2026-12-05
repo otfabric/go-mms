@@ -170,9 +170,6 @@ func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 			c.rlogger = clientLogger(queuedHandler{h: opts.Logger.Handler(), q: c.obs, level: opts.ObservationQueue.LogLevel}, remote)
 			c.closeLogger = clientLogger(queuedHandler{h: opts.Logger.Handler(), q: c.obs, level: opts.ObservationQueue.LogLevel, own: true}, remote)
 			c.obs.logger = c.rlogger
-			// A Metrics method that does not return normally is logged
-			// through the queue too.
-			c.metrics = guardMetrics(opts.Metrics, c.rlogger)
 		}
 		go c.obs.deliver()
 	}
@@ -1606,10 +1603,10 @@ func (c *Client) deliverReport(acct *appAccount, indication *InformationReportIn
 	acct.run(func() {
 		consumed := false
 		if interceptor != nil {
-			_ = guard(c.rlog(), "InformationReportInterceptor", func() { consumed = interceptor(indication) })
+			_ = guard(c.logger, "InformationReportInterceptor", func() { consumed = interceptor(indication) })
 		}
 		if !consumed && handler != nil {
-			_ = guard(c.rlog(), "InformationReportHandler", func() { handler(indication) })
+			_ = guard(c.logger, "InformationReportHandler", func() { handler(indication) })
 		}
 	})
 	return true
@@ -1820,7 +1817,7 @@ func (c *Client) receiveRaw(ctx context.Context) ([]byte, error) {
 // usual.
 func (c *Client) rawHook(direction string, data []byte) {
 	if hook := c.opts.RawHook; hook != nil {
-		_ = guard(c.rlog(), "RawHook", func() { hook(direction, data) })
+		_ = guard(c.logger, "RawHook", func() { hook(direction, data) })
 	}
 }
 

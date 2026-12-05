@@ -450,3 +450,42 @@ func TestGuardedMetricsReportDropped(t *testing.T) {
 		t.Error("guardMetrics(nil) is not NopMetrics")
 	}
 }
+
+// A Metrics.ObserveRequest that does not return normally is logged on the
+// request's goroutine, before the request returns, and queues nothing on
+// the observation goroutine: a Close right after it finds that goroutine
+// idle and drains the ConnectionClosed observation. Pins the race of
+// v1.19.0's second CI run, where the queued record kept the observation
+// goroutine busy when Close started, and Close discarded what was queued.
+func TestMetricsPanic_LoggedOnTheRequestGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs lockedBuffer
+		srv := NewServer(ServerOptions{})
+		if err := srv.RegisterDomain("LD"); err != nil {
+			t.Fatal(err)
+		}
+		c, served := serveLoopback(t, srv, DialOptions{Logger: logs.logger(), Metrics: raisingMetrics{}})
+		synctest.Wait()
+		before := c.obs.delivered.Load()
+		if _, err := c.GetNameList(context.Background(), NameListRequest{ObjectClass: ObjectClassDomain, Scope: ObjectScopeVMD}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(logs.String(), "callback=Metrics.ObserveRequest") {
+			t.Error("the record of Metrics.ObserveRequest was not written when the request returned")
+		}
+		c.obs.mu.Lock()
+		queued, inHand := len(c.obs.items), c.obs.inHand
+		c.obs.mu.Unlock()
+		if queued != 0 || inHand || c.obs.delivered.Load() != before {
+			t.Errorf("the record went through the observation queue (queued %d, in hand %v)", queued, inHand)
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if st := c.CloseStats(); st != (CloseStats{}) {
+			t.Errorf("CloseStats = %+v, want nothing discarded or abandoned", st)
+		}
+		checkCallbackLog(t, &logs, "Metrics.ObserveConnection")
+		_ = waitServe(t, served)
+	})
+}
