@@ -190,8 +190,8 @@ type ServerOptions struct {
 	// transport's remote address: an IPv4 address (an IPv4-mapped IPv6
 	// address included) on its own, an IPv6 address by its /64, which
 	// holds every address one host can take, as the iso.Listener groups
-	// its peers; another host name on its own. A transport that reports
-	// no remote address is not counted.
+	// its peers; another host name on its own. Every connection is
+	// counted against a source.
 	//
 	// When MaxAssociations (resolved: zero means 100) is above 1, the
 	// share is below it, so that one source never holds every slot: a

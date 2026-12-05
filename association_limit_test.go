@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -114,7 +115,7 @@ func TestServerLimitMaxAssociations(t *testing.T) {
 				var clients []*Client
 				var served []<-chan error
 				for i := range tc.n {
-					c, serveErr, err := dialServer(t, srv, DialOptions{})
+					c, serveErr, err := dialServerFrom(t, srv, DialOptions{}, fmt.Sprintf("192.0.2.%d", i+1))
 					if i < tc.limit {
 						if err != nil {
 							t.Fatalf("association %d of a limit of %d: %v", i+1, tc.limit, err)
@@ -149,7 +150,7 @@ func TestServerLimitMaxAssociations(t *testing.T) {
 					t.Fatal(err)
 				}
 				_ = waitServe(t, served[0])
-				c, _, err := dialServer(t, srv, DialOptions{})
+				c, _, err := dialServerFrom(t, srv, DialOptions{}, "192.0.2.1")
 				if err != nil {
 					t.Fatalf("association after one ended: %v", err)
 				}

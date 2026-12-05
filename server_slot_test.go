@@ -147,14 +147,14 @@ func TestServer_HeldHandlerHoldsOnlyItsAssociation(t *testing.T) {
 			}
 			return &ServerIdentity{Vendor: "v", Model: "m", Revision: "r"}, nil
 		})
-		c1, _, err := dialServer(t, srv, DialOptions{})
+		c1, _, err := dialServerFrom(t, srv, DialOptions{}, "192.0.2.1")
 		if err != nil {
 			t.Fatal(err)
 		}
 		go func() { _, _ = c1.Identify(context.Background()) }()
 		<-g.entered
 
-		c2, _, err := dialServer(t, srv, DialOptions{})
+		c2, _, err := dialServerFrom(t, srv, DialOptions{}, "192.0.2.2")
 		if err != nil {
 			t.Fatalf("second association while the first's handler is held: %v", err)
 		}

@@ -171,7 +171,7 @@ type Server struct {
 	// perSource counts the slots held per source (ServerConn.source);
 	// maxPerSource is ServerOptions.MaxAssociationsPerSource resolved
 	// (always positive).
-	perSource    map[string]int
+	perSource    map[sourceKey]int
 	maxPerSource int
 
 	// abandoned counts the waits for application code that the server
@@ -223,8 +223,8 @@ type ServerConn struct {
 	conn      *serverconn.Conn
 	authToken any
 	frsmTable *frsmTable
-	slot      bool   // holds one of the MaxAssociations slots; owned by Serve
-	source    string // the host of remote, counted per source; "" for none
+	slot      bool      // holds one of the MaxAssociations slots; owned by Serve
+	source    sourceKey // the source sc is counted against
 
 	id      uint64       // ID(): the number of this Serve call
 	authCtx *AuthContext // what the Authenticator saw, without the password
@@ -297,7 +297,7 @@ func NewServer(opts ServerOptions) *Server {
 			RespondingAEQualifier:   opts.RespondingAEQualifier,
 		},
 		conns:        make(map[*ServerConn]struct{}),
-		perSource:    make(map[string]int),
+		perSource:    make(map[sourceKey]int),
 		maxPerSource: perSourceOrDefault(opts.MaxAssociationsPerSource, limitOrDefault(opts.MaxAssociations, defaultMaxAssociations)),
 		listeners:    make(map[TransportListener]struct{}),
 		serving:      make(map[*ServerConn]context.CancelCauseFunc),
@@ -466,7 +466,7 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 	if remote != "" {
 		logger = logger.With("remote_addr", remote)
 	}
-	sc := &ServerConn{busy: make(chan struct{}, 1), remote: remote, source: sourceOf(remote), frsmTable: newFRSMTable(), id: associationIDs.Add(1)}
+	sc := &ServerConn{busy: make(chan struct{}, 1), remote: remote, source: sourceKeyOf(remote), frsmTable: newFRSMTable(), id: associationIDs.Add(1)}
 
 	// A callback on this goroutine that calls runtime.Goexit ends it
 	// without Serve returning: the deferred functions of serve release
@@ -845,15 +845,30 @@ func (s *Server) takeSlot(sc *ServerConn) (limit string, value int) {
 	if s.associations+s.held >= s.maxAssociations {
 		return "MaxAssociations", s.maxAssociations
 	}
-	if sc.source != "" && s.perSource[sc.source] >= s.maxPerSource {
+	if s.perSource[sc.source] >= s.maxPerSource {
 		return "MaxAssociationsPerSource", s.maxPerSource
 	}
 	s.associations++
-	if sc.source != "" {
-		s.perSource[sc.source]++
-	}
+	s.perSource[sc.source]++
 	sc.slot = true
 	return "", 0
+}
+
+// sourceKey keys Server.perSource. Every connection is counted against a
+// source: the source of its remote address (sourceOf), or the unnamed
+// source, which no address shares.
+type sourceKey struct {
+	host    string
+	unnamed bool
+}
+
+// sourceKeyOf returns the source a connection with remote address remote
+// is counted against.
+func sourceKeyOf(remote string) sourceKey {
+	if remote == "" {
+		return sourceKey{unnamed: true}
+	}
+	return sourceKey{host: sourceOf(remote)}
 }
 
 // sourceOf returns the source of a remote address that associations are
@@ -907,10 +922,8 @@ func (s *Server) releaseSlot(sc *ServerConn) {
 		return
 	}
 	s.associations--
-	if sc.source != "" {
-		if s.perSource[sc.source]--; s.perSource[sc.source] <= 0 {
-			delete(s.perSource, sc.source)
-		}
+	if s.perSource[sc.source]--; s.perSource[sc.source] <= 0 {
+		delete(s.perSource, sc.source)
 	}
 	sc.slot = false
 }

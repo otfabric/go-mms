@@ -8,6 +8,7 @@ import (
 	"encoding/asn1"
 	"errors"
 	"log/slog"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -62,6 +63,23 @@ func dialServer(t *testing.T, srv *Server, opts DialOptions) (*Client, <-chan er
 	clientConn, serverConn := loopbackPair()
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(context.Background(), serverConn) }()
+	c, err := NewClient(context.Background(), clientConn, opts)
+	if err != nil {
+		_ = clientConn.Close()
+	}
+	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+	return c, serveErr, err
+}
+
+// dialServerFrom is dialServer over a connection whose server end
+// reports the remote address host:102, so that associations from
+// different hosts count against different sources.
+func dialServerFrom(t *testing.T, srv *Server, opts DialOptions, host string) (*Client, <-chan error, error) {
+	t.Helper()
+	clientConn, serverConn := loopbackPair()
+	serveErr := make(chan error, 1)
+	addr := &net.TCPAddr{IP: net.ParseIP(host), Port: 102}
+	go func() { serveErr <- srv.Serve(context.Background(), sourceTransport{serverConn, addr}) }()
 	c, err := NewClient(context.Background(), clientConn, opts)
 	if err != nil {
 		_ = clientConn.Close()
