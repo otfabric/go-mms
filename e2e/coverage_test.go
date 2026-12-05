@@ -68,6 +68,7 @@ var apiCoverage = map[string][]string{
 	"Client.WriteVariables":                  {"TestClient_ReadVariables_WriteVariables"},
 
 	"Server.Abandoned":                 {"TestServer_Shutdown_InFlight", "TestServer_Shutdown_DrainTimeout"},
+	"Server.AbandonedRunning":          {"TestServer_Shutdown_DrainTimeout"},
 	"Server.DroppedLogRecords":         {"TestServer_DroppedLogRecords"},
 	"Server.DroppedSecurityEvents":     {"TestServer_DroppedSecurityEvents"},
 	"Server.DroppedMetricsEvents":      {"TestServer_DroppedMetricsEvents"},

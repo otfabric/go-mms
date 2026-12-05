@@ -190,7 +190,7 @@ func TestServer_AssociationTimeout_Loopback(t *testing.T) {
 	}
 
 	// Cancelling Serve's context ends a silent association too.
-	srv = NewServer(ServerOptions{AssociationTimeout: -1})
+	srv = NewServer(ServerOptions{AssociationTimeout: time.Hour})
 	_, sconn = loopbackPair()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()

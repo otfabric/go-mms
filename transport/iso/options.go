@@ -209,8 +209,9 @@ func WithDialer(dial func(ctx context.Context, network, addr string) (net.Conn, 
 // tls.Config callbacks included; a peer that does not complete them in
 // time is disconnected, and the connection's handshake place is given
 // back at the deadline even while a callback still runs (see [Listener]).
-// Zero means 10s; a negative value disables the limit, and with it the
-// bound on how long a connection holds its place. Handshakes run
+// Zero or a negative value means 10s; before v1.22.0 a negative value
+// disabled the limit, and with it the bound on how long a connection
+// holds its place. Handshakes run
 // concurrently, so a slow peer never delays other connections. For
 // clients, bound the handshake with the context passed to [DialTCP] or
 // [Dial].

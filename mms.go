@@ -392,8 +392,12 @@ func isoAPTitle(title APTitle, aeq int, def APTitle) (APTitle, int) {
 // (of this client or of another one) does not wait for it: Close returns
 // once the association is released, the callback running then on each
 // delivery goroutine is counted as abandoned, and the observations queued
-// behind it are still delivered after it returns, within the same bounds
-// (counted when discarded past them). Close recognises that it is called
+// behind it are still delivered after it returns, by the delivery
+// goroutine the callback runs on, within the same bounds: a timer then
+// discards what is still queued and abandons a callback still running,
+// both counted. No goroutine of the library waits for that bound (since
+// v1.22.0; before, one did, for up to DrainTimeout after Close
+// returned). Close recognises that it is called
 // from a callback by a frame of the library on its goroutine's stack; when
 // it does not (a callback that waits for another goroutine calling Close,
 // for example), it waits for the callback as above and returns at its
@@ -509,8 +513,8 @@ func (c *Client) holdCloseRecords() bool {
 // (running; Close passes none). self is set when Close is called from
 // application code that a delivery goroutine runs: it then waits for
 // neither delivery goroutine, abandons the operation each runs now, and
-// lets the observation queue drain in the background within the same
-// bounds (drainInBackground). abort discards the optional observations
+// lets the observation queue's own delivery goroutine go on within the
+// same bounds, which a timer enforces (drainBehind). abort discards the optional observations
 // first. own tells whether Close or Abort holds the place of its log
 // record, which carries msg. It returns the transport's Close error.
 func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort, own, self bool, msg string) error {
@@ -573,7 +577,7 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 			q.releaseOwn()
 		}
 		if self {
-			c.drainInBackground(ctx, q)
+			c.drainBehind(ctx, q)
 		} else if !stopped && !waitDone(bound, q.done) {
 			// Its record is queued already: what runs now is accounted
 			// in CloseStats.
@@ -589,28 +593,25 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 	return c.connCloseErr
 }
 
-// drainInBackground lets the observation queue deliver what it holds
-// after Close, called from a callback, returned: until ctx's deadline and
-// at most DialOptions.DrainTimeout from now (at once when ctx is
-// cancelled already), on a goroutine of the library that then discards
-// what is still queued and abandons a callback still running, both
-// counted, as Close does when it waits.
-func (c *Client) drainInBackground(ctx context.Context, q *obsQueue) {
-	deadline := time.Now().Add(c.drainTimeout())
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
+// drainBehind bounds the observation queue after Close, called from a
+// callback, returned without waiting for it. The queue's delivery
+// goroutine, the callback's own, goes on delivering what is queued until
+// ctx's deadline and at most DialOptions.DrainTimeout from now; when ctx
+// has ended already, not at all. At that bound a timer discards what is
+// still queued and abandons a callback still running, both counted, as
+// Close does when it waits. No goroutine of the library waits for the
+// bound: before v1.22.0 one did, for up to DrainTimeout after Close
+// returned.
+func (c *Client) drainBehind(ctx context.Context, q *obsQueue) {
+	d := c.drainTimeout()
+	if dl, ok := ctx.Deadline(); ok {
+		d = min(d, time.Until(dl))
 	}
-	if ctx.Err() != nil {
-		deadline = time.Now()
+	if ctx.Err() != nil || d <= 0 {
+		q.stopAtBound()
+		return
 	}
-	go func() {
-		bound, cancel := context.WithDeadline(context.Background(), deadline)
-		defer cancel()
-		if !waitDone(bound, q.done) {
-			q.halt()
-			q.app.abandon(q.app.mark())
-		}
-	}()
+	q.boundBy(time.AfterFunc(d, q.stopAtBound))
 }
 
 // logShutdown logs the record of Close or Abort through the observation

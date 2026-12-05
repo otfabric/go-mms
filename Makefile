@@ -13,7 +13,7 @@ COVER_PKG_MIN := 90
 # docsync release of docs-check (DOC-008).
 DOCSYNC_VERSION := v0.4.0
 
-.PHONY: help interop-all test test-race test-verbose vet lint fmt fuzz fuzz-short fuzz-ber fuzz-pdu chaos bench tidy check clean coverage coverage-check coverage-pkg-check coverage-html coverage-clean cross e2e interop test-armv7 vuln docs-check
+.PHONY: help interop-all test test-race test-noinline test-verbose vet lint fmt fuzz fuzz-short fuzz-ber fuzz-pdu chaos bench tidy check clean coverage coverage-check coverage-pkg-check coverage-html coverage-clean cross e2e interop test-armv7 vuln docs-check
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "}; /^[a-zA-Z0-9_.-]+:.*## / {printf "%-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -41,6 +41,10 @@ test-verbose: ## Run unit tests with verbose output
 test-race: ## Run tests with race detector
 	@echo "Running tests with race detector"
 	@go test -race -timeout 20m $(PKGS)
+
+test-noinline: ## Run the self-recognition tests of Close without inlining (-gcflags=all=-l), under -race
+	@echo "Running the self-recognition tests without inlining"
+	@go test -race -count=1 -gcflags=all=-l -run 'TestOnCallbackGoroutine|TestRunAppNotInlined|TestClose_From' .
 
 vet: ## Run go vet
 	@echo "Running go vet"
@@ -131,7 +135,7 @@ test-armv7: ## Compile internal/pdu for linux/armv7 (catches 32-bit int overflow
 	GOOS=linux GOARCH=arm GOARM=7 go test -c -o "$$tmp" ./internal/pdu/; \
 	rc=$$?; rm -f "$$tmp"; exit $$rc
 
-check: fmt tidy vet lint vuln test test-race coverage fuzz-short test-armv7 docs-check ## Run all pre-commit checks
+check: fmt tidy vet lint vuln test test-race test-noinline coverage fuzz-short test-armv7 docs-check ## Run all pre-commit checks
 
 clean: coverage-clean ## Clean test cache and coverage artifacts
 	@echo "Cleaning test cache and coverage artifacts"

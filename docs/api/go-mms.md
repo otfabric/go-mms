@@ -1075,7 +1075,7 @@ Pending requests are aborted immediately and their callers receive ErrClosed. Co
 
 Once the association has ended, Close attempts a bounded, graceful drain: it waits for the reader to end and for the observation queue to deliver what it holds (the ConnectionClosed observation included), at most until ctx ends and at most [DialOptions.DrainTimeout](#func-dialoptions-draintimeout) (5s by default) after the association ended. It never waits past either bound: what is then still queued is discarded and counted, and a goroutine of the client still running (an application callback, or the reader in a [Transport](#type-transport)'s Receive that has not returned) is abandoned, accounted until it returns. [Client.CloseStats](#func-client-closestats) reports both. The transport's Close is called on every path, on a goroutine of its own that Close waits for within the same bounds: when they have ended (ctx done before), the transport is closed right after Close returned, and a Transport.Close that does not return is abandoned and accounted. [Client.Done](#func-client-done) is closed when the reader has ended, which may be after Close returned when it stopped waiting for the reader.
 
-A callback that the delivery goroutines are running (a report handler or interceptor, the [DialOptions.RawHook](#func-dialoptions-rawhook), a [Metrics](#type-metrics) method, a log handler) is waited for within the same bounds, and what is queued behind it is then delivered. One still running at the bound is abandoned: its goroutine ends when it returns, what is still queued is discarded, both counted in [Client.CloseStats](#func-client-closestats), and nothing it returns changes the closed association. Close called from such a callback (of this client or of another one) does not wait for it: Close returns once the association is released, the callback running then on each delivery goroutine is counted as abandoned, and the observations queued behind it are still delivered after it returns, within the same bounds (counted when discarded past them). Close recognises that it is called from a callback by a frame of the library on its goroutine's stack; when it does not (a callback that waits for another goroutine calling Close, for example), it waits for the callback as above and returns at its bounds. Before v1.21.0 Close did not wait for a callback that was running when it was called, and discarded what was queued behind it at once. The records that Close logs go through the observation queue: Close never calls the application's slog.Handler on its own goroutine.
+A callback that the delivery goroutines are running (a report handler or interceptor, the [DialOptions.RawHook](#func-dialoptions-rawhook), a [Metrics](#type-metrics) method, a log handler) is waited for within the same bounds, and what is queued behind it is then delivered. One still running at the bound is abandoned: its goroutine ends when it returns, what is still queued is discarded, both counted in [Client.CloseStats](#func-client-closestats), and nothing it returns changes the closed association. Close called from such a callback (of this client or of another one) does not wait for it: Close returns once the association is released, the callback running then on each delivery goroutine is counted as abandoned, and the observations queued behind it are still delivered after it returns, by the delivery goroutine the callback runs on, within the same bounds: a timer then discards what is still queued and abandons a callback still running, both counted. No goroutine of the library waits for that bound (since v1.22.0; before, one did, for up to DrainTimeout after Close returned). Close recognises that it is called from a callback by a frame of the library on its goroutine's stack; when it does not (a callback that waits for another goroutine calling Close, for example), it waits for the callback as above and returns at its bounds. Before v1.21.0 Close did not wait for a callback that was running when it was called, and discarded what was queued behind it at once. The records that Close logs go through the observation queue: Close never calls the application's slog.Handler on its own goroutine.
 
 Close is idempotent: the first call performs the conclude handshake; subsequent calls return nil. When ctx is done during the Conclude or the release, the transport is closed and Close returns ctx's error.
 
@@ -3288,11 +3288,10 @@ type Server struct {
 	// maxPerSource is ServerOptions.MaxAssociationsPerSource resolved
 	// (always positive).
 
-	// abandoned counts the waits that Shutdown ended at its context while
-	// application code still ran: a request handler (its association keeps
-	// its MaxAssociations slot until it returns) or a listener Close
-	// waiting for a handshake callback (it keeps its place in the
-	// listener).
+	// abandoned counts the waits for application code that the server
+	// gave up (Server.Abandoned); abandonedServes is the number of
+	// abandoned Serve calls that have not returned yet (counted once per
+	// Serve, ServerConn.abandonedServe).
 
 	// serveJoinTimeout is ServerOptions.ServeJoinTimeout.
 
@@ -3329,7 +3328,23 @@ NewServer creates a new MMS server with the given options.
 func (s *Server) Abandoned() uint64
 ```
 
-Abandoned returns how many waits for application code the server gave up so far: a request handler that [Server.Shutdown](#func-server-shutdown) stopped waiting for at its context, a listener Close that Shutdown stopped waiting for, and a [Server.Serve](#func-server-serve) goroutine that [Server.ListenAndServe](#func-server-listenandserve) left inside application code after [ServerOptions.ServeJoinTimeout](#func-serveroptions-servejointimeout). Each abandoned handler keeps its association's MaxAssociations slot until it returns.
+Abandoned returns how many waits for application code the server gave up so far. It only grows. It counts:
+
+  - each [Server.Serve](#func-server-serve) that [Server.Shutdown](#func-server-shutdown) stopped waiting for at its bound: one handling a request, or one still inside other application code, such as a [FileProvider](#type-fileprovider)'s Close of the handles its association left open, or a custom [Transport](#type-transport);
+  - each Serve whose [Authenticator](#type-authenticator) had not returned at [ServerOptions.AssociationTimeout](#func-serveroptions-associationtimeout), counted then (since v1.22.0);
+  - a call of the [ServerOptions.Logger](#func-serveroptions-logger), [ServerOptions.SecurityEvents](#func-serveroptions-securityevents) or [ServerOptions.Metrics](#func-serveroptions-metrics) that Shutdown stopped waiting for (since v1.22.0);
+  - a listener Close that Shutdown stopped waiting for;
+  - each Serve goroutine that [Server.ListenAndServe](#func-server-listenandserve) left inside application code after [ServerOptions.ServeJoinTimeout](#func-serveroptions-servejointimeout).
+
+Shutdown and the AssociationTimeout count a Serve once between them; the join of ListenAndServe is a wait of its own and counts its goroutines again. Each abandoned Serve keeps its association's MaxAssociations slot until it returns. Before v1.22.0, a Serve outside a request and the calls on the lanes were not counted.
+
+#### func (Server) AbandonedRunning
+
+```go
+func (s *Server) AbandonedRunning() int
+```
+
+AbandonedRunning returns how many of the Serve calls and lane calls counted in [Server.Abandoned](#func-server-abandoned) are still running now; it goes down as each one returns. Since v1.22.0.
 
 #### func (Server) Broadcast
 
@@ -3462,13 +3477,15 @@ func (s *Server) Shutdown(ctx context.Context) error
 
 Shutdown stops the server gracefully: it closes the listeners of every running [Server.ListenAndServe](#func-server-listenandserve) (which then return ErrServerClosed), ends every connection that is not associated yet (its Serve returns an error matching ErrServerClosed), lets each association finish the request it is handling, and then aborts it (ACSE ABRT and transport close). MMS has no server-initiated orderly release, so idle associations are aborted right away. Shutdown returns when every [Server.Serve](#func-server-serve) has returned.
 
-Shutdown waits for application code within ctx and at most [ServerOptions.DrainTimeout](#func-serveroptions-draintimeout) (default 5s), whichever ends first: no context, also one without a deadline, makes it wait longer. When that bound ends before all in-flight requests finish, the remaining associations are aborted immediately and Shutdown returns the bound's error (ctx.Err(), or [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded) when DrainTimeout ended it) without waiting further for Serve to return. The context of a request still running then is cancelled with cause ErrServerClosed, and the server calls no further Variable, provider or Authorizer for it: a multi-variable Write stops before the next variable. Its goroutine returns when the application code returns, it is counted in [Server.Abandoned](#func-server-abandoned), and the association keeps its MaxAssociations slot until then.
+Shutdown waits for application code within ctx and at most [ServerOptions.DrainTimeout](#func-serveroptions-draintimeout) (default 5s), whichever ends first: no context, also one without a deadline, makes it wait longer. When that bound ends before all in-flight requests finish, the remaining associations are aborted immediately and Shutdown returns the bound's error (ctx.Err(), or [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded) when DrainTimeout ended it) without waiting further for Serve to return. The context of a request still running then is cancelled with cause ErrServerClosed, and the server calls no further Variable, provider or Authorizer for it: a multi-variable Write stops before the next variable. Its goroutine returns when the application code returns, it is counted in [Server.Abandoned](#func-server-abandoned) and [Server.AbandonedRunning](#func-server-abandonedrunning), and the association keeps its MaxAssociations slot until then. So is a Serve that is still inside other application code at the bound, such as a [FileProvider](#type-fileprovider)'s Close of the handles its association left open (since v1.22.0).
+
+Last, Shutdown hands what is queued for the [ServerOptions.Logger](#func-serveroptions-logger), [ServerOptions.SecurityEvents](#func-serveroptions-securityevents) and [ServerOptions.Metrics](#func-serveroptions-metrics) to the application, within the same bound. What is still queued then is discarded, counted in [Server.DroppedLogRecords](#func-server-droppedlogrecords), [Server.DroppedSecurityEvents](#func-server-droppedsecurityevents) and [Server.DroppedMetricsEvents](#func-server-droppedmetricsevents), and a call still running is counted in Abandoned and AbandonedRunning until it returns. Nothing queued is handed over after Shutdown returned; records and events after Shutdown are dropped, counted (since v1.22.0).
 
 The listeners are closed without waiting past that bound: a listener whose Close waits for a handshake callback (a connection authorizer or a TLS callback of transport/iso) is left to finish it.
 
 A handler, Variable, provider or Authorizer may call Shutdown with the context it was given, or one derived from it. Shutdown then does not wait for the request it is called from, nor for that association's Serve to return: it waits for the other associations as above, then aborts the caller's association, whose request gets no response, and returns. Called from a handler with another context (such as context.Background()), Shutdown cannot tell that it waits for its own caller: it waits for that request until the bound ends, then aborts the association as above.
 
-Shutdown does not call the application's slog.Handler: its records are handed to the handler on another goroutine. After Shutdown, [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) return ErrServerClosed. Shutdown is safe to call more than once.
+Shutdown does not call the application's slog.Handler, Metrics or SecurityEvents: they run on goroutines of the server. After Shutdown, [Server.Serve](#func-server-serve) and [Server.ListenAndServe](#func-server-listenandserve) return ErrServerClosed. Shutdown is safe to call more than once.
 
 ### type ServerConn
 
@@ -3483,6 +3500,9 @@ type ServerConn struct {
 	// ID(): the number of this Serve call
 	// what the Authenticator saw, without the password
 	// Abort was called
+	// abandonedServe is set when the server stopped waiting for this
+	// Serve while it ran (abandonServe); set and read under connsMu.
+
 	// endService cancels the context of the association's handlers, with
 	// its cause; set before the association is registered.
 
@@ -3625,7 +3645,8 @@ type ServerOptions struct {
 	// association, no MaxAssociations slot, no accepting and no
 	// Shutdown. Enabled, WithAttrs and WithGroup of the handler are also
 	// called there. Before v1.20.0 the records of an association were
-	// written on that association's goroutine.
+	// written on that association's goroutine. [Server.Shutdown] ends
+	// this queue within its bound (since v1.22.0).
 	Logger *slog.Logger
 
 	// Authenticate is called during association establishment to
@@ -3653,6 +3674,7 @@ type ServerOptions struct {
 	// in it is logged and changes nothing the server does; the event is
 	// a copy. Since v1.13.0; before v1.20.0 it was called on the
 	// association's goroutine, and a Goexit in it ended the association.
+	// [Server.Shutdown] ends this queue within its bound (since v1.22.0).
 	SecurityEvents func(SecurityEvent)
 
 	// FileProvider, if set, enables MMS file services (FileOpen,
@@ -3666,7 +3688,8 @@ type ServerOptions struct {
 	JournalProvider JournalProvider
 
 	// Metrics, when non-nil, receives request and connection events (see
-	// [Metrics]). Nil means no metrics.
+	// [Metrics]). Nil means no metrics. [Server.Shutdown] ends the queue of
+	// the server's events within its bound (since v1.22.0).
 	Metrics Metrics
 
 	// LegacyServiceUnknown, when true, reports InitializeJournal and
@@ -3685,8 +3708,9 @@ type ServerOptions struct {
 	// AssociationTimeout bounds the time [Server.Serve] waits for a new
 	// connection to complete the association (AARQ received,
 	// Authenticate run, AARE sent). A peer that connects and stays silent
-	// is disconnected after it. Zero means 30s; a negative value disables
-	// the limit.
+	// is disconnected after it, and an Authenticator that has not
+	// returned then is counted in [Server.Abandoned]. Zero or a negative
+	// value means 30s. Before v1.22.0 a negative value disabled the limit.
 	AssociationTimeout time.Duration
 
 	// ReleaseTimeout bounds how long Serve waits, after answering a
@@ -3704,8 +3728,9 @@ type ServerOptions struct {
 	// of ctx, the unsolicited sends ([ServerConn.SendInformationReport],
 	// [ServerConn.SendUnsolicitedStatus], [Server.Broadcast]). A peer that
 	// stops reading cannot hold the association's writer longer: a write
-	// it cuts closes the transport and ends the association. Zero means
-	// 10s; a negative value disables the limit.
+	// it cuts closes the transport and ends the association. Zero or a
+	// negative value means 10s. Before v1.22.0 a negative value disabled
+	// the limit.
 	WriteTimeout time.Duration
 
 	// RespondingAPTitle and RespondingAEQualifier, when the AP-title is

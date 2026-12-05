@@ -354,11 +354,19 @@ counted in `Server.DroppedLogRecords()`. `ServerOptions.SecurityEvents` is calle
 a second such goroutine (`Server.DroppedSecurityEvents()`), each in order, after
 the event (since v1.20.0), and the server's `Metrics` on a third
 (`Server.DroppedMetricsEvents()`) in the same way (since v1.21.0).
+`Server.Shutdown` ends the three queues within its bound (since v1.22.0): it hands
+over what they hold until then, discards what is still queued, counted in these
+counters, and counts a call still running in `Server.Abandoned()` and
+`Server.AbandonedRunning()` until it returns. Records and events after
+`Shutdown` are dropped, counted.
 
 An `iso.Listener` hands its records (`iso.WithLogger`) and its security events
 (`iso.WithSecurityEvents`) to the application on a goroutine of its own, in order,
 after the connection was closed and its handshake place given back; 256 wait, and
-`ListenerStats.DroppedEvents` counts those dropped (since v1.20.0).
+`ListenerStats.DroppedEvents` counts those dropped (since v1.20.0). `Close` hands
+over what is queued within the handshake timeout, then discards the rest, counted
+in `DroppedEvents`, and counts a call still running in
+`ListenerStats.AbandonedEvents` and `AbandonedEventsRunning` (since v1.22.0).
 
 #### Client — Debug Level
 
@@ -447,6 +455,8 @@ after the connection was closed and its handshake place given back; 256 wait, an
 | `mms: temporary accept error, retrying` | `error`, `delay`, `suppressed` | Transient accept error in ListenAndServe, retried after `delay` (5 ms doubling to 1 s); at most one line per second, `suppressed` counts the errors not logged since the last line |
 | `mms: ListenAndServe stopped waiting for connections inside application code` | `connections`, `timeout` | `ServerOptions.ServeJoinTimeout` passed with `Serve` goroutines still inside a callback; they are counted as abandoned |
 | `mms: shutdown stopped waiting for a listener to close` | `error` | `Server.Shutdown`'s context ended while a listener's `Close` still waited (for example for a handshake callback of `transport/iso`) |
+| `mms: shutdown stopped waiting for connections` | `connections`, `error` | `Server.Shutdown`'s bound ended with `Serve` calls still running; they are counted as abandoned (since v1.22.0) |
+| `mms: authenticator did not return within the association timeout` | `association_timeout` | The `Authenticator` still ran at `ServerOptions.AssociationTimeout`; its `Serve` is counted as abandoned and a late accept refused (since v1.22.0) |
 
 #### Server — Error Level
 

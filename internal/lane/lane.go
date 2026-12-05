@@ -8,7 +8,9 @@
 // while functions are queued and ends when the lane is empty. A full lane
 // drops the function, counted; a function that panics is dropped,
 // counted; one that calls runtime.Goexit ends the goroutine, which is
-// restarted, counted.
+// restarted, counted. Stop ends a lane: it waits for what is queued
+// within its context, then discards what is still queued, counted, and
+// abandons a function still running, counted until it returns.
 package lane
 
 import (
@@ -26,16 +28,25 @@ const Length = 256
 type Lane struct {
 	mu      sync.Mutex
 	items   []func()
-	running bool
-	dropped atomic.Uint64
+	running bool // the lane's goroutine runs
+	inCall  bool // it runs a function now
+	stopped bool // Stop was called: nothing is queued any more
+	// abandonedCall is set while the function running now is one that
+	// Stop stopped waiting for.
+	abandonedCall bool
+	idle          chan struct{} // closed when the goroutine ends; nil when nobody waits
+
+	dropped   atomic.Uint64
+	abandoned atomic.Uint64
+	held      atomic.Int64
 }
 
 // Put queues f and reports whether it did. It never calls application
-// code and never blocks: when Length functions are queued, f is dropped
-// and counted.
+// code and never blocks: when Length functions are queued, or after
+// Stop, f is dropped and counted.
 func (l *Lane) Put(f func()) bool {
 	l.mu.Lock()
-	if len(l.items) >= Length {
+	if l.stopped || len(l.items) >= Length {
 		l.mu.Unlock()
 		l.dropped.Add(1)
 		return false
@@ -62,8 +73,55 @@ func (l *Lane) Flush() <-chan struct{} {
 }
 
 // Dropped returns the number of functions dropped: queued on a full
-// lane, panicked, or ended by runtime.Goexit.
+// lane or after Stop, still queued when Stop stopped waiting, panicked,
+// or ended by runtime.Goexit.
 func (l *Lane) Dropped() uint64 { return l.dropped.Load() }
+
+// Abandoned returns the number of functions that Stop stopped waiting for
+// while they ran. It only grows.
+func (l *Lane) Abandoned() uint64 { return l.abandoned.Load() }
+
+// Running returns the number of abandoned functions that still run now
+// (zero or one); it goes down when the function returns.
+func (l *Lane) Running() int { return int(l.held.Load()) }
+
+// Stop ends the lane: a function queued later is dropped, counted. Stop
+// waits, within ctx, until the functions queued have run. When ctx ends
+// first, it discards those still queued, counted in Dropped, abandons the
+// function running now, counted in Abandoned and Running until it
+// returns, and reports both. It never calls application code and never
+// waits past ctx. Stop may be called more than once.
+func (l *Lane) Stop(ctx context.Context) (discarded int, abandoned bool) {
+	l.mu.Lock()
+	l.stopped = true
+	if !l.running {
+		l.mu.Unlock()
+		return 0, false
+	}
+	if l.idle == nil {
+		l.idle = make(chan struct{})
+	}
+	idle := l.idle
+	l.mu.Unlock()
+	select {
+	case <-idle:
+		return 0, false
+	case <-ctx.Done():
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	discarded = len(l.items)
+	clear(l.items)
+	l.items = nil
+	l.dropped.Add(uint64(discarded))
+	if l.inCall && !l.abandonedCall {
+		l.abandonedCall = true
+		l.abandoned.Add(1)
+		l.held.Add(1)
+		abandoned = true
+	}
+	return discarded, abandoned
+}
 
 func (l *Lane) drain() {
 	returned := false
@@ -73,12 +131,20 @@ func (l *Lane) drain() {
 		}
 		// The function called runtime.Goexit: it is lost, counted.
 		l.dropped.Add(1)
+		l.mu.Lock()
+		l.endCallLocked()
+		l.mu.Unlock()
 		go l.drain()
 	}()
 	for {
 		l.mu.Lock()
+		l.endCallLocked()
 		if len(l.items) == 0 {
 			l.running = false
+			if l.idle != nil {
+				close(l.idle)
+				l.idle = nil
+			}
 			l.mu.Unlock()
 			returned = true
 			return
@@ -86,8 +152,18 @@ func (l *Lane) drain() {
 		f := l.items[0]
 		l.items[0] = nil
 		l.items = l.items[1:]
+		l.inCall = true
 		l.mu.Unlock()
 		l.run(f)
+	}
+}
+
+// endCallLocked records that the function running, if any, has returned.
+func (l *Lane) endCallLocked() {
+	l.inCall = false
+	if l.abandonedCall {
+		l.abandonedCall = false
+		l.held.Add(-1)
 	}
 }
 

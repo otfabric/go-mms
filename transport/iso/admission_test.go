@@ -79,7 +79,7 @@ func (a *holdingAuthorizer) authorize(context.Context, ConnectionRequest) error 
 func TestListener_IPv6PeersShareTheir64(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pl := newPipeListener(maxPendingPerPeer + 4)
-		l := NewListener(pl, WithHandshakeTimeout(-1))
+		l := NewListener(pl, WithHandshakeTimeout(time.Hour))
 		defer func() { _ = l.Close() }()
 		startAcceptLoop(l)
 		var same []net.Conn
@@ -286,7 +286,7 @@ func TestListener_CloseDoesNotWaitForABlockedAuthorizer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := newHoldingAuthorizer()
 		pl := newPipeListener(1)
-		l := NewListener(pl, WithHandshakeTimeout(-1), WithConnectionAuthorizer(a.authorize))
+		l := NewListener(pl, WithHandshakeTimeout(time.Hour), WithConnectionAuthorizer(a.authorize))
 		startAcceptLoop(l)
 		result := opening(t, pl, peerAt("2001:db8::1"))
 		synctest.Wait()
@@ -426,7 +426,7 @@ func TestListener_BlockedSecurityEventsHoldsNoPlace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		pl := newPipeListener(maxPendingHandshakes + 1)
-		l := NewListener(pl, WithHandshakeTimeout(-1),
+		l := NewListener(pl, WithHandshakeTimeout(time.Hour),
 			WithConnectionAuthorizer(func(context.Context, ConnectionRequest) error { return errors.New("refused") }),
 			WithSecurityEvents(func(SecurityEvent) { <-release }))
 		startAcceptLoop(l)
@@ -456,7 +456,7 @@ func TestListener_BlockedLogHandlerHoldsNoPlace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := &blockingHandler{release: make(chan struct{})}
 		pl := newPipeListener(maxPendingHandshakes + 1)
-		l := NewListener(pl, WithHandshakeTimeout(-1), WithLogger(slog.New(h)))
+		l := NewListener(pl, WithHandshakeTimeout(time.Hour), WithLogger(slog.New(h)))
 		startAcceptLoop(l)
 		for range maxPendingHandshakes {
 			garbagePeer(t, pl)
@@ -470,13 +470,13 @@ func TestListener_BlockedLogHandlerHoldsNoPlace(t *testing.T) {
 		if err := <-served; err != nil {
 			t.Errorf("new connection: %v; want it served", err)
 		}
-		if err := l.Close(); err != nil {
-			t.Fatal(err)
-		}
 		close(h.release)
 		synctest.Wait()
 		if d := l.Stats().DroppedEvents; d != 0 {
 			t.Errorf("DroppedEvents = %d, want 0", d)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

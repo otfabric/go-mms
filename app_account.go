@@ -21,8 +21,8 @@ import (
 // abandons the one still running past them. Close called from an
 // operation (onCallbackGoroutine) does not wait for the delivery
 // goroutines at all: the operation running then is abandoned, and the
-// queue is drained in the background within the same bounds. An
-// abandoned operation stays
+// queue's own delivery goroutine drains it behind the operation within
+// the same bounds, which a timer enforces. An abandoned operation stays
 // accounted (the abandoned bit) until it returns; the library has already
 // invalidated what it could change (the association is closed). No
 // goroutine identity is involved: onCallbackGoroutine looks for the

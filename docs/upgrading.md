@@ -7,6 +7,46 @@ The library stays on v1. Changes that contain what one peer or one callback can 
 are in minor releases, and have no option to restore the behaviour before unless the
 section names one.
 
+## To v1.23.0
+
+`Server.Shutdown` and `iso.Listener.Close` end the queues of the application's
+log handler, security events and metrics within their bound and count what they
+stop waiting for; `Shutdown` counts every `Serve` it stops waiting for; no
+timeout option of the server or the listener can be set to wait for a peer
+without a bound. No option restores the behaviour before.
+
+| Change | Who notices | What to do |
+|---|---|---|
+| `Server.Shutdown` hands what is queued for `Logger`, `SecurityEvents` and `Metrics` to the application before it returns, within its bound (`ctx`, `DrainTimeout`). Past the bound it discards the rest, counted in `DroppedLogRecords`, `DroppedSecurityEvents` and `DroppedMetricsEvents`, and counts a call still running in `Abandoned` and the new `AbandonedRunning`. Nothing queued runs after `Shutdown` returned; records and events after it are dropped, counted | Servers whose log handler, security-events function or metrics are slow or block: `Shutdown` may now take up to `DrainTimeout` for them. Programs that expected records or events from abandoned associations after `Shutdown` | Make those callbacks fast, or give `Shutdown` the deadline you accept. Read `Abandoned` and `AbandonedRunning` after it (example below) |
+| `Server.Shutdown` counts each `Serve` it stops waiting for in `Abandoned`, once, whether it is handling a request or is inside other application code (a `FileProvider`'s `Close` of the handles its association left open, a custom `Transport`), and logs `mms: shutdown stopped waiting for connections`. An `Authenticator` still running at `AssociationTimeout` is counted then | Monitoring that alerts on `Abandoned` | Expect it to count these too; `AbandonedRunning` says how many still run |
+| `iso.Listener.Close` hands the queued log records and security events to the application within the handshake timeout, then discards the rest (`ListenerStats.DroppedEvents`) and counts a call still running (`ListenerStats.AbandonedEvents`, `AbandonedEventsRunning`). Records and events after `Close`, such as the refusal by a connection authorizer that returns after `Close`, are dropped, counted | Programs with a slow or blocked listener log handler: `Close` may take up to the handshake timeout. Code that expected events after `Close` | Make the handler fast; read `ListenerStats` after `Close` |
+| A negative `ServerOptions.AssociationTimeout`, `ServerOptions.WriteTimeout` or `iso.WithHandshakeTimeout` means the default (30 s, 10 s, 10 s); before, it disabled the bound | Programs that set a negative value to wait without a bound | Set the longest wait you accept (example below) |
+| `Close` called from a callback leaves no goroutine of the library waiting for its drain bound: the callback's own delivery goroutine drains the queue behind it, and a timer ends it at the bound | Nobody, unless a test counted goroutines | Nothing |
+
+Reading what `Shutdown` stopped waiting for:
+
+```go
+err := srv.Shutdown(ctx)
+if n := srv.AbandonedRunning(); n > 0 {
+	// Callbacks of the application that still run; each Serve among them
+	// keeps its association's MaxAssociations slot until it returns.
+	log.Printf("shutdown: %d callbacks still running (%d abandoned in all): %v", n, srv.Abandoned(), err)
+}
+log.Printf("shutdown: dropped %d log records, %d security events, %d metrics events",
+	srv.DroppedLogRecords(), srv.DroppedSecurityEvents(), srv.DroppedMetricsEvents())
+```
+
+Replacing a negative timeout with the longest wait you accept:
+
+```go
+// Before: AssociationTimeout: -1 and WriteTimeout: -1 waited without a bound.
+srv := mms.NewServer(mms.ServerOptions{
+	AssociationTimeout: 2 * time.Minute,
+	WriteTimeout:       time.Minute,
+})
+ln, err := iso.Listen(":102", iso.WithHandshakeTimeout(time.Minute)) // was -1
+```
+
 ## To v1.22.0
 
 `ServerOptions.MaxAssociationsPerSource` is 8 by default, and an IPv6 source is
@@ -50,6 +90,37 @@ before.
 | `Client.Close` waits within its context and `DialOptions.DrainTimeout` for an observation or report callback that is running when it is called, and delivers what is queued behind it; only past that bound is the rest discarded and the callback abandoned (`Client.CloseStats`). Before, Close discarded the queue at once behind any callback that was still running after the release. Called from a callback, Close recognises it and does not wait for it: it returns at once, the callback is counted as abandoned, and the queue drains behind it within the same bound | Programs whose observation or report callbacks are slow and that call `Close` from another goroutine: `Close` may now take up to `DrainTimeout` | Give `Close` a context with the deadline you accept, or call `Abort`, which does not wait for a running callback |
 | New `ServerOptions.MaxAssociationsPerSource` and `ServerOptions.IdleTimeout`, both off by default | Nobody unless set | Set them where one source must not take every `MaxAssociations` slot, or idle associations must end (see LIMITS.md) |
 
+Bounding `Close` while callbacks may be slow, or not waiting for them at all:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+defer cancel()
+if err := c.Close(ctx); err != nil { // waits for a running callback at most 1 s
+	log.Printf("close: %v", err)
+}
+if st := c.CloseStats(); st.Abandoned > 0 {
+	log.Printf("close: %d callbacks abandoned, %d still running", st.Abandoned, st.Running)
+}
+// Or, where no callback is worth waiting for:
+_ = c.Abort(ctx)
+```
+
+Waiting for a server metrics event instead of reading it right after the request:
+
+```go
+type countingMetrics struct {
+	mms.NopMetrics
+	requests chan mms.RequestEvent
+}
+
+func (m countingMetrics) ObserveRequest(ev mms.RequestEvent) { m.requests <- ev }
+
+m := countingMetrics{requests: make(chan mms.RequestEvent, 16)}
+srv := mms.NewServer(mms.ServerOptions{Metrics: m})
+// ... a client sends Identify ...
+ev := <-m.requests // the event arrives after the response, on the server's own goroutine
+```
+
 ## To v1.20.0
 
 No application log handler or security-events function runs while a handshake
@@ -64,6 +135,51 @@ behaviour before.
 | An association gives its `MaxAssociations` slot back before the application is told that it ended or was refused (records, `SecurityEvents`, `Metrics`, the `FileProvider`'s `Close` of its handles) | Nobody, unless a program counted on the slot being held until those returned | Nothing |
 | A handshake goroutine of an `iso.Listener` that lingers past its deadline keeps no handshake place; `ListenerStats.Lingering` is no longer capped at 64 (each peer has at most 8) | Programs that read `Lingering` as bounded by 64 | Read it as a gauge; limit connections per source network at the edge |
 | Each client `Transport.Send` runs on a goroutine of its own and is bounded by `DialOptions.SendTimeout` (5 s by default) as well as the request's deadline: a write without a request deadline now has one. A Send that has not returned by then is abandoned (`Client.CloseStats`), the association ends, and the request fails with `ErrOutcomeUnknown` (also `ErrClosed`, `context.DeadlineExceeded`) | Applications writing PDUs that take more than 5 s on a slow link | Raise `SendTimeout`. Treat `ErrOutcomeUnknown` as "the request may have been carried out" |
+
+Allowing slow writes, and treating an unknown outcome as possibly carried out:
+
+```go
+c, err := iso.Dial(ctx, addr, iso.WithClientDialOptions(mms.DialOptions{SendTimeout: 30 * time.Second}))
+if err != nil {
+	return err
+}
+if _, err := c.Write(ctx, req); errors.Is(err, mms.ErrOutcomeUnknown) {
+	// The write may have reached the server: read the value back on a new
+	// association before writing again.
+}
+```
+
+Waiting for a server's log record in a test instead of reading the log right away:
+
+```go
+type waitHandler struct {
+	slog.Handler
+	seen chan string
+}
+
+func (h waitHandler) Handle(ctx context.Context, r slog.Record) error {
+	h.seen <- r.Message
+	return h.Handler.Handle(ctx, r)
+}
+
+// The server adds attributes (WithAttrs): keep the wrapper around them.
+func (h waitHandler) WithAttrs(as []slog.Attr) slog.Handler {
+	return waitHandler{Handler: h.Handler.WithAttrs(as), seen: h.seen}
+}
+
+func (h waitHandler) WithGroup(name string) slog.Handler {
+	return waitHandler{Handler: h.Handler.WithGroup(name), seen: h.seen}
+}
+
+h := waitHandler{Handler: slog.NewTextHandler(io.Discard, nil), seen: make(chan string, 64)}
+srv := mms.NewServer(mms.ServerOptions{Logger: slog.New(h)})
+// ...
+for msg := range h.seen {
+	if msg == "mms: association ended" {
+		break
+	}
+}
+```
 
 ## To v1.19.0
 

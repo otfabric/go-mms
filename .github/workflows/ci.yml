@@ -43,3 +43,5 @@ jobs:
         run: make coverage-pkg-check
       - name: Short chaos run (race)
         run: make chaos CHAOS_DURATION=5s
+      - name: Self-recognition tests without inlining (race)
+        run: make test-noinline

@@ -138,17 +138,18 @@ func TestSendUnconfirmed_BehindStalledWriterLeavesNoGoroutines(t *testing.T) {
 }
 
 // A write without a deadline on its context is bounded by the write
-// timeout; the default applies when WriteTimeout is zero and a negative
-// value disables it.
-func TestWriteTimeoutDefaultAndDisabled(t *testing.T) {
+// timeout; the default applies when WriteTimeout is zero or negative.
+// Before v1.22.0 a negative value disabled the bound: no option keeps a
+// server write waiting for its peer without one.
+func TestWriteTimeoutDefaultAndNegative(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		timeout time.Duration
-		want    time.Duration // 0: no deadline
+		want    time.Duration
 	}{
 		{"default", 0, DefaultWriteTimeout},
 		{"set", time.Minute, time.Minute},
-		{"disabled", -1, 0},
+		{"negative", -1, DefaultWriteTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newStallingPeer()
@@ -163,11 +164,8 @@ func TestWriteTimeoutDefaultAndDisabled(t *testing.T) {
 			if err := <-errc; err == nil {
 				t.Fatal("SendAbort on a closed transport succeeded")
 			}
-			if tc.want == 0 {
-				if !dl.IsZero() {
-					t.Fatalf("write deadline %v, want none", dl)
-				}
-				return
+			if dl.IsZero() {
+				t.Fatalf("write without a deadline, want one in %v", tc.want)
 			}
 			if got := dl.Sub(start); got < tc.want-time.Second || got > tc.want+time.Second {
 				t.Fatalf("write deadline in %v, want about %v", got, tc.want)
