@@ -455,3 +455,32 @@ func TestClose_ExpiredContextClosesTransport(t *testing.T) {
 		})
 	}
 }
+
+// The bound of drainBehind does nothing to a queue that ended before it:
+// the queue's end stops the timer, and a timer that fired as the queue
+// ended finds it ended and neither halts it nor counts anything.
+func TestObsQueue_BoundAfterTheEndDoesNothing(t *testing.T) {
+	q := newObsQueue(4)
+	timer := time.AfterFunc(time.Hour, q.stopAtBound)
+	q.boundBy(timer)
+	q.finish(nil)
+	q.deliver()
+	select {
+	case <-q.done:
+	default:
+		t.Fatal("the queue did not end")
+	}
+	if timer.Stop() {
+		t.Error("the queue ended without stopping its bound timer")
+	}
+	q.stopAtBound() // as a timer that fired while the queue ended
+	if q.stop.Load() {
+		t.Error("the bound halted a queue that had ended")
+	}
+	if n := q.discarded.Load(); n != 0 {
+		t.Errorf("discarded = %d after the bound of an ended queue, want 0", n)
+	}
+	if n := q.app.abandoned.Load(); n != 0 {
+		t.Errorf("abandoned = %d after the bound of an ended queue, want 0", n)
+	}
+}
