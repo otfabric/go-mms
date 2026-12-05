@@ -377,9 +377,12 @@ func isoAPTitle(title APTitle, aeq int, def APTitle) (APTitle, int) {
 // goroutine of the client still running (an application callback, or the
 // reader in a [Transport]'s Receive that has not returned) is abandoned,
 // accounted until it returns. [Client.CloseStats] reports both. The
-// transport is closed on every path, and [Client.Done] is closed when the
-// reader has ended, which may be after Close returned when it stopped
-// waiting for the reader.
+// transport's Close is called on every path, on a goroutine of its own
+// that Close waits for within the same bounds: when they have ended (ctx
+// done before), the transport is closed right after Close returned, and a
+// Transport.Close that does not return is abandoned and accounted.
+// [Client.Done] is closed when the reader has ended, which may be after
+// Close returned when it stopped waiting for the reader.
 //
 // Close does not wait for application code that the delivery goroutines
 // were already running when Close was called (a report handler or

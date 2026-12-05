@@ -674,7 +674,7 @@ func TestClient_InformationReport(t *testing.T) {
 	intercepted := 0
 	got := make(chan struct{}, 8)
 	// The interceptor sees each report first and passes it on.
-	c.SetInformationReportInterceptor(func(*mms.InformationReportIndication) bool {
+	c.SetInformationReportInterceptor(func(*mms.InformationReportIndication) bool { //nolint:staticcheck // the deprecated API keeps working
 		mu.Lock()
 		intercepted++
 		mu.Unlock()
@@ -734,6 +734,74 @@ func TestClient_InformationReport(t *testing.T) {
 				t.Errorf("report %d: variable %d = %s, want %s", i, k, got, ref)
 			}
 		}
+	}
+}
+
+// A watch opened on the fixture's report variables receives, as data,
+// the reports the peer sends with a list of variables; a report sent with
+// a named variable list is not matched and goes to the handler.
+func TestClient_WatchReports(t *testing.T) {
+	ctx, c := session(t)
+	fix := mustLoadFixture(t)
+	var names []mms.ObjectName
+	seen := map[string]bool{}
+	wantWatched, wantHandled := 0, 0
+	for _, r := range fix.InformationReports {
+		if r.VMDList != "" {
+			wantHandled++
+		} else if !stack(t).quirks.namedListReportsOnly {
+			wantWatched++
+		} else {
+			continue
+		}
+		for _, ref := range r.Variables {
+			if seen[ref] {
+				continue
+			}
+			seen[ref] = true
+			dom, item, ok := strings.Cut(ref, "/")
+			if !ok {
+				t.Fatalf("fixture variable %q is not domain/item", ref)
+			}
+			names = append(names, mms.ObjectName{Scope: mms.ObjectScopeDomain, Domain: mms.DomainID(dom), ItemID: mms.ItemID(item)})
+		}
+	}
+	if len(names) == 0 {
+		t.Skip("the fixture has no InformationReports")
+	}
+	w, err := c.WatchReports(mms.ReportWatchOptions{Variables: names, Length: len(fix.InformationReports) + 1})
+	if err != nil {
+		t.Fatalf("WatchReports: %v", err)
+	}
+	defer w.Close()
+	handled := make(chan *mms.InformationReportIndication, len(fix.InformationReports)+1)
+	c.OnInformationReport(func(r *mms.InformationReportIndication) { handled <- r })
+
+	if _, err := c.Write(ctx, mms.WriteRequest{DomainID: "interop", ItemID: "report-trigger", Value: mms.NewInteger(1)}); err != nil {
+		t.Fatalf("Write(report-trigger): %v", err)
+	}
+	for i := range wantWatched {
+		select {
+		case r := <-w.Reports():
+			if r.ListName != nil {
+				t.Errorf("watched report %d has list name %+v", i, r.ListName)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("watch received %d of %d reports", i, wantWatched)
+		}
+	}
+	for i := range wantHandled {
+		select {
+		case r := <-handled:
+			if r.ListName == nil {
+				t.Errorf("handled report %d has no list name: a list-of-variables report was not watched", i)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("handler received %d of %d named-list reports", i, wantHandled)
+		}
+	}
+	if n := w.Dropped(); n != 0 {
+		t.Errorf("watch dropped %d reports", n)
 	}
 }
 

@@ -408,3 +408,50 @@ func TestClose_HandlerStartedLateAbandonedAtBound(t *testing.T) {
 		}
 	})
 }
+
+// With its context already ended, Close and Abort still start the
+// transport's Close, which they then do not wait for: the transport is
+// closed, the association ends and the Transport.Close is accounted only
+// until it returns. Pins the race of v1.19.0's first CI run, where
+// TestCloseBoundedByContextWhileWriteStalled looked for the closed
+// transport before the Close goroutine had run.
+func TestClose_ExpiredContextClosesTransport(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		name := "Close"
+		if abort {
+			name = "Abort"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := identifyServer(t)
+				clientConn, serverConn := loopbackPair()
+				served := make(chan error, 1)
+				go func() { served <- srv.Serve(context.Background(), serverConn) }()
+				tr := &heldCloseTransport{Transport: clientConn, entered: make(chan struct{}), release: make(chan struct{})}
+				close(tr.release) // Close returns at once
+				c, err := NewClient(context.Background(), tr, DialOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				if abort {
+					_ = c.Abort(ctx)
+				} else {
+					_ = c.Close(ctx)
+				}
+				synctest.Wait()
+				select {
+				case <-tr.entered:
+				default:
+					t.Fatal("the transport's Close was not called")
+				}
+				<-c.Done()
+				if st := c.CloseStats(); st.Running != 0 {
+					t.Errorf("CloseStats = %+v, want nothing running once the transport's Close returned", st)
+				}
+				_ = waitServe(t, served)
+			})
+		})
+	}
+}
