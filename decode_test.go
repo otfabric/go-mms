@@ -33,6 +33,20 @@ func (c *capture) hook(dir string, raw []byte) {
 	c.units = append(c.units, capturedUnit{dir, append([]byte(nil), raw...)})
 }
 
+// settleObservations waits until the RawHook observations queued so far
+// are delivered, so that Close starts with no observation callback
+// running: Close does not wait for one that is (it may be the caller),
+// and discards what is queued behind it. A test that reads every RawHook
+// observation after Close calls this first.
+func settleObservations(t *testing.T, c *Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.FlushObservations(ctx); err != nil {
+		t.Fatalf("FlushObservations: %v", err)
+	}
+}
+
 func (c *capture) all() []capturedUnit {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -91,6 +105,7 @@ func TestDecodeTSDU_Association(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no information report")
 	}
+	settleObservations(t, c)
 	mustNot(c.Close(ctx))
 
 	seen := map[string]*CapturedPDU{}
