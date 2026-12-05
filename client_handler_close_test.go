@@ -28,12 +28,10 @@ func sendReport(t *testing.T, srv *Server) {
 
 // C4, L10: a report handler may end the association. Since v1.18.0 the
 // handler runs on the report delivery goroutine, so the reader reads the
-// Conclude-Response and Close from the handler succeeds. Abort returns at
-// once; Close, which waits for a running callback within its bounds and
-// cannot tell that it is its caller, returns at its context with the
-// handler counted as abandoned (from v1.21.0; before, at once). At
-// v1.17.0, with the default options, the handler ran on the reader and
-// Close ended only at its context with an error.
+// Conclude-Response and Close from the handler succeeds at once, as Abort
+// does; Close recognises that it is called from the handler and does not
+// wait for it. At v1.17.0, with the default options, the handler ran on
+// the reader and Close ended only at its context.
 func TestReportHandlerEndsAssociation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -42,7 +40,7 @@ func TestReportHandlerEndsAssociation(t *testing.T) {
 		took    time.Duration
 	}{
 		{"Abort", (*Client).Abort, nil, 0},
-		{"Close", (*Client).Close, nil, time.Second},
+		{"Close", (*Client).Close, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

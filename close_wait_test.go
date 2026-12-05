@@ -4,6 +4,9 @@ package mms
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -94,41 +97,168 @@ func TestClose_BlockedCallbackAbandonedAtTheBound(t *testing.T) {
 	})
 }
 
-// Close called from an observation callback cannot wait for that
-// callback: it returns at its bound, with the callback counted as
-// abandoned, and does not deadlock. Abort called there returns at once.
-func TestClose_FromTheCallbackReturnsAtTheBound(t *testing.T) {
+// Close called from an observation callback recognises it and does not
+// wait for it: Close returns once the association is released, the
+// calling callback is counted as abandoned, and the observations queued
+// behind it (the release's and the ConnectionClosed observation) are
+// still delivered after it returns. Abort returns at once as before, and
+// discards what is queued behind the callback.
+func TestClose_FromTheCallbackDoesNotWaitForItself(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		stop func(*Client) error
-		want time.Duration
 	}{
-		{"Close", func(c *Client) error { return c.Close(context.Background()) }, 300 * time.Millisecond},
-		{"Abort", func(c *Client) error { return c.Abort(context.Background()) }, 0},
+		{"Close", func(c *Client) error { return c.Close(context.Background()) }},
+		{"Abort", func(c *Client) error { return c.Abort(context.Background()) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var client atomic.Pointer[Client]
 				var once atomic.Bool
 				took := make(chan time.Duration, 1)
-				c, served := obsDial(t, identifyServer(t), 64, DialOptions{DrainTimeout: 300 * time.Millisecond, RawHook: func(string, []byte) {
-					if c := client.Load(); c != nil && once.CompareAndSwap(false, true) {
-						start := time.Now()
-						_ = tc.stop(c)
-						took <- time.Since(start)
-					}
-				}})
+				closed := make(chan struct{})
+				c, served := obsDial(t, identifyServer(t), 64, DialOptions{
+					DrainTimeout: 300 * time.Millisecond,
+					Metrics:      closedNotifier{closed: closed},
+					RawHook: func(string, []byte) {
+						if c := client.Load(); c != nil && once.CompareAndSwap(false, true) {
+							start := time.Now()
+							_ = tc.stop(c)
+							took <- time.Since(start)
+						}
+					},
+				})
 				client.Store(c)
 				_, _ = c.Identify(context.Background()) // its hook closes the client
-				if d := <-took; d != tc.want {
-					t.Errorf("%s from the callback returned after %v, want %v", tc.name, d, tc.want)
+				if d := <-took; d != 0 {
+					t.Errorf("%s from the callback returned after %v, want at once", tc.name, d)
 				}
 				<-c.obs.done
-				if st := c.CloseStats(); st.Abandoned != 1 || st.Running != 0 {
-					t.Errorf("CloseStats = %+v, want the calling callback abandoned once, none running", st)
+				if tc.name == "Close" {
+					// Delivered behind the calling callback. Abort, as
+					// before, discards it behind the callback it abandons.
+					select {
+					case <-closed:
+					default:
+						t.Error("the ConnectionClosed observation was not delivered")
+					}
+				}
+				st := c.CloseStats()
+				if st.Abandoned != 1 || st.Running != 0 || tc.name == "Close" && st.DiscardedObservations != 0 {
+					t.Errorf("CloseStats = %+v, want the calling callback abandoned once, none running, nothing discarded", st)
 				}
 				_ = waitServe(t, served)
 			})
 		})
 	}
+}
+
+// closedNotifier closes closed at the ConnectionClosed observation.
+type closedNotifier struct {
+	NopMetrics
+	closed chan struct{}
+}
+
+func (n closedNotifier) ObserveConnection(ev ConnectionEvent) {
+	if ev.State == ConnectionClosed {
+		close(n.closed)
+	}
+}
+
+// Close of one client called from a callback of another is not told
+// apart from Close called from its own: it does not wait for the callback
+// its own delivery goroutine runs, counts it as abandoned, and drains
+// behind it once it returns, within its bounds.
+func TestClose_FromAnotherClientsCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newGate()
+		var armB atomic.Bool
+		b, servedB := obsDial(t, identifyServer(t), 64, DialOptions{DrainTimeout: 300 * time.Millisecond, RawHook: func(string, []byte) {
+			if armB.Load() {
+				g.hold()
+			}
+		}})
+		armB.Store(true)
+		if _, err := b.Identify(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		<-g.entered // B's delivery goroutine is in its hook
+		var armA, once atomic.Bool
+		took := make(chan time.Duration, 1)
+		a, servedA := obsDial(t, identifyServer(t), 64, DialOptions{RawHook: func(string, []byte) {
+			if armA.Load() && once.CompareAndSwap(false, true) {
+				start := time.Now()
+				_ = b.Close(context.Background())
+				took <- time.Since(start)
+			}
+		}})
+		armA.Store(true)
+		if _, err := a.Identify(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if d := <-took; d != 0 {
+			t.Errorf("B's Close from A's callback returned after %v, want at once", d)
+		}
+		if st := b.CloseStats(); st.Abandoned != 1 || st.Running != 1 {
+			t.Errorf("B's CloseStats = %+v, want its running hook abandoned", st)
+		}
+		armB.Store(false)
+		close(g.open)
+		<-b.obs.done
+		if st := b.CloseStats(); st.Running != 0 || st.DiscardedObservations != 0 {
+			t.Errorf("B's CloseStats after its hook returned = %+v, want nothing running or discarded", st)
+		}
+		_ = a.Close(context.Background())
+		_ = waitServe(t, servedA)
+		_ = waitServe(t, servedB)
+	})
+}
+
+// onCallbackGoroutine finds runApp at any depth of the goroutine that it
+// called, and nowhere else: not outside it, and not on a goroutine that
+// application code started. Run it also with -gcflags=all=-l.
+func TestOnCallbackGoroutine(t *testing.T) {
+	if onCallbackGoroutine() {
+		t.Fatal("true outside runApp")
+	}
+	var a appAccount
+	var direct, deep, other bool
+	var deepen func(int) bool
+	deepen = func(n int) bool {
+		if n == 0 {
+			return onCallbackGoroutine()
+		}
+		return deepen(n - 1)
+	}
+	a.run(func() {
+		direct = onCallbackGoroutine()
+		deep = deepen(500) // beyond the first 64 frames
+		done := make(chan bool)
+		go func() { done <- onCallbackGoroutine() }()
+		other = <-done
+	})
+	if !direct || !deep || other {
+		t.Errorf("direct %v, deep %v, other goroutine %v; want true, true, false", direct, deep, other)
+	}
+}
+
+// runApp keeps its //go:noinline directive: onCallbackGoroutine compares
+// frame entries with runApp's, which an inlined runApp would not have.
+func TestRunAppNotInlined(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "app_account.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "runApp" || fn.Doc == nil {
+			continue
+		}
+		for _, c := range fn.Doc.List {
+			if c.Text == "//go:noinline" {
+				return
+			}
+		}
+	}
+	t.Fatal("runApp has no //go:noinline directive")
 }
