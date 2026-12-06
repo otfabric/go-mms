@@ -549,8 +549,9 @@ func (c *Conn) sendBounded(ctx context.Context, lead time.Duration, data []byte)
 }
 
 // testHookBound, when set by a test, runs when the connection stops
-// waiting for a call, before the call is abandoned.
-var testHookBound func(*watchedCall)
+// waiting for a call, before the call is abandoned. It is atomic: a
+// timer that ends the wait may run it while the test resets it.
+var testHookBound atomic.Pointer[func(*watchedCall)]
 
 // The states of a watched call.
 const (
@@ -593,8 +594,8 @@ func (w *watchedCall) finish() {
 // came, and done is (about to be) closed, or another waiter abandoned
 // it already.
 func (w *watchedCall) abandon() bool {
-	if testHookBound != nil {
-		testHookBound(w)
+	if hook := testHookBound.Load(); hook != nil {
+		(*hook)(w)
 	}
 	if !w.state.CompareAndSwap(callRunning, callAbandoned) {
 		return false

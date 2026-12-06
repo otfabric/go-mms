@@ -132,11 +132,12 @@ func TestWrite_SendReturningAtTheBoundNotAbandoned(t *testing.T) {
 		p.holdSend = true
 		var a abandonCount
 		c := boundConn(p, &a, MMSOptions{WriteTimeout: time.Second})
-		testHookBound = func(w *watchedCall) {
+		hook := func(w *watchedCall) {
 			p.free()
 			<-w.done
 		}
-		defer func() { testHookBound = nil }()
+		testHookBound.Store(&hook)
+		defer testHookBound.Store(nil)
 		if err := c.write(context.Background(), []byte{1}); err != nil {
 			t.Errorf("write = %v, want the Send's nil", err)
 		}
@@ -263,11 +264,12 @@ func TestReceive_IdleAbortEndingAtTheBoundNotAbandoned(t *testing.T) {
 		p.holdClose = true
 		var a abandonCount
 		c := boundConn(p, &a, MMSOptions{IdleTimeout: time.Second})
-		testHookBound = func(w *watchedCall) {
+		hook := func(w *watchedCall) {
 			p.free()
 			<-w.done
 		}
-		defer func() { testHookBound = nil }()
+		testHookBound.Store(&hook)
+		defer testHookBound.Store(nil)
 		if _, err := c.receive(context.Background()); !errors.Is(err, ErrIdle) {
 			t.Errorf("receive = %v, want ErrIdle", err)
 		}
