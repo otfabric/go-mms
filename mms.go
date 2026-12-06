@@ -668,17 +668,11 @@ func (c *Client) closeConn() <-chan struct{} {
 // a failed write): through closeConn, without waiting for it. A Transport
 // whose Close has not returned within DialOptions.DrainTimeout is then
 // abandoned and counted in CloseStats, by a timer that runs library code
-// only.
+// only; no goroutine waits for the Close beside its own.
 func (c *Client) endTransport() {
 	closed := c.closeConn()
 	c.closeBound.Do(func() {
-		t := time.AfterFunc(c.drainTimeout(), func() { c.closeOverdue(closed) })
-		go func() {
-			// Library code only: the timer is not needed once Close
-			// returned.
-			<-closed
-			t.Stop()
-		}()
+		time.AfterFunc(c.drainTimeout(), func() { c.closeOverdue(closed) })
 	})
 }
 

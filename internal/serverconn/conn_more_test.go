@@ -789,9 +789,16 @@ func TestSendErrorsPropagate(t *testing.T) {
 	if err := c.SendUnconfirmed(ctx, []byte{0xa3, 0x00}); !errors.Is(err, sendErr) {
 		t.Fatalf("SendUnconfirmed err = %v", err)
 	}
+	// The failed write closed the transport: nothing more is written on
+	// c. A Conn of its own for each of the rest.
+	if err := c.SendAbort(ctx); !errors.Is(err, ErrClosing) {
+		t.Fatalf("SendAbort after the failed write err = %v, want ErrClosing", err)
+	}
+	c = New(tr, discardLogger(), nopHandler, defaultOpts())
 	if err := c.SendAbort(ctx); !errors.Is(err, sendErr) {
 		t.Fatalf("SendAbort err = %v", err)
 	}
+	c = New(tr, discardLogger(), nopHandler, defaultOpts())
 	tr.in = [][]byte{mustAssocReq(t, mustInitReq(t, 1000, 5, 5, 10))}
 	if _, err := c.ReceiveAssociation(ctx); err != nil {
 		t.Fatal(err)
@@ -800,6 +807,7 @@ func TestSendErrorsPropagate(t *testing.T) {
 		t.Fatalf("RejectAssociation err = %v", err)
 	}
 	// A refusal that cannot be sent still reports the refusal.
+	c = New(tr, discardLogger(), nopHandler, defaultOpts())
 	tr.in = [][]byte{mustAssocReq(t, codec.MarshalConcludeRequest())}
 	if _, err := c.ReceiveAssociation(ctx); !errors.Is(err, ErrRefused) || !errors.Is(err, sendErr) {
 		t.Fatalf("ReceiveAssociation err = %v", err)

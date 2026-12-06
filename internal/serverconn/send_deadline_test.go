@@ -44,7 +44,8 @@ func (s *stalledTransport) Close() error {
 	return nil
 }
 
-// An unsolicited write carries the caller's deadline; when the deadline
+// An unsolicited write carries the caller's deadline, sendLead earlier so
+// that a Send that honours it returns before the bound; when the deadline
 // cuts it the transport is closed, which ends Serve.
 func TestSendUnconfirmedWriteCarriesDeadline(t *testing.T) {
 	tr := &stalledTransport{sends: make(chan time.Time, 1), closed: make(chan struct{})}
@@ -59,8 +60,9 @@ func TestSendUnconfirmedWriteCarriesDeadline(t *testing.T) {
 	if err := c.SendUnconfirmed(ctx, []byte{0xa3, 0x00}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("SendUnconfirmed = %v, want DeadlineExceeded", err)
 	}
-	if got := <-tr.sends; !got.Equal(want) {
-		t.Fatalf("write deadline %v, want the caller's %v", got, want)
+	// sendLead, or half the time left when that is less.
+	if got := <-tr.sends; !got.Before(want) || got.Before(want.Add(-sendLead)) {
+		t.Fatalf("write deadline %v, want at most sendLead before the caller's %v", got, want)
 	}
 	select {
 	case <-tr.closed:

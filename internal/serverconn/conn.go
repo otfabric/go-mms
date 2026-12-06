@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -99,6 +100,15 @@ type Conn struct {
 	pendingInitReq    *pdu.InitiateRequest
 	pendingNegotiated MMSOptions
 	pendingNesting    bool
+
+	// closeOnce starts the transport's Close once (startClose); closing
+	// is that call and closeErr its result, read after closing.done.
+	// closeStarted is set before the Close starts: nothing is written
+	// after it.
+	closeOnce    sync.Once
+	closing      *watchedCall
+	closeErr     error
+	closeStarted atomic.Bool
 }
 
 // MMSOptions are the negotiated MMS parameters for this connection.
@@ -214,10 +224,11 @@ const idleAbortTimeout = time.Second
 // idleAbortTimeout), the transport closed (which also ends a Receive that
 // does not watch its context), and the error matches ErrIdle. The abort
 // runs once, started by the idle timer or, when Receive saw the timeout
-// first, by receive itself, so that the ABRT is always attempted. receive
-// waits for it at most 2*idleAbortTimeout: a transport whose Send or
-// Close ignores its context and Close is then abandoned and counted
-// (MMSOptions.Abandon), and the association ends all the same.
+// first, by receive itself, so that the ABRT is always attempted. Each
+// step of the abort is bounded: a Send of the ABRT that has not returned
+// at idleAbortTimeout, and a Close that has not returned idleAbortTimeout
+// after it started, are abandoned and counted (MMSOptions.Abandon), so
+// receive returns at most 2*idleAbortTimeout after the abort started.
 func (c *Conn) receive(ctx context.Context) ([]byte, error) {
 	if c.mmsOpts.IdleTimeout <= 0 {
 		return c.transport.Receive(ctx)
@@ -225,17 +236,19 @@ func (c *Conn) receive(ctx context.Context) ([]byte, error) {
 	rctx, cancel := context.WithTimeoutCause(ctx, c.mmsOpts.IdleTimeout, ErrIdle)
 	defer cancel()
 	idle := func() bool { return errors.Is(context.Cause(rctx), ErrIdle) }
-	call := c.watch()
+	aborted := make(chan struct{})
 	var started atomic.Bool
 	abort := func() {
 		if !started.CompareAndSwap(false, true) {
 			return
 		}
-		defer call.finish()
+		defer close(aborted)
 		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), idleAbortTimeout)
-		defer cancel()
 		_ = c.SendAbort(actx)
-		_ = c.transport.Close()
+		cancel()
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), idleAbortTimeout)
+		defer cancel()
+		_ = c.CloseWithin(cctx)
 	}
 	stop := context.AfterFunc(rctx, func() {
 		if idle() {
@@ -248,15 +261,8 @@ func (c *Conn) receive(ctx context.Context) ([]byte, error) {
 		return data, err
 	}
 	go abort() // returns at once when the timer started it
-	t := time.NewTimer(2 * idleAbortTimeout)
-	select {
-	case <-call.done:
-	case <-t.C:
-		if !call.abandon() {
-			<-call.done
-		}
-	}
-	t.Stop()
+	// Library code only, each wait in it bounded.
+	<-aborted
 	if err == nil {
 		err = errors.New("PDU read as the association was aborted")
 	}
@@ -443,17 +449,18 @@ func (c *Conn) release() { <-c.sendSem }
 // the writer of the association is stalled, or the stream is broken:
 // the transport is closed, which ends Serve. The transport's Send runs on
 // a goroutine of its own (sendBounded): one that ignores its context and
-// Close is abandoned at the bound.
+// Close is abandoned at the bound. So is the transport's Close
+// (CloseWithin): write waits for it until ctx ends, at most closeTimeout.
 func (c *Conn) write(ctx context.Context, data []byte) error {
 	wctx, cancel := c.writeContext(ctx)
 	defer cancel()
 	if err := c.acquire(wctx); err != nil {
-		_ = c.transport.Close()
+		_ = c.CloseWithin(ctx)
 		return err
 	}
 	err := c.sendBounded(wctx, data)
 	if err != nil {
-		_ = c.transport.Close()
+		_ = c.CloseWithin(ctx)
 	}
 	return err
 }
@@ -466,13 +473,36 @@ func (c *Conn) write(ctx context.Context, data []byte) error {
 // context.DeadlineExceeded for a deadline.
 var ErrSendAbandoned = errors.New("serverconn: transport Send not returned at its bound")
 
+// ErrClosing is the error of a write after the transport's Close started:
+// nothing is written.
+var ErrClosing = errors.New("serverconn: transport closing")
+
+// sendLead is how much earlier than the write's bound the transport's
+// Send is given its deadline (at most half the time left), so that a Send
+// that honours its deadline returns before the bound and is not counted
+// as abandoned.
+const sendLead = 20 * time.Millisecond
+
+// sendContext returns the context of the transport's Send for a write
+// bounded by ctx: its deadline is sendLead before ctx's, or halfway when
+// less time is left.
+func sendContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, dl.Add(-min(sendLead, time.Until(dl)/2)))
+}
+
 // sendBounded calls the transport's Send with the send lock held, on a
 // goroutine of its own that gives the lock back when Send returns, and
-// waits for it until ctx ends; when ctx has ended already, Send is not
-// called. A Send that has not returned by then is
-// abandoned (MMSOptions.Abandon): it keeps the send lock, so nothing more
-// is written on the association, until it returns. A Send that calls
-// runtime.Goexit ends the calling goroutine, as if it had run there.
+// waits for it until ctx ends; when ctx has ended already, or the
+// transport's Close has started, Send is not called. The Send's context
+// ends sendLead before ctx's deadline. A Send that has not returned by
+// the end of ctx is abandoned (MMSOptions.Abandon): it keeps the send
+// lock, so nothing more is written on the association, until it returns.
+// A Send that calls runtime.Goexit ends the calling goroutine, as if it
+// had run there.
 func (c *Conn) sendBounded(ctx context.Context, data []byte) error {
 	if err := contextEnded(ctx); err != nil {
 		// The bound has passed before the write started: nothing is
@@ -480,12 +510,18 @@ func (c *Conn) sendBounded(ctx context.Context, data []byte) error {
 		c.release()
 		return err
 	}
+	if c.closeStarted.Load() {
+		c.release()
+		return ErrClosing
+	}
+	sctx, cancel := sendContext(ctx)
 	call := c.watch()
 	var err error
 	go func() {
 		defer call.finish()
 		defer c.release()
-		err = c.transport.Send(ctx, data)
+		defer cancel()
+		err = c.transport.Send(sctx, data)
 		call.returned = true
 	}()
 	select {
@@ -542,8 +578,10 @@ func (w *watchedCall) finish() {
 	close(w.done)
 }
 
-// abandon stops waiting for the call and reports whether it still ran;
-// false: it finished as the bound came, and done is (about to be) closed.
+// abandon stops waiting for the call and reports whether it still ran
+// and is now abandoned, counted once; false: it finished as the bound
+// came, and done is (about to be) closed, or another waiter abandoned
+// it already.
 func (w *watchedCall) abandon() bool {
 	if testHookBound != nil {
 		testHookBound(w)
@@ -601,7 +639,7 @@ func (c *Conn) SendUnconfirmed(ctx context.Context, mmsPdu []byte) error {
 		defer cancel()
 		err := c.sendBounded(wctx, data)
 		if err != nil {
-			_ = c.transport.Close()
+			_ = c.CloseWithin(context.Background())
 		}
 		done <- err
 	}()
@@ -625,9 +663,78 @@ func contextEnded(ctx context.Context) error {
 	return nil
 }
 
-// Close closes the transport, ending Serve.
+// Close closes the transport, ending Serve, and waits for its Close at
+// most closeTimeout (CloseWithin).
 func (c *Conn) Close() error {
-	return c.transport.Close()
+	return c.CloseWithin(context.Background())
+}
+
+// closeTimeout bounds every Close of the transport: one that has not
+// returned closeTimeout after it started is abandoned and counted
+// (MMSOptions.Abandon), whether or not anyone waits for it.
+const closeTimeout = time.Second
+
+// ErrCloseNotReturned is matched by the error of CloseWithin when the
+// transport's Close had not returned at the end of the wait: it is
+// abandoned and counted (MMSOptions.Abandon), at the latest closeTimeout
+// after it started.
+var ErrCloseNotReturned = errors.New("serverconn: transport Close not returned at its bound")
+
+// errCloseExited is the error of a transport Close that called
+// runtime.Goexit: only its own goroutine ended.
+var errCloseExited = errors.New("serverconn: transport Close called runtime.Goexit")
+
+// StartClose starts the transport's Close, once for the connection, on a
+// goroutine of its own, and returns without waiting for it. From then on
+// nothing is written. A Close that has not returned closeTimeout after
+// it started is abandoned and counted (MMSOptions.Abandon) by a timer
+// that runs library code only.
+func (c *Conn) StartClose() { c.startClose() }
+
+func (c *Conn) startClose() *watchedCall {
+	c.closeOnce.Do(func() {
+		c.closeStarted.Store(true)
+		call := c.watch()
+		c.closing = call
+		overdue := time.AfterFunc(closeTimeout, func() { call.abandon() })
+		go func() {
+			defer call.finish()
+			defer overdue.Stop()
+			c.closeErr = c.transport.Close()
+			call.returned = true
+		}()
+	})
+	return c.closing
+}
+
+// CloseWithin starts the transport's Close (StartClose) and waits for it
+// until ctx ends, and at most closeTimeout after it started. A Close that
+// has not returned when a wait that began before ctx ended ends is
+// abandoned and counted then (MMSOptions.Abandon); when ctx had ended
+// before the wait began, the Close's own bound counts it. It returns the
+// Close's error, or an error matching ErrCloseNotReturned and the cause
+// of the bound.
+func (c *Conn) CloseWithin(ctx context.Context) error {
+	waited := contextEnded(ctx) == nil
+	call := c.startClose()
+	cause := context.DeadlineExceeded
+	select {
+	case <-call.done:
+	case <-call.recorded:
+	case <-ctx.Done():
+		cause = context.Cause(ctx)
+		if waited {
+			call.abandon()
+		}
+	}
+	if call.state.Load() != callFinished {
+		return fmt.Errorf("%w: %w", ErrCloseNotReturned, cause)
+	}
+	<-call.done
+	if !call.returned {
+		return errCloseExited
+	}
+	return c.closeErr
 }
 
 // handleCancelRequest handles CancelRequestPDU. Since requests are
