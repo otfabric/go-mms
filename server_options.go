@@ -191,7 +191,11 @@ type ServerOptions struct {
 	// address included) on its own, an IPv6 address by its /64, which
 	// holds every address one host can take, as the iso.Listener groups
 	// its peers; another host name on its own. Every connection is
-	// counted against a source.
+	// counted against a source. A transport that reports no remote
+	// address (no RemoteAddrTransport, a nil RemoteAddr, or an empty
+	// address) counts as one source together with every other such
+	// transport; implement RemoteAddrTransport so that each peer is
+	// counted apart.
 	//
 	// When MaxAssociations (resolved: zero means 100) is above 1, the
 	// share is below it, so that one source never holds every slot: a
