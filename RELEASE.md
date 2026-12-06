@@ -37,7 +37,7 @@ Deterministic with `testing/synctest`. Each of these fails at v1.25.0 by its ass
 - `TestWrite_SendHonouringItsDeadlineNotAbandoned` (`internal/serverconn`; "abandoned 1, want 0").
 - `TestReaderEnd_HeldTransportCloseLeavesOnlyItsGoroutine` ("a goroutine waits for the held Close beside the one that runs it").
 
-New: `TestCloseWithin_HeldCloseAbandonedAtTheWaitsBound`, `TestCloseWithin_EndedContextLeavesTheCountToTheBound`, `TestCloseWithin_OnceWithItsResult` (`internal/serverconn`). Changed: `TestReceive_IdleAbortCloseIgnoringCancellation` (the `Close` is abandoned 1 s after it started), `TestReceive_IdleTimeout` (the ABRT's `Send` returns `sendLead` before its bound), `TestSendUnconfirmedWriteCarriesDeadline` (the `Send`'s deadline is at most `sendLead` before the caller's), `TestSendErrorsPropagate` (nothing is written once a failed write closed the transport).
+New: `TestCloseWithin_HeldCloseAbandonedAtTheWaitsBound`, `TestCloseWithin_EndedContextLeavesTheCountToTheBound`, `TestCloseWithin_OnceWithItsResult`, `TestWriteContext` (`internal/serverconn`); `TestServe_GoexitBeforeTheConnectionClosesTheTransport`. Changed: `TestReceive_IdleAbortCloseIgnoringCancellation` (the `Close` is abandoned 1 s after it started), `TestReceive_IdleTimeout` (the ABRT's `Send` returns `sendLead` before its bound), `TestSendUnconfirmedWriteCarriesDeadline` (the `Send`'s deadline is at most `sendLead` before the caller's), `TestSendErrorsPropagate` (nothing is written once a failed write closed the transport).
 
 ---
 

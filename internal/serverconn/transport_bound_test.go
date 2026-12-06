@@ -156,7 +156,7 @@ func TestWrite_ExpiredBoundWritesNothing(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		c.sendSem <- struct{}{} // as acquire does
-		if err := c.sendBounded(ctx, []byte{1}); !errors.Is(err, context.Canceled) {
+		if err := c.sendBounded(ctx, 0, []byte{1}); !errors.Is(err, context.Canceled) {
 			t.Errorf("sendBounded = %v, want Canceled", err)
 		}
 		select {
@@ -489,24 +489,40 @@ func TestCloseWithin_OnceWithItsResult(t *testing.T) {
 	})
 }
 
-// TestSendContext: the Send's deadline is sendLead before the write's,
-// or halfway when less time is left; without a deadline it has none.
-func TestSendContext(t *testing.T) {
+// TestWriteContext: a write's context ends sendLead before its bound, or
+// halfway when less time is left; the bound is the earliest of the write
+// timeout, the caller's deadline and the deadline given.
+func TestWriteContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		for _, left := range []time.Duration{time.Second, 30 * time.Millisecond} {
-			ctx, cancel := context.WithTimeout(context.Background(), left)
-			sctx, scancel := sendContext(ctx)
-			want := time.Now().Add(left - min(sendLead, left/2))
-			if dl, ok := sctx.Deadline(); !ok || !dl.Equal(want) {
-				t.Errorf("%v left: Send deadline %v (%v), want %v", left, dl, ok, want)
+		c := New(newHeldPeer(), discardLogger(), nopHandler, MMSOptions{WriteTimeout: time.Second})
+		short, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancelShort()
+		now := time.Now()
+		for _, tc := range []struct {
+			name     string
+			ctx      context.Context
+			deadline time.Time
+			bound    time.Duration
+		}{
+			{"write timeout", context.Background(), time.Time{}, time.Second},
+			{"caller's deadline", short, time.Time{}, 30 * time.Millisecond},
+			{"deadline given", context.Background(), now.Add(500 * time.Millisecond), 500 * time.Millisecond},
+		} {
+			wctx, cancel, lead := c.writeContext(tc.ctx, tc.deadline)
+			if want := min(sendLead, tc.bound/2); lead != want {
+				t.Errorf("%s: lead %v, want %v", tc.name, lead, want)
 			}
-			scancel()
+			if dl, _ := wctx.Deadline(); !dl.Equal(now.Add(tc.bound - lead)) {
+				t.Errorf("%s: deadline %v, want %v", tc.name, dl, now.Add(tc.bound-lead))
+			}
 			cancel()
 		}
-		sctx, scancel := sendContext(context.Background())
-		defer scancel()
-		if _, ok := sctx.Deadline(); ok {
-			t.Error("a Send without a write deadline got one")
+		expired, cancelExpired := context.WithDeadline(context.Background(), now.Add(-time.Second))
+		defer cancelExpired()
+		if _, cancel, lead := c.writeContext(expired, time.Time{}); lead != 0 {
+			t.Errorf("past bound: lead %v, want 0", lead)
+		} else {
+			cancel()
 		}
 	})
 }

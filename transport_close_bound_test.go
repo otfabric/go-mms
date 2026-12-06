@@ -223,8 +223,12 @@ func TestReaderEnd_HeldTransportCloseLeavesOnlyItsGoroutine(t *testing.T) {
 		_ = sv.Close() // the peer goes away
 		synctest.Wait()
 		<-tr.entered
-		if held := goroutinesWith("endTransport"); len(held) > 0 {
-			t.Errorf("a goroutine waits for the held Close beside the one that runs it:\n%s", held[0])
+		// The goroutine that runs the Close names endTransport when
+		// closeConn is inlined; any other one waits beside it.
+		for _, g := range goroutinesWith("endTransport") {
+			if !strings.Contains(g, "closeHeldTransport") {
+				t.Errorf("a goroutine waits for the held Close beside the one that runs it:\n%s", g)
+			}
 		}
 		if n := len(goroutinesWith("closeHeldTransport")); n != 1 {
 			t.Errorf("%d goroutines in the held Close, want 1", n)

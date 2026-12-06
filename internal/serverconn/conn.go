@@ -423,13 +423,27 @@ func (c *Conn) sendError(ctx context.Context, invokeID codec.InvokeID, errorClas
 // is not positive.
 const DefaultWriteTimeout = 10 * time.Second
 
-// writeContext returns ctx bounded by the write timeout.
-func (c *Conn) writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+// writeContext returns the context of a write: the write's bound is the
+// earliest of the write timeout, ctx's deadline and deadline (when it is
+// not zero), and the context ends lead before it (sendLead, or half the
+// time left when that is less), so that a transport Send that honours
+// its context returns before the bound. sendBounded waits lead past the
+// context's deadline before it abandons the Send.
+func (c *Conn) writeContext(ctx context.Context, deadline time.Time) (wctx context.Context, cancel context.CancelFunc, lead time.Duration) {
 	timeout := c.mmsOpts.WriteTimeout
 	if timeout <= 0 {
 		timeout = DefaultWriteTimeout
 	}
-	return context.WithTimeout(ctx, timeout)
+	bound := time.Now().Add(timeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(bound) {
+		bound = dl
+	}
+	if !deadline.IsZero() && deadline.Before(bound) {
+		bound = deadline
+	}
+	lead = max(0, min(sendLead, time.Until(bound)/2))
+	wctx, cancel = context.WithDeadline(ctx, bound.Add(-lead))
+	return wctx, cancel, lead
 }
 
 // acquire waits for the send lock until ctx ends.
@@ -452,13 +466,13 @@ func (c *Conn) release() { <-c.sendSem }
 // Close is abandoned at the bound. So is the transport's Close
 // (CloseWithin): write waits for it until ctx ends, at most closeTimeout.
 func (c *Conn) write(ctx context.Context, data []byte) error {
-	wctx, cancel := c.writeContext(ctx)
+	wctx, cancel, lead := c.writeContext(ctx, time.Time{})
 	defer cancel()
 	if err := c.acquire(wctx); err != nil {
 		_ = c.CloseWithin(ctx)
 		return err
 	}
-	err := c.sendBounded(wctx, data)
+	err := c.sendBounded(wctx, lead, data)
 	if err != nil {
 		_ = c.CloseWithin(ctx)
 	}
@@ -477,33 +491,22 @@ var ErrSendAbandoned = errors.New("serverconn: transport Send not returned at it
 // nothing is written.
 var ErrClosing = errors.New("serverconn: transport closing")
 
-// sendLead is how much earlier than the write's bound the transport's
-// Send is given its deadline (at most half the time left), so that a Send
-// that honours its deadline returns before the bound and is not counted
-// as abandoned.
+// sendLead is how much earlier than the write's bound the context of the
+// transport's Send ends (at most half the time left), so that a Send that
+// honours its context returns before the bound and is not counted as
+// abandoned.
 const sendLead = 20 * time.Millisecond
-
-// sendContext returns the context of the transport's Send for a write
-// bounded by ctx: its deadline is sendLead before ctx's, or halfway when
-// less time is left.
-func sendContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	dl, ok := ctx.Deadline()
-	if !ok {
-		return context.WithCancel(ctx)
-	}
-	return context.WithDeadline(ctx, dl.Add(-min(sendLead, time.Until(dl)/2)))
-}
 
 // sendBounded calls the transport's Send with the send lock held, on a
 // goroutine of its own that gives the lock back when Send returns, and
-// waits for it until ctx ends; when ctx has ended already, or the
-// transport's Close has started, Send is not called. The Send's context
-// ends sendLead before ctx's deadline. A Send that has not returned by
-// the end of ctx is abandoned (MMSOptions.Abandon): it keeps the send
-// lock, so nothing more is written on the association, until it returns.
-// A Send that calls runtime.Goexit ends the calling goroutine, as if it
-// had run there.
-func (c *Conn) sendBounded(ctx context.Context, data []byte) error {
+// waits for it until ctx ends, and lead longer when ctx ended by its
+// deadline (the write's bound; writeContext); when ctx has ended
+// already, or the transport's Close has started, Send is not called. A
+// Send that has not returned by then is abandoned (MMSOptions.Abandon):
+// it keeps the send lock, so nothing more is written on the association,
+// until it returns. A Send that calls runtime.Goexit ends the calling
+// goroutine, as if it had run there.
+func (c *Conn) sendBounded(ctx context.Context, lead time.Duration, data []byte) error {
 	if err := contextEnded(ctx); err != nil {
 		// The bound has passed before the write started: nothing is
 		// written.
@@ -514,19 +517,26 @@ func (c *Conn) sendBounded(ctx context.Context, data []byte) error {
 		c.release()
 		return ErrClosing
 	}
-	sctx, cancel := sendContext(ctx)
 	call := c.watch()
 	var err error
 	go func() {
 		defer call.finish()
 		defer c.release()
-		defer cancel()
-		err = c.transport.Send(sctx, data)
+		err = c.transport.Send(ctx, data)
 		call.returned = true
 	}()
 	select {
 	case <-call.done:
 	case <-ctx.Done():
+		if lead > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// The write's bound is lead after ctx's deadline.
+			t := time.NewTimer(lead)
+			select {
+			case <-call.done:
+			case <-t.C:
+			}
+			t.Stop()
+		}
 		if call.abandon() {
 			return fmt.Errorf("%w: %w", ErrSendAbandoned, context.Cause(ctx))
 		}
@@ -626,18 +636,13 @@ func (c *Conn) SendUnconfirmed(ctx context.Context, mmsPdu []byte) error {
 		c.release()
 		return err
 	}
-	wctx, cancel := c.writeContext(context.WithoutCancel(ctx))
-	if dl, ok := ctx.Deadline(); ok {
-		var cancelDl context.CancelFunc
-		wctx, cancelDl = context.WithDeadline(wctx, dl)
-		prev := cancel
-		cancel = func() { cancelDl(); prev() }
-	}
+	dl, _ := ctx.Deadline()
+	wctx, cancel, lead := c.writeContext(context.WithoutCancel(ctx), dl)
 	data := isostack.EncodeData(c.contexts, mmsPdu)
 	done := make(chan error, 1)
 	go func() {
 		defer cancel()
-		err := c.sendBounded(wctx, data)
+		err := c.sendBounded(wctx, lead, data)
 		if err != nil {
 			_ = c.CloseWithin(context.Background())
 		}
