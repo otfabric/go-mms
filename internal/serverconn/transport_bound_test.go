@@ -132,11 +132,12 @@ func TestWrite_SendReturningAtTheBoundNotAbandoned(t *testing.T) {
 		p.holdSend = true
 		var a abandonCount
 		c := boundConn(p, &a, MMSOptions{WriteTimeout: time.Second})
-		testHookBound = func(w *watchedCall) {
+		hook := func(w *watchedCall) {
 			p.free()
 			<-w.done
 		}
-		defer func() { testHookBound = nil }()
+		testHookBound.Store(&hook)
+		defer testHookBound.Store(nil)
 		if err := c.write(context.Background(), []byte{1}); err != nil {
 			t.Errorf("write = %v, want the Send's nil", err)
 		}
@@ -156,7 +157,7 @@ func TestWrite_ExpiredBoundWritesNothing(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		c.sendSem <- struct{}{} // as acquire does
-		if err := c.sendBounded(ctx, []byte{1}); !errors.Is(err, context.Canceled) {
+		if err := c.sendBounded(ctx, 0, []byte{1}); !errors.Is(err, context.Canceled) {
 			t.Errorf("sendBounded = %v, want Canceled", err)
 		}
 		select {
@@ -224,9 +225,11 @@ func TestReceive_IdleAbortSendIgnoringCancellation(t *testing.T) {
 }
 
 // TestReceive_IdleAbortCloseIgnoringCancellation: an idle abort whose
-// transport Close does not return is abandoned at 2*idleAbortTimeout and
-// counted until it returns; receive returns ErrIdle. Before v1.25.0
-// receive waited for the Close without a bound.
+// transport Close does not return is abandoned idleAbortTimeout after it
+// started (the ABRT went out at once) and counted until it returns;
+// receive returns ErrIdle. Before v1.25.0 receive waited for the Close
+// without a bound; in v1.25.0 it waited 2*idleAbortTimeout for the ABRT
+// and the Close together.
 func TestReceive_IdleAbortCloseIgnoringCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newHeldPeer()
@@ -239,8 +242,8 @@ func TestReceive_IdleAbortCloseIgnoringCancellation(t *testing.T) {
 		if !errors.Is(err, ErrIdle) {
 			t.Errorf("receive = %v, want ErrIdle", err)
 		}
-		if d := time.Since(start); d != time.Second+2*idleAbortTimeout {
-			t.Errorf("receive returned after %v, want IdleTimeout and twice the abort's bound", d)
+		if d := time.Since(start); d != time.Second+idleAbortTimeout {
+			t.Errorf("receive returned after %v, want IdleTimeout and the Close's bound", d)
 		}
 		if a.total.Load() != 1 || a.running.Load() != 1 {
 			t.Errorf("abandoned %d, running %d; want 1, 1", a.total.Load(), a.running.Load())
@@ -261,11 +264,12 @@ func TestReceive_IdleAbortEndingAtTheBoundNotAbandoned(t *testing.T) {
 		p.holdClose = true
 		var a abandonCount
 		c := boundConn(p, &a, MMSOptions{IdleTimeout: time.Second})
-		testHookBound = func(w *watchedCall) {
+		hook := func(w *watchedCall) {
 			p.free()
 			<-w.done
 		}
-		defer func() { testHookBound = nil }()
+		testHookBound.Store(&hook)
+		defer testHookBound.Store(nil)
 		if _, err := c.receive(context.Background()); !errors.Is(err, ErrIdle) {
 			t.Errorf("receive = %v, want ErrIdle", err)
 		}
@@ -315,6 +319,212 @@ func TestSendUnconfirmed_SendIgnoringCancellationAbandoned(t *testing.T) {
 		synctest.Wait()
 		if a.running.Load() != 0 {
 			t.Errorf("running %d after the Send returned, want 0", a.running.Load())
+		}
+	})
+}
+
+// deadlineSendPeer is a transport whose Send returns, with its context's
+// error, 5ms after its context ended: it honours its deadline, as a
+// write with that deadline on a connection does.
+type deadlineSendPeer struct{ *heldPeer }
+
+func (p *deadlineSendPeer) Send(ctx context.Context, _ []byte) error {
+	<-ctx.Done()
+	time.Sleep(5 * time.Millisecond)
+	return ctx.Err()
+}
+
+// TestWrite_SendHonouringItsDeadlineNotAbandoned: a Send that returns
+// shortly after its own deadline is not counted as abandoned: its
+// deadline is sendLead before the write's bound. The write fails with
+// the Send's error and closes the transport. Before, the Send's deadline
+// was the bound itself, and such a Send was counted.
+func TestWrite_SendHonouringItsDeadlineNotAbandoned(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &deadlineSendPeer{heldPeer: newHeldPeer()}
+		var a abandonCount
+		c := boundConn(p, &a, MMSOptions{WriteTimeout: time.Second})
+		start := time.Now()
+		err := c.write(context.Background(), []byte{1})
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrSendAbandoned) {
+			t.Errorf("write = %v, want the Send's DeadlineExceeded, not abandoned", err)
+		}
+		if d := time.Since(start); d != time.Second-sendLead+5*time.Millisecond {
+			t.Errorf("write returned after %v, want sendLead before its bound and the Send's 5ms", d)
+		}
+		if a.total.Load() != 0 {
+			t.Errorf("abandoned %d, want 0", a.total.Load())
+		}
+		if !p.isClosed() {
+			t.Error("transport not closed after the failed write")
+		}
+	})
+}
+
+// TestCloseWithin_HeldCloseAbandonedAtTheWaitsBound: a Close that does
+// not return is abandoned when the wait for it ends, counted once also
+// when it is waited for again and at its own bound, until it returns.
+func TestCloseWithin_HeldCloseAbandonedAtTheWaitsBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newHeldPeer()
+		p.holdClose = true
+		defer p.free()
+		var a abandonCount
+		c := boundConn(p, &a, MMSOptions{})
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := c.CloseWithin(ctx)
+		if !errors.Is(err, ErrCloseNotReturned) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("CloseWithin = %v, want ErrCloseNotReturned and DeadlineExceeded", err)
+		}
+		if d := time.Since(start); d != 300*time.Millisecond {
+			t.Errorf("CloseWithin returned after %v, want its context's 300ms", d)
+		}
+		if a.total.Load() != 1 || a.running.Load() != 1 {
+			t.Errorf("abandoned %d, running %d; want 1, 1", a.total.Load(), a.running.Load())
+		}
+		if err := c.Close(); !errors.Is(err, ErrCloseNotReturned) {
+			t.Errorf("Close again = %v, want ErrCloseNotReturned at once", err)
+		}
+		if d := time.Since(start); d != 300*time.Millisecond {
+			t.Errorf("Close again returned after %v, want at once", d)
+		}
+		time.Sleep(closeTimeout)
+		synctest.Wait()
+		if a.total.Load() != 1 {
+			t.Errorf("abandoned %d after the Close's own bound, want 1", a.total.Load())
+		}
+		p.free()
+		synctest.Wait()
+		if a.running.Load() != 0 {
+			t.Errorf("running %d after the Close returned, want 0", a.running.Load())
+		}
+	})
+}
+
+// TestCloseWithin_EndedContextLeavesTheCountToTheBound: with its context
+// ended before the wait, CloseWithin returns at once without counting a
+// Close that has just started; one that has not returned closeTimeout
+// after it started is counted then, with nobody waiting.
+func TestCloseWithin_EndedContextLeavesTheCountToTheBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newHeldPeer()
+		p.holdClose = true
+		defer p.free()
+		var a abandonCount
+		c := boundConn(p, &a, MMSOptions{})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := c.CloseWithin(ctx); !errors.Is(err, ErrCloseNotReturned) || !errors.Is(err, context.Canceled) {
+			t.Errorf("CloseWithin = %v, want ErrCloseNotReturned and Canceled", err)
+		}
+		synctest.Wait()
+		if a.total.Load() != 0 {
+			t.Errorf("abandoned %d before the Close's bound, want 0", a.total.Load())
+		}
+		time.Sleep(closeTimeout)
+		synctest.Wait()
+		if a.total.Load() != 1 || a.running.Load() != 1 {
+			t.Errorf("abandoned %d, running %d at the Close's bound; want 1, 1", a.total.Load(), a.running.Load())
+		}
+		p.free()
+		synctest.Wait()
+		if a.running.Load() != 0 {
+			t.Errorf("running %d after the Close returned, want 0", a.running.Load())
+		}
+	})
+}
+
+// closeResultPeer is a transport whose Close returns err, or calls
+// runtime.Goexit when exit is set.
+type closeResultPeer struct {
+	*heldPeer
+	err   error
+	exit  bool
+	calls atomic.Int64
+}
+
+func (p *closeResultPeer) Close() error {
+	p.calls.Add(1)
+	if p.exit {
+		runtime.Goexit()
+	}
+	return p.err
+}
+
+// TestCloseWithin_OnceWithItsResult: the transport is closed once; every
+// wait returns the Close's error, and a Close that calls runtime.Goexit
+// ends only its own goroutine. Nothing is written once the Close started.
+func TestCloseWithin_OnceWithItsResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		closeErr := errors.New("close failed")
+		p := &closeResultPeer{heldPeer: newHeldPeer(), err: closeErr}
+		var a abandonCount
+		c := boundConn(p, &a, MMSOptions{})
+		c.StartClose()
+		for range 2 {
+			if err := c.CloseWithin(context.Background()); !errors.Is(err, closeErr) {
+				t.Errorf("CloseWithin = %v, want the Close's error", err)
+			}
+		}
+		if n := p.calls.Load(); n != 1 {
+			t.Errorf("Close called %d times, want 1", n)
+		}
+		if err := c.write(context.Background(), []byte{1}); !errors.Is(err, ErrClosing) {
+			t.Errorf("write after the Close started = %v, want ErrClosing", err)
+		}
+		select {
+		case <-p.sendEntered:
+			t.Error("Send called after the Close started")
+		default:
+		}
+
+		ex := &closeResultPeer{heldPeer: newHeldPeer(), exit: true}
+		c = boundConn(ex, &a, MMSOptions{})
+		if err := c.Close(); err == nil || errors.Is(err, ErrCloseNotReturned) {
+			t.Errorf("Close with runtime.Goexit = %v, want its own error", err)
+		}
+		if a.total.Load() != 0 {
+			t.Errorf("abandoned %d, want 0", a.total.Load())
+		}
+	})
+}
+
+// TestWriteContext: a write's context ends sendLead before its bound, or
+// halfway when less time is left; the bound is the earliest of the write
+// timeout, the caller's deadline and the deadline given.
+func TestWriteContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New(newHeldPeer(), discardLogger(), nopHandler, MMSOptions{WriteTimeout: time.Second})
+		short, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancelShort()
+		now := time.Now()
+		for _, tc := range []struct {
+			name     string
+			ctx      context.Context
+			deadline time.Time
+			bound    time.Duration
+		}{
+			{"write timeout", context.Background(), time.Time{}, time.Second},
+			{"caller's deadline", short, time.Time{}, 30 * time.Millisecond},
+			{"deadline given", context.Background(), now.Add(500 * time.Millisecond), 500 * time.Millisecond},
+		} {
+			wctx, cancel, lead := c.writeContext(tc.ctx, tc.deadline)
+			if want := min(sendLead, tc.bound/2); lead != want {
+				t.Errorf("%s: lead %v, want %v", tc.name, lead, want)
+			}
+			if dl, _ := wctx.Deadline(); !dl.Equal(now.Add(tc.bound - lead)) {
+				t.Errorf("%s: deadline %v, want %v", tc.name, dl, now.Add(tc.bound-lead))
+			}
+			cancel()
+		}
+		expired, cancelExpired := context.WithDeadline(context.Background(), now.Add(-time.Second))
+		defer cancelExpired()
+		if _, cancel, lead := c.writeContext(expired, time.Time{}); lead != 0 {
+			t.Errorf("past bound: lead %v, want 0", lead)
+		} else {
+			cancel()
 		}
 	})
 }

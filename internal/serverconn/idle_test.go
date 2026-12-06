@@ -46,8 +46,10 @@ func TestReceive_IdleTimeout(t *testing.T) {
 			if !errors.Is(err, ErrIdle) || !errors.Is(err, context.DeadlineExceeded) {
 				t.Errorf("receive = %v, want ErrIdle", err)
 			}
-			if d := time.Since(start); d != time.Second+idleAbortTimeout {
-				t.Errorf("receive returned after %v, want IdleTimeout and the abort's bound", d)
+			// The ABRT's Send honours its deadline, which is sendLead
+			// before the abort's bound.
+			if d := time.Since(start); d != time.Second+idleAbortTimeout-sendLead {
+				t.Errorf("receive returned after %v, want IdleTimeout and the abort's bound less sendLead", d)
 			}
 			select {
 			case <-p.sends:

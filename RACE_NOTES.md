@@ -106,7 +106,7 @@ on it.
 | Server `SecurityEvents` (since v1.20.0) | observational, one events goroutine of the server, bounded queue (256) | no | server methods | none | dropped, counted (`Server.DroppedSecurityEvents`) | not waited for |
 | `iso.WithConnectionAuthorizer`, `tls.Config` callbacks | authorization: the listener's handshake goroutine | across connections | listener and server methods | the handshake deadline | 64 handshake places, 8 per peer: refused at once | `Listener.Close` does not wait; the goroutine lingers, counted (`ListenerStats.Lingering`), with its peer's share and no handshake place (since v1.20.0) |
 | `iso.WithLogger`, `iso.WithSecurityEvents` on a `Listener` (since v1.20.0) | observational, one events goroutine of the listener, bounded queue (256) | no | listener methods | none | dropped, counted (`ListenerStats.DroppedEvents`) | not waited for |
-| custom `Transport`, `TransportListener` | transport extension | as the library calls them | n/a | the context passed | n/a | `Close`/`Abort` close the transport first and wait for the reader's `Receive` and for `Transport.Close` within their context and `DrainTimeout`, then abandon them, accounted in `CloseStats`; `Shutdown` waits for a listener's `Close` within its bound |
+| custom `Transport`, `TransportListener` | transport extension | as the library calls them | n/a | the context passed | n/a | `Close`/`Abort` close the transport first and wait for the reader's `Receive` and for `Transport.Close` within their context and `DrainTimeout`, then abandon them, accounted in `CloseStats`; `Shutdown` waits for a listener's `Close` within its bound; the server closes a transport once, on a goroutine of its own, and waits for its `Close` at most 1 s after it started and within `Abort`'s or `Shutdown`'s bound, then abandons it, accounted in `Server.Abandoned` (since v1.26.0) |
 
 ### Server
 
@@ -127,6 +127,12 @@ on it.
   writer goroutine only once they hold it, so a skipped send leaves no
   goroutine. Every write is bounded by `ServerOptions.WriteTimeout`; an
   expired wait or write closes the transport.
+- **Transport close**: `serverconn.Conn` closes its transport once
+  (`closeOnce`), on a goroutine of its own; nothing is written once it
+  started. Waiters (`ServerConn.Abort`, `Shutdown`, a failed write, the
+  idle abort) wait for it within their bound; a timer abandons it 1 s
+  after it started. The `watchedCall` state CAS counts it once, whoever
+  abandons it.
 - **frsmTable**: per-connection file handle table with its own mutex;
   `closeAll` takes the handles out under it and calls `FileProvider.Close`
   after releasing it, with a bounded 10-second context.

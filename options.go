@@ -371,7 +371,6 @@ type MMSOptions struct {
 	// Zero means 30s. A negative value is an error of [NewClient] (and
 	// [DialOptions.Validate]); no value keeps such a request outstanding
 	// without a bound. Before v1.24.0 zero and a negative value kept it
-	// outstanding until it was answered; a large value such as 24h comes
-	// closest to that.
+	// outstanding until it was answered.
 	AbandonedRequestTimeout time.Duration
 }
