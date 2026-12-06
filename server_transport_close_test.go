@@ -86,7 +86,7 @@ func TestShutdown_TransportCloseHeldReturnsAtItsBound(t *testing.T) {
 				t.Errorf("Abandoned %d, AbandonedRunning %d at Shutdown's return; want the held Close counted: 1, 1", a, r)
 			}
 			select {
-			case <-served:
+			case <-served: //nolint:errcheck // only its return is awaited
 				serveReturned = true
 			default:
 				t.Error("Serve has not returned after Shutdown")
@@ -94,10 +94,10 @@ func TestShutdown_TransportCloseHeldReturnsAtItsBound(t *testing.T) {
 		}
 		st.free()
 		if !returned {
-			<-ret
+			<-ret //nolint:errcheck // only its return is awaited
 		}
 		if !serveReturned {
-			<-served
+			<-served //nolint:errcheck // only its return is awaited
 		}
 		synctest.Wait()
 		if a, r := srv.Abandoned(), srv.AbandonedRunning(); returned && (a != 1 || r != 0) {
@@ -131,7 +131,7 @@ func TestShutdown_BusyAssociationWithTransportCloseHeld(t *testing.T) {
 		go func() { ret <- srv.Shutdown(context.Background()) }()
 		returned := false
 		select {
-		case <-ret:
+		case <-ret: //nolint:errcheck // only its return is awaited
 			returned = true
 			if d := time.Since(start); d != time.Second {
 				t.Errorf("Shutdown returned after %v, want DrainTimeout (1s)", d)
@@ -153,9 +153,9 @@ func TestShutdown_BusyAssociationWithTransportCloseHeld(t *testing.T) {
 		close(handler)
 		st.free()
 		if !returned {
-			<-ret
+			<-ret //nolint:errcheck // only its return is awaited
 		}
-		<-served
+		<-served //nolint:errcheck // only its return is awaited
 		synctest.Wait()
 		if r := srv.AbandonedRunning(); r != 0 {
 			t.Errorf("AbandonedRunning %d after both returned, want 0", r)
@@ -208,7 +208,7 @@ func TestServerConnAbort_TransportCloseHeldBoundedAndCounted(t *testing.T) {
 				t.Errorf("Abandoned %d, AbandonedRunning %d; want 1, 1", a, r)
 			}
 			select {
-			case <-served:
+			case <-served: //nolint:errcheck // only its return is awaited
 				served = nil
 			default:
 				t.Error("Serve has not returned after Abort")
@@ -216,10 +216,10 @@ func TestServerConnAbort_TransportCloseHeldBoundedAndCounted(t *testing.T) {
 		}
 		st.free()
 		if !returned {
-			<-ret
+			<-ret //nolint:errcheck // only its return is awaited
 		}
 		if served != nil {
-			<-served
+			<-served //nolint:errcheck // only its return is awaited
 		}
 		synctest.Wait()
 		if r := srv.AbandonedRunning(); r != 0 {
@@ -268,7 +268,7 @@ func TestServer_FailedWriteWithTransportCloseHeld(t *testing.T) {
 		}
 		st.free()
 		if !returned {
-			<-served
+			<-served //nolint:errcheck // only its return is awaited
 		}
 		synctest.Wait()
 		if r := srv.AbandonedRunning(); r != 0 {
