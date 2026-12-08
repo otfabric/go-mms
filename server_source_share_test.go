@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"testing"
@@ -278,7 +279,7 @@ func TestServerOptions_MaxAssociationsLimit(t *testing.T) {
 	for _, tc := range []struct {
 		v        int
 		rejected bool
-	}{{MaxAssociationsLimit, false}, {MaxAssociationsLimit + 1, true}, {1 << 40, true}, {-1, false}, {0, false}} {
+	}{{MaxAssociationsLimit, false}, {MaxAssociationsLimit + 1, true}, {math.MaxInt, true}, {-1, false}, {0, false}} {
 		err := ServerOptions{MaxAssociations: tc.v}.Validate()
 		if got := errors.Is(err, ErrInvalidArgument); got != tc.rejected {
 			t.Errorf("MaxAssociations %d: Validate = %v, want rejected %v", tc.v, err, tc.rejected)
