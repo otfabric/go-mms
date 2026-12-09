@@ -2799,7 +2799,11 @@ func typeSpecToWire(ts TypeSpec) (pdu.TypeSpecWire, error) {
 	case ValueTypeUTCTime:
 		return pdu.TypeSpecWire{Tag: 17}, nil
 	case ValueTypeBinaryTime:
-		return pdu.TypeSpecWire{Tag: 12}, nil
+		// ISO 9506-2 clause 14.3 / IEC 61850-8-1 §8.1.3.6: binary-time [12]
+		// IMPLICIT BOOLEAN is TRUE for 6-octet TimeOfDay with date (Btime6 /
+		// EntryTime) and FALSE for 4-octet time-of-day only. Size == 4 selects
+		// the 4-octet form; Size == 6 (or unspecified 0) selects the 6-octet form.
+		return pdu.TypeSpecWire{Tag: 12, BinTimeFull: ts.Size != 4}, nil
 	case ValueTypeGeneralizedTime:
 		return pdu.TypeSpecWire{Tag: 11}, nil
 	case ValueTypeBCD:

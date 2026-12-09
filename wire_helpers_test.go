@@ -3,6 +3,7 @@
 package mms
 
 import (
+	"bytes"
 	"math"
 	"testing"
 	"time"
@@ -277,5 +278,66 @@ func TestExtractTypeSpecAndTypeSpecToWire(t *testing.T) {
 		Element: &TypeSpec{Type: ValueTypeReal},
 	}); err == nil {
 		t.Fatal("array element error")
+	}
+}
+
+func TestBinaryTimeTypeSpecWireSize(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       TypeSpec
+		wantFull bool
+		wantBER  []byte
+		wantSize int
+	}{
+		{
+			name:     "default_0_is_6_octet_btime6",
+			in:       TypeSpec{Type: ValueTypeBinaryTime},
+			wantFull: true,
+			wantBER:  []byte{0x8c, 0x01, 0xff},
+			wantSize: 6,
+		},
+		{
+			name:     "explicit_6_octet_btime6",
+			in:       TypeSpec{Type: ValueTypeBinaryTime, Size: 6},
+			wantFull: true,
+			wantBER:  []byte{0x8c, 0x01, 0xff},
+			wantSize: 6,
+		},
+		{
+			name:     "explicit_4_octet_time_only",
+			in:       TypeSpec{Type: ValueTypeBinaryTime, Size: 4},
+			wantFull: false,
+			wantBER:  []byte{0x8c, 0x01, 0x00},
+			wantSize: 4,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, err := typeSpecToWire(tc.in)
+			if err != nil {
+				t.Fatalf("typeSpecToWire: %v", err)
+			}
+			if w.BinTimeFull != tc.wantFull {
+				t.Fatalf("BinTimeFull = %v, want %v", w.BinTimeFull, tc.wantFull)
+			}
+			raw, err := pdu.EncodeTypeSpec(w)
+			if err != nil {
+				t.Fatalf("EncodeTypeSpec: %v", err)
+			}
+			if !bytes.Equal(raw, tc.wantBER) {
+				t.Fatalf("BER = %x, want %x", raw, tc.wantBER)
+			}
+			decoded, err := pdu.DecodeTypeSpec(raw)
+			if err != nil {
+				t.Fatalf("DecodeTypeSpec: %v", err)
+			}
+			back, err := typeSpecFromWire(decoded)
+			if err != nil {
+				t.Fatalf("typeSpecFromWire: %v", err)
+			}
+			if back.Type != ValueTypeBinaryTime || back.Size != tc.wantSize {
+				t.Fatalf("round-trip = %+v, want {Type:BinaryTime Size:%d}", back, tc.wantSize)
+			}
+		})
 	}
 }
