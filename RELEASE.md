@@ -1,5 +1,46 @@
 # go-mms Releases
 
+## v1.26.0
+
+**Date:** 2026-12-09
+**Previous release:** v1.25.0
+
+The server closes a custom `Transport` once, on a goroutine of its own, and waits for its `Close` only within a bound: `Server.Shutdown` returns by its bound, and `ServerConn.Abort` and an association whose write failed return at most 1 s after the `Close` started. A `Close` that has not returned then is counted in `Server.Abandoned` and `Server.AbandonedRunning`. A `Send` that returns when its context ends is no longer counted there. No option or zero value restores the behaviour before (otfabric/engineering ADR-0021; CONC-R01, CONC-R02). Minor: when `Shutdown` returns, and what `Abandoned` counts, change (see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1260)). No exported identifier is added or changed.
+
+### Breaking
+
+- **`Server.Shutdown` returns by its bound.** Before: each association's ABRT had a second of its own, also after the bound (the earlier of the context and `DrainTimeout`), and `Shutdown` then waited for the transport's `Close` without a bound; a custom `Transport` whose `Close` did not return held `Shutdown` past its context and `DrainTimeout`, uncounted. Now: the ABRT and the wait for the `Close` take at most 1 s and end with the bound, so an association still handling a request when the bound ends is closed without an ABRT. The `Close` runs on a goroutine of its own; one that has not returned at the end of the wait is abandoned, counted in `Abandoned`, and in `AbandonedRunning` until it returns. Who notices: servers whose `Shutdown` ends at its bound with a request still running (that peer sees the connection close instead of an ABRT), and servers on a custom `Transport` whose `Close` blocks (`Shutdown` now returns, and `Abandoned` counts the `Close`). Migration: none; watch `Abandoned` and `AbandonedRunning`.
+- **`ServerConn.Abort` and a failed write do not wait for a `Close` that does not return.** Before: `Abort`, a write that failed or was cut (on `Serve`'s goroutine or an unsolicited send's) and the timer of `Abort`'s context called a custom `Transport`'s `Close` and waited for it without a bound, holding `Serve` or the caller. Now: the transport is closed once, on a goroutine of its own, and nothing is written once its `Close` started. `Abort` waits for the `Close` until its context ends and at most 1 s after it started; a failed write waits that second. A `Close` that has not returned then is abandoned, counted in `Abandoned` and `AbandonedRunning`; `Abort` returns an error matching `context.DeadlineExceeded` (or its context's error). The idle abort of `IdleTimeout` closes the same way: its `Close` is abandoned 1 s after it started (before, 2 s after the abort started, together with the ABRT). Who notices: servers on a custom `Transport` whose `Close` blocks; code that expects the transport closed when `Serve` or `Abort` returns. Migration: make `Close` return; read `Abandoned` and `AbandonedRunning`.
+- **A `Send` that returns when its context ends is not counted in `Abandoned`.** Before: a custom `Transport`'s `Send` got the write's bound as its deadline and returned with it, so it nearly always lost the race with the bound and was counted, `iso.Listener` connections' included. Now: its context ends 20 ms before the write's bound (halfway, when less time is left); such a `Send` returns before the bound and is not counted. A `Send` that ignores its context is abandoned at the bound as before. Who notices: monitoring that reads `Abandoned` after write timeouts. Migration: none.
+
+### Fixed
+
+- `Server.Shutdown` waited without a bound for a custom `Transport`'s `Close`. `TestShutdown_TransportCloseHeldReturnsAtItsBound`.
+- `ServerConn.Abort` and `Serve` after a failed write waited without a bound for a custom `Transport`'s `Close`. `TestServerConnAbort_TransportCloseHeldBoundedAndCounted`, `TestServer_FailedWriteWithTransportCloseHeld`.
+- A `Send` that honoured its deadline was counted as abandoned. `TestWrite_SendHonouringItsDeadlineNotAbandoned`.
+- The client's end of an association left a second goroutine waiting for a `Transport.Close` that did not return, only to stop a timer. `TestReaderEnd_HeldTransportCloseLeavesOnlyItsGoroutine`.
+
+### Corrections
+
+- **Correction to v1.25.0.** Its Breaking entry on `Send` said "`iso.Listener` connections honour both", which reads as their writes not being counted; a `Send` of theirs cut by a write timeout was counted in `Abandoned` nearly always (fixed above). The documentation of `Shutdown` said it waits for application code within its context and at most `DrainTimeout`; it waited for a custom `Transport`'s `Close` without a bound, since v1.19.0 when that sentence was added (fixed above). v1.24.0's release notes and documentation said that a large `AbandonedRequestTimeout`, such as 24 h, comes closest to the behaviour before, with an example; that recommendation is withdrawn and removed from the `AbandonedRequestTimeout` documentation and docs/upgrading.md. No value restores the behaviour before v1.24.0.
+
+### Docs
+
+docs/upgrading.md (To v1.26.0; To v1.24.0 without the recommendation and its example), TIMEOUT_AND_CLOSE.md (Server response writes, Graceful shutdown, tested scenarios), LIMITS.md (the ABRT and `Close` in `Shutdown`, the server's transport `Close`), RACE_NOTES.md, TESTING.md (C1, C7, C10, C11), the documentation of `ServerConn.Abort`, `Server.Shutdown`, `Server.Abandoned` and `MMSOptions.AbandonedRequestTimeout`; docs/api.
+
+### Tests
+
+Deterministic with `testing/synctest`. Each of these fails at v1.25.0 by its assertion and passes now:
+
+- `TestShutdown_TransportCloseHeldReturnsAtItsBound` (at v1.25.0: "Shutdown (DrainTimeout 500ms) has not returned an hour later: it waits for the transport's Close without a bound; Abandoned 0"), `TestShutdown_BusyAssociationWithTransportCloseHeld` ("Shutdown has not returned an hour later").
+- `TestServerConnAbort_TransportCloseHeldBoundedAndCounted` ("Abort has not returned an hour later"), `TestServer_FailedWriteWithTransportCloseHeld` ("Serve has not returned an hour after a failed write").
+- `TestWrite_SendHonouringItsDeadlineNotAbandoned` (`internal/serverconn`; "abandoned 1, want 0").
+- `TestReaderEnd_HeldTransportCloseLeavesOnlyItsGoroutine` ("a goroutine waits for the held Close beside the one that runs it").
+
+New: `TestCloseWithin_HeldCloseAbandonedAtTheWaitsBound`, `TestCloseWithin_EndedContextLeavesTheCountToTheBound`, `TestCloseWithin_OnceWithItsResult`, `TestWriteContext` (`internal/serverconn`); `TestServe_GoexitBeforeTheConnectionClosesTheTransport`. Changed: `TestReceive_IdleAbortCloseIgnoringCancellation` (the `Close` is abandoned 1 s after it started), `TestReceive_IdleTimeout` (the ABRT's `Send` returns `sendLead` before its bound), `TestSendUnconfirmedWriteCarriesDeadline` (the `Send`'s deadline is at most `sendLead` before the caller's), `TestSendErrorsPropagate` (nothing is written once a failed write closed the transport).
+
+---
+
 ## v1.25.0
 
 **Date:** 2026-12-05

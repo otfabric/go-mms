@@ -198,6 +198,49 @@ func TestReaderEnd_HeldTransportCloseDoesNotHoldDone(t *testing.T) {
 	})
 }
 
+// TestReaderEnd_HeldTransportCloseLeavesOnlyItsGoroutine: while a
+// Transport's Close that the end of the association started does not
+// return, the only goroutine of the library left for it is the one that
+// runs it: no other waits for it. Before, a second goroutine waited for
+// the Close only to stop the DrainTimeout timer.
+func TestReaderEnd_HeldTransportCloseLeavesOnlyItsGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cl, sv := loopbackPair()
+		srv := NewServer(ServerOptions{})
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(context.Background(), sv) }()
+		tr := newCloseHeldTransport(cl)
+		c, err := NewClient(context.Background(), tr, DialOptions{DrainTimeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			tr.free()
+			_ = c.Close(context.Background())
+			<-served //nolint:errcheck // only its return is awaited
+		}()
+		tr.armed.Store(true)
+		_ = sv.Close() // the peer goes away
+		synctest.Wait()
+		<-tr.entered
+		// The goroutine that runs the Close names endTransport when
+		// closeConn is inlined; any other one waits beside it.
+		for _, g := range goroutinesWith("endTransport") {
+			if !strings.Contains(g, "closeHeldTransport") {
+				t.Errorf("a goroutine waits for the held Close beside the one that runs it:\n%s", g)
+			}
+		}
+		if n := len(goroutinesWith("closeHeldTransport")); n != 1 {
+			t.Errorf("%d goroutines in the held Close, want 1", n)
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if st := c.CloseStats(); st.Abandoned != 1 || st.Running != 1 {
+			t.Errorf("CloseStats at DrainTimeout = %+v, want the held Close abandoned and running", st)
+		}
+	})
+}
+
 // TestCloseOverdue: at the bound of endTransport a Close that has returned
 // is not counted, one that has not is.
 func TestCloseOverdue(t *testing.T) {

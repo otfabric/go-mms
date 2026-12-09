@@ -244,9 +244,10 @@ func TestServerCallbackNotReturningNormally(t *testing.T) {
 			if _, err := c.GetNameList(ctx, NameListRequest{ObjectClass: ObjectClassDomain, Scope: ObjectScopeVMD}); err != nil {
 				t.Fatalf("GetNameList after the failure: %v", err)
 			}
-			// The request event follows the write of the answer; the
-			// server reports it before it reads the next request, so it
-			// is there once GetNameList was answered.
+			// The request event follows the write of the answer and is
+			// handed to Metrics on the server's metrics lane: it is there
+			// once the lane was flushed.
+			srv.flushLanes()
 			failed := 0
 			ev.mu.Lock()
 			for _, r := range ev.requests {

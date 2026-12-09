@@ -1023,6 +1023,15 @@ func (s *Server) abandonServeLocked(sc *ServerConn) bool {
 // associations are aborted right away. Shutdown returns when every
 // [Server.Serve] has returned.
 //
+// Each abort, the ABRT and the wait for the transport's Close, takes at
+// most a second and ends with Shutdown's bound (below): an association
+// still handling a request when the bound ends is closed without an
+// ABRT. A custom [Transport]'s Close that has not returned at the end of
+// that wait is abandoned, counted in [Server.Abandoned] and
+// [Server.AbandonedRunning] until it returns, and Shutdown does not wait
+// for it (since v1.26.0; before, each ABRT had a second of its own after
+// the bound, and Shutdown waited for the Close without a bound).
+//
 // Shutdown waits for application code within ctx and at most
 // [ServerOptions.DrainTimeout] (default 5s), whichever ends first: no
 // context, also one without a deadline, makes it wait longer. When that
@@ -1141,9 +1150,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 				s.abandonServe(sc)
 				sc.endService(ErrServerClosed)
 			}
-			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-			defer cancel()
-			_ = sc.Abort(abortCtx)
+			abortWithin(sc, bound)
 			sc.endService(ErrServerClosed)
 		}(sc)
 	}
@@ -1164,14 +1171,22 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		// The caller's association is aborted last: its handlers' context,
 		// which may be ctx, ends now.
 		own.endService(ErrServerClosed)
-		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		_ = own.Abort(abortCtx)
-		cancel()
+		abortWithin(own, bound)
 		conns = append(conns, own)
 	}
 	s.logger.Info("mms: server shut down", "aborted", len(conns))
 	s.stopLanes(bound)
 	return err
+}
+
+// abortWithin aborts sc for Shutdown within bound: the ABRT and the wait
+// for the transport's Close take at most a second, and end with bound. A
+// Close that has not returned then is abandoned and counted in Abandoned
+// and AbandonedRunning (ServerConn.Abort).
+func abortWithin(sc *ServerConn, bound context.Context) {
+	abortCtx, cancel := context.WithTimeout(bound, time.Second)
+	defer cancel()
+	_ = sc.Abort(abortCtx)
 }
 
 // stopLanes ends the lanes of the Logger, the SecurityEvents and the
@@ -1223,9 +1238,16 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 //   - each call of a custom [Transport]'s Send that had not returned at
 //     the bound of its write ([ServerOptions.WriteTimeout], or the
 //     earlier deadline of an unsolicited send, or the 1s of the ABRT of
-//     [ServerOptions.IdleTimeout]), and each Close of the idle abort that
-//     had not returned 2s after it started (since v1.25.0): the
-//     association ends without waiting for it.
+//     [ServerOptions.IdleTimeout]) (since v1.25.0): the association ends
+//     without waiting for it. Since v1.26.0 the Send's context ends 20ms
+//     before that bound (or halfway, when less time is left), so a Send
+//     that returns when its context ends is not counted;
+//   - each Close of a custom Transport by [ServerConn.Abort], Shutdown,
+//     an idle abort or a failed write that had not returned when the
+//     wait for it ended: the bound of Abort or of Shutdown, and at most
+//     1s after the Close started, whether the server waits for it or not
+//     (since v1.26.0, before which such a Close outside the idle abort
+//     was waited for without a bound).
 //
 // Shutdown and the AssociationTimeout count a Serve once between them;
 // the join of ListenAndServe is a wait of its own and counts its
@@ -1235,8 +1257,8 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 // MaxAssociations slot until it returns; each abandoned Authorizer or
 // Transport call holds one place of MaxAssociations until it returns,
 // also after its association ended, so new associations are refused
-// while associations and such calls take every place. A Send that
-// returns just as its bound passes may be counted too. Before v1.23.0, a
+// while associations and such calls take every place. A Transport call
+// is counted once, however many waits for it end. Before v1.23.0, a
 // Serve outside a request and the calls on the lanes were not counted.
 func (s *Server) Abandoned() uint64 {
 	return s.abandoned.Load()
@@ -1459,6 +1481,15 @@ func (sc *ServerConn) listAssocVars(continueAfter string, maxNames int) servermo
 // Session ABORT SPDU) to the connected client and closes the connection.
 // The send is best-effort: the connection is closed even if it fails.
 // Returns [ErrServerConnClosed] if the connection was already closed.
+//
+// The transport's Close runs on a goroutine of its own, and nothing is
+// written once it started. Abort waits for it until ctx ends and at most
+// 1s after it started (since v1.26.0; before, without a bound): a Close
+// that has not returned then is abandoned, counted in [Server.Abandoned]
+// and [Server.AbandonedRunning] until it returns, and Abort returns an
+// error matching the bound's error, [context.DeadlineExceeded] for the
+// second. With ctx ended before the wait, Abort does not wait; the Close
+// is counted when it has not returned 1s after it started.
 func (sc *ServerConn) Abort(ctx context.Context) error {
 	sc.mu.RLock()
 	if sc.closed {
@@ -1472,13 +1503,16 @@ func (sc *ServerConn) Abort(ctx context.Context) error {
 	sc.aborted.Store(true)
 
 	// Close even if the send is stuck behind a slow peer.
-	stop := context.AfterFunc(ctx, func() { _ = sc.conn.Close() })
+	stop := context.AfterFunc(ctx, sc.conn.StartClose)
 	sendErr := sc.conn.SendAbort(ctx)
 	stop()
-	closeErr := sc.conn.Close()
+	// The transport's Close runs on a goroutine of its own; nothing is
+	// written after it started.
+	sc.conn.StartClose()
 	if sc.endService != nil {
 		sc.endService(ErrServerConnClosed)
 	}
+	closeErr := sc.conn.CloseWithin(ctx)
 	if sendErr != nil {
 		return sendErr
 	}
