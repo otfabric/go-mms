@@ -2,7 +2,7 @@
 
 ## v1.26.0
 
-**Date:** 2026-12-06
+**Date:** 2026-12-09
 **Previous release:** v1.25.0
 
 The server closes a custom `Transport` once, on a goroutine of its own, and waits for its `Close` only within a bound: `Server.Shutdown` returns by its bound, and `ServerConn.Abort` and an association whose write failed return at most 1 s after the `Close` started. A `Close` that has not returned then is counted in `Server.Abandoned` and `Server.AbandonedRunning`. A `Send` that returns when its context ends is no longer counted there. No option or zero value restores the behaviour before (otfabric/engineering ADR-0021; CONC-R01, CONC-R02). Minor: when `Shutdown` returns, and what `Abandoned` counts, change (see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1260)). No exported identifier is added or changed.
