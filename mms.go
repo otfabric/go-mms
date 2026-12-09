@@ -3470,7 +3470,11 @@ func typeSpecFromWire(ts pdu.TypeSpecWire) (TypeSpec, error) {
 	case 10: // visiblestring
 		return TypeSpec{Type: ValueTypeVisibleString, Size: ts.Size}, nil
 	case 12: // binarytime
-		return TypeSpec{Type: ValueTypeBinaryTime}, nil
+		size := 4
+		if ts.BinTimeFull {
+			size = 6
+		}
+		return TypeSpec{Type: ValueTypeBinaryTime, Size: size}, nil
 	case 16: // mmsstring
 		return TypeSpec{Type: ValueTypeMmsString, Size: ts.Size}, nil
 	case 17: // utctime

@@ -190,7 +190,7 @@ func valueCases() []valueCase {
 		{"NewMmsString", mms.TypeSpec{Type: mms.ValueTypeMmsString, Size: 32}, mms.NewMmsString("grüße"), mms.NewMmsString("日本")},
 		{"NewUTCTime", mms.TypeSpec{Type: mms.ValueTypeUTCTime}, mms.NewUTCTime(t0), mms.NewUTCTime(t0.Add(time.Hour))},
 		{"NewUTCTimeWithQuality", mms.TypeSpec{Type: mms.ValueTypeUTCTime}, mms.NewUTCTimeWithQuality(t0, 0x0a), mms.NewUTCTimeWithQuality(t0.Add(time.Minute), 0x8a)},
-		{"NewBinaryTime", mms.TypeSpec{Type: mms.ValueTypeBinaryTime}, mms.NewBinaryTime(t0.UnixMilli() + 123), mms.NewBinaryTime(time.Date(1984, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())},
+		{"NewBinaryTime", mms.TypeSpec{Type: mms.ValueTypeBinaryTime, Size: 6}, mms.NewBinaryTime(t0.UnixMilli() + 123), mms.NewBinaryTime(time.Date(1984, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())},
 		{"NewGeneralizedTime", mms.TypeSpec{Type: mms.ValueTypeGeneralizedTime}, mms.NewGeneralizedTime(t0), mms.NewGeneralizedTime(t0.Add(24 * time.Hour))},
 		{"NewBCD", mms.TypeSpec{Type: mms.ValueTypeBCD, Size: 8}, mms.NewBCD(1234), mms.NewBCD(98765)},
 		{"NewObjectIdentifier", mms.TypeSpec{Type: mms.ValueTypeObjectIdentifier}, mms.NewObjectIdentifier([]int{1, 0, 9506, 2, 1}), mms.NewObjectIdentifier([]int{2, 999, 3})},
