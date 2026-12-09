@@ -129,11 +129,14 @@ cross: ## Cross-compile without cgo for CROSS_PLATFORMS (build only, tests do no
 		CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/} go build $(PKGS) || exit 1; \
 	done
 
-test-armv7: ## Compile internal/pdu for linux/armv7 (catches 32-bit int overflows)
+test-armv7: ## Compile internal/pdu for linux/armv7 and type-check every package and test for linux/arm and linux/386 (catches 32-bit int overflows)
 	@echo "Compiling ./internal/pdu for GOOS=linux GOARCH=arm GOARM=7"
 	@tmp=$$(mktemp); \
 	GOOS=linux GOARCH=arm GOARM=7 go test -c -o "$$tmp" ./internal/pdu/; \
 	rc=$$?; rm -f "$$tmp"; exit $$rc
+	@echo "Type-checking all packages and tests for linux/arm and linux/386"
+	@GOOS=linux GOARCH=arm GOARM=7 go vet ./...
+	@GOOS=linux GOARCH=386 go vet ./...
 
 check: fmt tidy vet lint vuln test test-race test-noinline coverage fuzz-short test-armv7 docs-check ## Run all pre-commit checks
 
