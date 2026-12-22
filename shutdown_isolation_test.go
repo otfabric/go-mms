@@ -278,7 +278,7 @@ func TestClose_HandlerRunning_StillBoundsObservations(t *testing.T) {
 			t.Errorf("Close took %v, want its context (50ms) waiting for the held ConnectionClosed observation", d)
 		}
 		<-g.entered
-		if !c.obs.app.holdsAbandoned() {
+		if !c.obs.closedApp.holdsAbandoned() {
 			t.Error("the held ConnectionClosed observation is not accounted as abandoned")
 		}
 		close(g.open)

@@ -176,6 +176,24 @@ facts they detect as typed values
 The library adds no severity or schema: what a fact means for a site is the
 application's to say.
 
+### Security-event capacity
+
+Security facts have a queue, a goroutine and a loss count that log records, metrics
+and raw PDUs do not share
+([OBS-R03](https://github.com/otfabric/engineering/blob/main/standards/observability.md)):
+no number of those, and no `slog.Handler`, `Metrics` or `RawHook` that blocks, takes a
+fact's place or holds it back.
+
+| Facts | Admission | Saturation | Delivery | Shutdown |
+|---|---|---|---|---|
+| `ServerOptions.SecurityEvents` | 256 wait, for the whole server | the newest is dropped, `Server.DroppedSecurityEvents()` | in order, one at a time, on a goroutine of the server | `Shutdown` hands them over within its bound, discards the rest (same counter) and counts a call still running (`Abandoned`, `AbandonedRunning`) |
+| `iso.WithSecurityEvents` | 256 wait, for the listener | the newest is dropped, `ListenerStats.DroppedSecurityEvents` | in order, one at a time, on a goroutine of the listener | `Close` hands them over within the handshake timeout, discards the rest (same counter) and counts a call still running (`AbandonedEvents`) |
+| The client's `ConnectionClosed` observation (`Metrics.ObserveConnection`) | a place of its own; there is one per client | never dropped for want of a place | on a goroutine of its own, after the observations queued before it, for which it waits at most 1 s (half of `DrainTimeout` when that is less) | `Close` and `Abort` wait for it within their bound; past it, it is dropped (`ObservationStats.DroppedConnectionClosed`) or, when it runs, counted as abandoned (`CloseStats`) |
+
+A `SecurityEvents` function that blocks loses its own events, counted, and nothing
+else. The client reports no other security fact through a queue: a refused
+association is the error of `Dial`, and why an association ended is `Client.Err`.
+
 ```go
 srv := mms.NewServer(mms.ServerOptions{
     SecurityEvents: func(e mms.SecurityEvent) { /* return at once */ },
@@ -361,12 +379,13 @@ counters, and counts a call still running in `Server.Abandoned()` and
 `Shutdown` are dropped, counted.
 
 An `iso.Listener` hands its records (`iso.WithLogger`) and its security events
-(`iso.WithSecurityEvents`) to the application on a goroutine of its own, in order,
-after the connection was closed and its handshake place given back; 256 wait, and
-`ListenerStats.DroppedEvents` counts those dropped (since v1.20.0). `Close` hands
-over what is queued within the handshake timeout, then discards the rest, counted
-in `DroppedEvents`, and counts a call still running in
-`ListenerStats.AbandonedEvents` and `AbandonedEventsRunning` (since v1.23.0).
+(`iso.WithSecurityEvents`) to the application on two goroutines of its own, each in
+order, after the connection was closed and its handshake place given back; 256 of
+each wait, and `ListenerStats.DroppedLogRecords` and `DroppedSecurityEvents` count
+those dropped (`DroppedEvents` is their sum). Before v1.27.0 both shared one queue
+and one goroutine. `Close` hands over what is queued within the handshake timeout,
+then discards the rest, counted in the same counters, and counts a call still running
+in `ListenerStats.AbandonedEvents` and `AbandonedEventsRunning` (since v1.23.0).
 
 #### Client — Debug Level
 
@@ -553,7 +572,7 @@ observation goroutine (`DialOptions.ObservationQueue`), each with a copy of the
 payload that the hook owns: a hook that blocks (writing to a file or a pipe)
 holds neither the reader nor the goroutine that wrote the PDU. The PDUs of the
 orderly release that `Close` makes are delivered too, before the
-ConnectionClosed observation. A full queue drops payloads, counted in
+ConnectionClosed observation, which waits for them at most 1 s (since v1.27.0). A full queue drops payloads, counted in
 `Client.ObservationStats().Dropped`: a capture tool compares that count before
 and after what it captured. Because delivery is asynchronous, the hook may see a
 request's PDUs after the request returned; call `Client.FlushObservations` to

@@ -33,8 +33,13 @@ const defaultHandshakeTimeout = 10 * time.Second
 // waiting for Accept do not count: maxAdmitted limits them, and one beyond
 // it is closed after its handshake. A handshake goroutine still running
 // after its opening ended at its deadline or at Close (lingering) keeps
-// no handshake place, only its peer's share.
+// no handshake place, only its peer's share and one of maxOpen: that many
+// connections handshake or linger together, so code that never returns
+// keeps a finite number of goroutines however many peers reconnect. Up to
+// maxOpen-maxPendingHandshakes may linger with every handshake place still
+// usable.
 const (
+	maxOpen              = 128
 	maxPendingHandshakes = 64
 	maxPendingPerPeer    = 8
 	maxAdmitted          = 64
@@ -76,26 +81,43 @@ type ListenerStats struct {
 	// that has not returned. Each keeps its peer's share until it returns,
 	// so a peer has at most 8; none keeps a handshake place. Since
 	// v1.16.0; before v1.20.0 at most 64 lingered and a further opening
-	// that reached its deadline kept its handshake place.
+	// that reached its deadline kept its handshake place. Since v1.27.0
+	// at most 128 connections are handshaking or lingering together
+	// (RefusedLingering), so at most 128 linger.
 	Lingering int
+	// RefusedLingering counts connections closed when they were accepted
+	// because 128 connections were handshaking or lingering: application
+	// code that does not return (see Lingering) has used up the listener's
+	// budget. Since v1.27.0.
+	RefusedLingering uint64
 	// LingeringTotal counts the handshake goroutines counted in
 	// Lingering, whether or not they have returned since: those whose
 	// opening ended at its deadline (also counted in TimedOut) and those
 	// whose opening [Listener.Close] ended. It only grows. Since v1.25.0.
 	LingeringTotal uint64
-	// DroppedEvents counts the log records and [SecurityEvent]s of the
-	// listener that were not handed to the application: 256 were queued,
-	// or the handler or function called runtime.Goexit or a log handler
-	// panicked. Since v1.20.0. Since v1.23.0 it also counts those that
-	// [Listener.Close] discarded when it stopped waiting for them, and
-	// those after Close.
+	// DroppedEvents is the sum of DroppedLogRecords and
+	// DroppedSecurityEvents. Since v1.20.0.
 	DroppedEvents uint64
-	// AbandonedEvents counts the calls of the log handler or of the
+	// DroppedLogRecords counts the log records of the listener that were
+	// not handed to the handler of [WithLogger]: 256 were queued, the
+	// handler panicked or called runtime.Goexit, [Listener.Close]
+	// discarded them when it stopped waiting, or they came after Close.
+	// Since v1.27.0; before, DroppedEvents counted them together with the
+	// security events.
+	DroppedLogRecords uint64
+	// DroppedSecurityEvents counts the [SecurityEvent]s that were not
+	// handed to the function of [WithSecurityEvents]: 256 were queued, the
+	// function called runtime.Goexit, Close discarded them when it stopped
+	// waiting, or they came after Close. Log records never take their
+	// places. Since v1.27.0.
+	DroppedSecurityEvents uint64
+	// AbandonedEvents counts the calls of the log handler and of the
 	// SecurityEvents function that [Listener.Close] stopped waiting for
 	// while they ran. It only grows. Since v1.23.0.
 	AbandonedEvents uint64
 	// AbandonedEventsRunning is the number of the calls counted in
-	// AbandonedEvents that still run now (zero or one). Since v1.23.0.
+	// AbandonedEvents that still run now: at most one of the log handler
+	// and one of the SecurityEvents function. Since v1.23.0.
 	AbandonedEventsRunning int
 }
 
@@ -117,14 +139,23 @@ type ListenerStats struct {
 // back, even while a connection authorizer or a tls.Config callback is
 // still running on it; what the callback returns later is discarded. Its
 // goroutine lingers until the callback returns, counted in
-// [ListenerStats.Lingering] and [ListenerStats.LingeringTotal], and keeps its peer's share, never a
-// handshake place.
+// [ListenerStats.Lingering] and [ListenerStats.LingeringTotal], and keeps
+// its peer's share, never a handshake place. At most 128 connections are
+// handshaking or lingering together: with more than 64 lingering, fewer
+// than 64 handshake, and with 128 every new connection is closed when it
+// is accepted, counted in [ListenerStats.RefusedLingering], until a
+// callback returns (since v1.27.0; before, only a peer's share bounded the
+// lingering goroutines).
 //
 // The listener's log records ([WithLogger]) and [SecurityEvent]s
-// ([WithSecurityEvents]) are handed to the application on a goroutine of
-// their own, in order, at most 256 queued; one beyond is dropped and
-// counted in [ListenerStats.DroppedEvents]. A handler or function that
-// blocks holds no handshake place and no other connection.
+// ([WithSecurityEvents]) are handed to the application on two goroutines
+// of their own, each in order, at most 256 of each queued; one beyond is
+// dropped and counted in [ListenerStats.DroppedLogRecords] or
+// [ListenerStats.DroppedSecurityEvents]. A handler or function that blocks
+// holds no handshake place, no other connection and not the other one:
+// neither a log handler that blocks nor any number of log records delays
+// or drops a security event (since v1.27.0; before, both shared one queue
+// and one goroutine). There is no order between a record and an event.
 //
 // Listener implements [mms.TransportListener].
 type Listener struct {
@@ -142,19 +173,23 @@ type Listener struct {
 	// lingeringTotal counts the openings that expired (ListenerStats.LingeringTotal).
 	lingeringTotal atomic.Uint64
 
-	// events runs the log records and SecurityEvents of the listener;
-	// log queues its records there (nil without WithLogger).
+	// events runs the SecurityEvents of the listener and logs its log
+	// records, each on a goroutine of its own: a log handler that blocks
+	// never holds an event back. log queues its records in logs (nil
+	// without WithLogger).
 	events lane.Lane
+	logs   lane.Lane
 	log    *slog.Logger
 
 	peerMu sync.Mutex           // taken after a slot's mu, never before
 	peers  map[netip.Prefix]int // handshaking and lingering connections per peer
+	open   int                  // handshaking and lingering connections, at most maxOpen
 
-	refusedCapacity, refusedPeer, refusedAdmitted, timedOut atomic.Uint64
-	done                                                    chan struct{} // closed when the accept loop stops
-	err                                                     error         // why the accept loop stopped; set before done is closed
-	closeOnce                                               sync.Once
-	closed                                                  chan struct{}
+	refusedCapacity, refusedPeer, refusedLingering, refusedAdmitted, timedOut atomic.Uint64
+	done                                                                      chan struct{} // closed when the accept loop stops
+	err                                                                       error         // why the accept loop stopped; set before done is closed
+	closeOnce                                                                 sync.Once
+	closed                                                                    chan struct{}
 
 	mu         sync.Mutex
 	started    bool           // the accept loop was started
@@ -196,7 +231,7 @@ func NewListener(ln net.Listener, opts ...Option) *Listener {
 		closed:   make(chan struct{}),
 	}
 	if lg := l.opts.logger; lg != nil {
-		l.log = slog.New(lane.NewHandler(lg.Handler(), &l.events))
+		l.log = slog.New(lane.NewHandler(lg.Handler(), &l.logs))
 	}
 	return l
 }
@@ -269,41 +304,58 @@ func (l *Listener) acceptLoop() {
 	}
 }
 
-// reserve takes a handshake place for conn, and a share of its peer when
-// it has one, and makes Close wait for its goroutine. It reports false,
-// counted, when either is taken up.
+// reserve takes a handshake place for conn, a share of its peer when it
+// has one and a place among the handshaking and lingering connections, and
+// makes Close wait for its goroutine. It reports false, counted, when one
+// of them is taken up.
 func (l *Listener) reserve(conn net.Conn) (*slot, bool) {
 	s := &slot{l: l, done: make(chan struct{}), expired: make(chan struct{})}
 	s.peer, s.hasPeer = peerPrefix(conn.RemoteAddr())
-	if s.hasPeer {
-		l.peerMu.Lock()
-		if l.peers[s.peer] >= maxPendingPerPeer {
-			l.peerMu.Unlock()
-			l.refusedPeer.Add(1)
-			return nil, false
-		}
-		l.peers[s.peer]++
-		l.peerMu.Unlock()
+	if refused := l.openConn(s); refused != nil {
+		refused.Add(1)
+		return nil, false
 	}
 	select {
 	case l.pending <- struct{}{}:
 	default:
-		if s.hasPeer {
-			l.unpeer(s.peer)
-		}
+		l.closeConn(s)
 		l.refusedCapacity.Add(1)
 		return nil, false
 	}
-	s.place, s.share, s.waited = true, s.hasPeer, true
+	s.place, s.share, s.waited = true, true, true
 	l.handshakes.Add(1)
 	return s, true
 }
 
-func (l *Listener) unpeer(peer netip.Prefix) {
+// openConn counts the connection of s among those handshaking or
+// lingering, in all and for its peer; it returns the counter of the
+// refusal when a bound is reached, counting nothing.
+func (l *Listener) openConn(s *slot) (refused *atomic.Uint64) {
 	l.peerMu.Lock()
 	defer l.peerMu.Unlock()
-	if l.peers[peer]--; l.peers[peer] == 0 {
-		delete(l.peers, peer)
+	if s.hasPeer && l.peers[s.peer] >= maxPendingPerPeer {
+		return &l.refusedPeer
+	}
+	if l.open >= maxOpen {
+		return &l.refusedLingering
+	}
+	l.open++
+	if s.hasPeer {
+		l.peers[s.peer]++
+	}
+	return nil
+}
+
+// closeConn undoes openConn.
+func (l *Listener) closeConn(s *slot) {
+	l.peerMu.Lock()
+	defer l.peerMu.Unlock()
+	l.open--
+	if !s.hasPeer {
+		return
+	}
+	if l.peers[s.peer]--; l.peers[s.peer] == 0 {
+		delete(l.peers, s.peer)
 	}
 }
 
@@ -343,7 +395,7 @@ type slot struct {
 	mu        sync.Mutex // guards the fields below
 	state     slotState
 	place     bool // holds a handshake place
-	share     bool // holds a share of its peer
+	share     bool // counted among the listener's open connections and its peer's
 	lingering bool // counted in the listener's lingering goroutines
 	waited    bool // counted in the listener's handshakes
 }
@@ -419,7 +471,7 @@ func (s *slot) releasePlaceLocked() {
 func (s *slot) releaseShareLocked() {
 	if s.share {
 		s.share = false
-		s.l.unpeer(s.peer)
+		s.l.closeConn(s)
 	}
 }
 
@@ -441,6 +493,7 @@ func (s *slot) exit() {
 
 // Stats returns the counters of the listener. Since v1.15.0.
 func (l *Listener) Stats() ListenerStats {
+	logs, events := l.logs.Dropped(), l.events.Dropped()
 	return ListenerStats{
 		Handshaking:     len(l.pending),
 		Admitted:        len(l.admitted),
@@ -450,10 +503,14 @@ func (l *Listener) Stats() ListenerStats {
 		TimedOut:        l.timedOut.Load(),
 		Lingering:       int(l.lingering.Load()),
 		LingeringTotal:  l.lingeringTotal.Load(),
-		DroppedEvents:   l.events.Dropped(),
 
-		AbandonedEvents:        l.events.Abandoned(),
-		AbandonedEventsRunning: l.events.Running(),
+		RefusedLingering:      l.refusedLingering.Load(),
+		DroppedEvents:         logs + events,
+		DroppedLogRecords:     logs,
+		DroppedSecurityEvents: events,
+
+		AbandonedEvents:        l.events.Abandoned() + l.logs.Abandoned(),
+		AbandonedEventsRunning: l.events.Running() + l.logs.Running(),
 	}
 }
 
@@ -614,9 +671,10 @@ func (l *Listener) logWarn(msg string, conn net.Conn, err error) {
 // them until they return. A blocked [Listener.Accept] returns an error.
 //
 // Close then hands the queued log records and SecurityEvents to the
-// application within the handshake timeout ([WithHandshakeTimeout]).
+// application, both within one handshake timeout ([WithHandshakeTimeout]).
 // What is still queued then is discarded, counted in
-// [ListenerStats.DroppedEvents], and a call still running is abandoned,
+// [ListenerStats.DroppedLogRecords] and
+// [ListenerStats.DroppedSecurityEvents], and a call still running is abandoned,
 // counted in [ListenerStats.AbandonedEvents]; nothing queued is handed
 // over after Close returned (since v1.23.0). Records and events after
 // Close are dropped, counted. Close is idempotent.
@@ -636,7 +694,9 @@ func (l *Listener) Close() error {
 		l.handshakes.Wait()
 		ctx, cancel := context.WithTimeout(context.Background(), l.handshakeTimeout())
 		defer cancel()
+		// The events first: a panic of the function is still logged.
 		l.events.Stop(ctx)
+		l.logs.Stop(ctx)
 	})
 	if errors.Is(err, net.ErrClosed) {
 		return nil

@@ -1608,8 +1608,10 @@ type CloseStats struct {
 	// Abort stopped waiting for while they still ran: an application
 	// callback on a delivery goroutine, the reader in a [Transport]'s
 	// Receive that had not returned, or a Transport's Close that had not
-	// returned; and the Transport's Send calls that had not returned at
-	// [DialOptions.SendTimeout], also before Close or Abort was called.
+	// returned; the Transport's Send calls that had not returned at
+	// [DialOptions.SendTimeout], also before Close or Abort was called; and
+	// the Receive of Close's release that had not returned at its bound
+	// (since v1.27.0).
 	Abandoned uint64
 
 	// Running is the number of the abandoned goroutines that still run
@@ -2773,7 +2775,7 @@ The client never calls observational application code on its reader goroutine or
   - Observations are delivered one at a time, in the order they were queued: calls never overlap. Both directions of the RawHook share the queue: a PDU is queued after its write or as soon as it was read, so a response may be delivered before the request it answers when the two cross.
   - The RawHook receives a copy of each payload that it owns. A log record keeps the values it was given; an error or other value with methods is formatted when the record is delivered.
   - The reader logs a record only at LogLevel or above, decided by the client without calling the handler's Enabled; the delivery goroutine then calls Enabled and Handle.
-  - The ConnectionClosed observation is delivered after [Client.Done](#func-client-done) is closed, possibly after Close or Abort returned. It is the last observation of the association; only the records of Close and Abort may follow it. The send-side RawHook observation of a PDU whose write started before the reader ended is delivered before it, also when the writer queues it after the reader ended; the RawHook observations of the release that Close makes after the Conclude, once the reader stopped reading (the RLRQ and its RLRE), are delivered before it too.
+  - The ConnectionClosed observation is delivered after [Client.Done](#func-client-done) is closed, possibly after Close or Abort returned, on a goroutine of its own that starts when the association ends: a callback that blocks does not hold it back, and no observation takes its place. It waits for the observations queued before it at most 1s (half of [DialOptions.DrainTimeout](#func-dialoptions-draintimeout) when that is less), and not at all once Abort stopped waiting for a running callback; within that wait it is the last observation of the association, which only the records of Close and Abort may follow. Past it, it is delivered while the others go on, so a [Metrics](#type-metrics) method may then run at the same time as a RawHook or a log handler. Before v1.27.0 it always waited, however long a callback blocked. The send-side RawHook observation of a PDU whose write started before the reader ended is delivered before it, also when the writer queues it after the reader ended; the RawHook observations of the release that Close makes after the Conclude, once the reader stopped reading (the RLRQ and its RLRE), are delivered before it too.
   - A callback that panics is recovered (a panicking log handler is counted as dropped); one that calls runtime.Goexit ends only the delivery goroutine, which the client restarts, and is counted in [ObservationStats.Exited](#func-observationstats-exited). The record of that recovery is queued like any other: the goroutine that ends calls no handler.
   - The callbacks may call any method of the client, Close and Abort included.
 
@@ -2793,6 +2795,11 @@ type ObservationStats struct {
 	// Close or Abort (also counted in [CloseStats.DiscardedObservations]);
 	// and log records whose handler panicked.
 	Dropped uint64
+	// DroppedConnectionClosed is the number of ConnectionClosed
+	// observations not delivered (zero or one), also counted in Dropped:
+	// Close or Abort stopped waiting before it was, or gave up the reader
+	// that makes it. Since v1.27.0.
+	DroppedConnectionClosed uint64
 	// Exited is the number of observation callbacks that called
 	// runtime.Goexit.
 	Exited uint64
@@ -3406,6 +3413,18 @@ type Server struct {
 	// still run and hold a place of maxAssociations (abandonWork);
 	// guarded by connsMu.
 
+	// heldReceives is the number of Serve calls whose custom Transport's
+	// Receive had not returned a second after the association timeout
+	// closed the transport (abandonReceive); each holds a place of
+	// maxAssociations until its Receive returns. heldCloses is the part of
+	// held that are Transport Close calls: while it reaches
+	// maxAssociations, ListenAndServe accepts nothing (waitCloses), and
+	// closesChanged, when not nil, is closed when it goes down or Shutdown
+	// starts. Guarded by connsMu.
+
+	// listenerCloses is the number of abandoned listener Close calls that
+	// have not returned yet (listenerClose).
+
 	// authorizeTimeout is ServerOptions.AuthorizeTimeout resolved; the
 	// auth counters are AuthorizerStats.
 
@@ -3455,9 +3474,11 @@ Abandoned returns how many waits for application code the server gave up so far.
   - each Serve goroutine that [Server.ListenAndServe](#func-server-listenandserve) left inside application code after [ServerOptions.ServeJoinTimeout](#func-serveroptions-servejointimeout);
   - each call of the [Authorizer](#type-authorizer) that had not returned at [ServerOptions.AuthorizeTimeout](#func-serveroptions-authorizetimeout), or when Shutdown or the end of its association ended the wait (since v1.25.0; see [Server.AuthorizerStats](#func-server-authorizerstats));
   - each call of a custom [Transport](#type-transport)'s Send that had not returned at the bound of its write ([ServerOptions.WriteTimeout](#func-serveroptions-writetimeout), or the earlier deadline of an unsolicited send, or the 1s of the ABRT of [ServerOptions.IdleTimeout](#func-serveroptions-idletimeout)) (since v1.25.0): the association ends without waiting for it. Since v1.26.0 the Send's context ends 20ms before that bound (or halfway, when less time is left), so a Send that returns when its context ends is not counted;
-  - each Close of a custom Transport by [ServerConn.Abort](#func-serverconn-abort), Shutdown, an idle abort or a failed write that had not returned when the wait for it ended: the bound of Abort or of Shutdown, and at most 1s after the Close started, whether the server waits for it or not (since v1.26.0, before which such a Close outside the idle abort was waited for without a bound).
+  - each Close of a custom Transport by [ServerConn.Abort](#func-serverconn-abort), Shutdown, an idle abort or a failed write that had not returned when the wait for it ended: the bound of Abort or of Shutdown, and at most 1s after the Close started, whether the server waits for it or not (since v1.26.0, before which such a Close outside the idle abort was waited for without a bound); since v1.27.0 also the Close with which ListenAndServe ends every connection;
+  - each Serve whose custom Transport's Receive, waiting for the association request, had not returned 1s after the AssociationTimeout or the end of its context closed the transport (since v1.27.0);
+  - a listener Close that ListenAndServe stopped waiting for at ServeJoinTimeout (since v1.27.0).
 
-Shutdown and the AssociationTimeout count a Serve once between them; the join of ListenAndServe is a wait of its own and counts its goroutines again, and a Serve that Shutdown stopped waiting for while it waited for an Authorizer is counted again when the Authorizer call is abandoned. Each abandoned Serve keeps its association's MaxAssociations slot until it returns; each abandoned Authorizer or Transport call holds one place of MaxAssociations until it returns, also after its association ended, so new associations are refused while associations and such calls take every place. A Transport call is counted once, however many waits for it end. Before v1.23.0, a Serve outside a request and the calls on the lanes were not counted.
+Shutdown and the AssociationTimeout count a Serve once between them; the join of ListenAndServe is a wait of its own and counts its goroutines again, and a Serve that Shutdown stopped waiting for while it waited for an Authorizer is counted again when the Authorizer call is abandoned. Each abandoned Serve keeps its association's MaxAssociations slot until it returns; each abandoned Authorizer or Transport call holds one place of MaxAssociations until it returns, also after its association ended, so new associations are refused while associations and such calls take every place. A Transport call is counted once, however many waits for it end. While Transport Close calls alone hold every place, ListenAndServe accepts no connection, and while such Receive calls do, a connection is refused before it is read (since v1.27.0). Before v1.23.0, a Serve outside a request and the calls on the lanes were not counted.
 
 #### func (Server) AbandonedRunning
 
@@ -3465,7 +3486,7 @@ Shutdown and the AssociationTimeout count a Serve once between them; the join of
 func (s *Server) AbandonedRunning() int
 ```
 
-AbandonedRunning returns how many of the Serve calls, lane calls, Authorizer calls and Transport calls counted in [Server.Abandoned](#func-server-abandoned) are still running now; it goes down as each one returns. Since v1.23.0; the Authorizer and Transport calls since v1.25.0.
+AbandonedRunning returns how many of the Serve calls, lane calls, Authorizer calls, Transport calls and (since v1.27.0) listener Close calls counted in [Server.Abandoned](#func-server-abandoned) are still running now; it goes down as each one returns. Since v1.23.0; the Authorizer and Transport calls since v1.25.0.
 
 #### func (Server) AuthorizerStats
 
@@ -3542,11 +3563,13 @@ ListenAndServe accepts connections from the given listener and serves each one i
 Ownership:
 
   - ListenAndServe takes ownership of the listener and closes it on return. The caller must not close the listener separately.
-  - Each accepted transport is closed automatically when its Serve goroutine finishes (via deferred Close).
+  - Each accepted transport is closed automatically when its Serve goroutine finishes: once, on a goroutine of its own, waited for at most 1s and then counted ([Server.Abandoned](#func-server-abandoned)), holding a place of [ServerOptions.MaxAssociations](#func-serveroptions-maxassociations) until it returns. While such calls hold every place, no connection is accepted (since v1.27.0).
+
+A panic of a [Transport](#type-transport) method ends that connection, logged, with an error matching ErrCallbackFailed (since v1.27.0; before, it ended the process).
 
 Each accepted connection is handled by [Server.Serve](#func-server-serve) in its own goroutine. Connection-level serve errors are logged but do not stop the accept loop. Temporary accept errors (e.g. transient network issues) are retried after a delay that starts at 5ms, doubles up to 1s and starts again after a successful Accept; they are logged at Warn at most once per second, with the number of errors not logged since. An error matching [net.ErrClosed](https://pkg.go.dev/net#ErrClosed) and other fatal accept errors stop the server: the connections it accepted are ended as by a cancelled ctx.
 
-ListenAndServe returns when every Serve goroutine it started has returned; after a [Server.Shutdown](#func-server-shutdown), when Shutdown has ended them. It waits at most [ServerOptions.ServeJoinTimeout](#func-serveroptions-servejointimeout) (5s by default) for a Serve goroutine still inside application code (a handler, Variable or provider that does not return), and then returns without it.
+ListenAndServe returns when every Serve goroutine it started has returned; after a [Server.Shutdown](#func-server-shutdown), when Shutdown has ended them. It waits at most [ServerOptions.ServeJoinTimeout](#func-serveroptions-servejointimeout) (5s by default) for a Serve goroutine still inside application code (a handler, Variable or provider that does not return) and for the listener's Close (since v1.27.0), and then returns without them, counted.
 
 A Server whose options [ServerOptions.Validate](#func-serveroptions-validate) refuses accepts nothing: ListenAndServe closes ln and returns that error at once.
 
@@ -3637,6 +3660,10 @@ type ServerConn struct {
 	// Abort was called
 	// abandonedServe is set when the server stopped waiting for this
 	// Serve while it ran (abandonServe); set and read under connsMu.
+
+	// receiving is set while Serve waits for the AARQ in the transport's
+	// Receive; heldReceive when abandonReceive gave that wait up. Both
+	// under connsMu.
 
 	// endService cancels the context of the association's handlers, with
 	// its cause; set before the association is registered.

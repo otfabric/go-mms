@@ -1030,7 +1030,9 @@ var ErrDecisionEnded error
   address or an IPv6 /64), so a silent peer never blocks `Accept`. At the deadline a
   connection is closed and its handshake place given back even while a connection
   authorizer or `tls.Config` callback still runs (`ListenerStats.TimedOut`,
-  `ListenerStats.Lingering`; `LingeringTotal`, since v1.25.0, counts them cumulatively).
+  `ListenerStats.Lingering`; `LingeringTotal`, since v1.25.0, counts them cumulatively). At most 128 connections are
+  handshaking or lingering together; `ListenerStats.RefusedLingering` counts those closed
+  beyond it (since v1.27.0).
   For clients, bound the handshake with the `ctx` of `Dial`/`DialTCP`.
 - `WithConnectionAuthorizer` asks `f` for each accepted connection after the TLS
   handshake and the listener's class 0 and called-selector checks, before the CC is
@@ -1041,11 +1043,11 @@ var ErrDecisionEnded error
   set.
 - `WithSecurityEvents` reports handshakes that failed, connections refused and
   callbacks that called `runtime.Goexit`, on a goroutine of the listener's own, in
-  order, with the listener's log records (since v1.20.0; before, synchronously on the
-  handshake goroutine). At most 256 wait; `ListenerStats.DroppedEvents` counts those
-  dropped. A handshake goroutine that lingers past its deadline keeps no handshake
+  order (since v1.20.0; before, synchronously on the handshake goroutine), apart from
+  the listener's log records (since v1.27.0). At most 256 wait;
+  `ListenerStats.DroppedSecurityEvents` counts those dropped. A handshake goroutine that lingers past its deadline keeps no handshake
   place (since v1.20.0). `Listener.Close` hands over what is queued within the
-  handshake timeout, then discards the rest (`DroppedEvents`) and counts a call still
+  handshake timeout, then discards the rest (same counter) and counts a call still
   running (`ListenerStats.AbandonedEvents`, `AbandonedEventsRunning`; since v1.23.0).
 - `WithHandshakeTimeout`: zero means 10 s. A negative value is refused (since
   v1.24.0): `Listen`, `Dial` and `DialTCP` return an error matching
@@ -1107,9 +1109,10 @@ const (
 The observation queue runs the observational application code that would
 otherwise run on the client's reader goroutine, or on the goroutine that writes a
 PDU, on one goroutine of the client with a bounded, ordered queue: the `RawHook` in
-both directions, the ConnectionClosed observation of `Metrics`, the
+both directions, the
 `ReportDropObserver` and the records of the reader, of `Close` and `Abort` and of the
-client's timers. Since v1.18.0 the client has
+client's timers. The ConnectionClosed observation of `Metrics` follows them on a
+goroutine of its own, after at most 1 s (since v1.27.0). Since v1.18.0 the client has
 it whenever a `RawHook`, `Metrics` or `Logger` is set, and no option turns it off:
 one of these that blocks holds neither the responses nor `Client.Done`. A full
 queue drops, counted in `ObservationStats.Dropped`. `FlushObservations` is a

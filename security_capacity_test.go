@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MIT
+
+package mms
+
+import (
+	"context"
+	"log/slog"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// heldLog is a slog.Handler that blocks until hold is closed.
+type heldLog struct{ hold chan struct{} }
+
+func (h heldLog) Enabled(context.Context, slog.Level) bool  { <-h.hold; return true }
+func (h heldLog) Handle(context.Context, slog.Record) error { return nil }
+func (h heldLog) WithAttrs([]slog.Attr) slog.Handler        { return h }
+func (h heldLog) WithGroup(string) slog.Handler             { return h }
+
+// heldRequestMetrics blocks in ObserveRequest until hold is closed.
+type heldRequestMetrics struct {
+	NopMetrics
+	hold chan struct{}
+}
+
+func (m heldRequestMetrics) ObserveRequest(RequestEvent) { <-m.hold }
+
+func allowAll(context.Context, AuthorizationRequest) error { return nil }
+
+// OBS-R03: on the server, a Logger and a Metrics that both block neither
+// delay nor drop a security event; each loss is counted apart.
+func TestServer_BlockedLoggerAndMetricsDoNotHoldSecurityEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hold := make(chan struct{})
+		var events atomic.Int64
+		srv := NewServer(ServerOptions{
+			Logger: slog.New(heldLog{hold}), Metrics: heldRequestMetrics{hold: hold}, Authorize: allowAll,
+			SecurityEvents: func(SecurityEvent) { events.Add(1) },
+		})
+		srv.HandleIdentify(identifyAnything)
+		c, served := serveLoopback(t, srv, DialOptions{})
+		const n = 1000
+		for range n {
+			if _, err := c.Identify(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		// One decision per request, the authentication or acceptance before.
+		if got := events.Load(); got < n || srv.DroppedSecurityEvents() != 0 {
+			t.Errorf("%d security events delivered, %d dropped, while the Logger and Metrics block; want %d or more, none dropped", got, srv.DroppedSecurityEvents(), n)
+		}
+		if srv.DroppedLogRecords() == 0 || srv.DroppedMetricsEvents() == 0 {
+			t.Errorf("log records dropped %d, metrics events %d; want both counted", srv.DroppedLogRecords(), srv.DroppedMetricsEvents())
+		}
+		close(hold)
+		_ = c.Close(context.Background())
+		<-served
+		_ = srv.Shutdown(context.Background())
+	})
+}
+
+// OBS-R03: a flood of security events with a SecurityEvents that blocks is
+// bounded and counted, and costs no log record and no metrics event.
+func TestServer_SecurityEventFloodBoundedAndCounted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hold := make(chan struct{})
+		srv := NewServer(ServerOptions{Authorize: allowAll, SecurityEvents: func(SecurityEvent) { <-hold }})
+		srv.HandleIdentify(identifyAnything)
+		c, served := serveLoopback(t, srv, DialOptions{})
+		const n = 1000
+		for range n {
+			if _, err := c.Identify(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		if d := srv.DroppedSecurityEvents(); d < n-257 || srv.DroppedLogRecords() != 0 || srv.DroppedMetricsEvents() != 0 {
+			t.Errorf("dropped %d security events, %d log records, %d metrics events; want at least %d, 0, 0", d, srv.DroppedLogRecords(), srv.DroppedMetricsEvents(), n-257)
+		}
+		close(hold)
+		_ = c.Close(context.Background())
+		<-served
+		_ = srv.Shutdown(context.Background())
+	})
+}
+
+// closedNotice is a Metrics that tells when ConnectionClosed came.
+type closedNotice struct {
+	NopMetrics
+	at chan time.Time
+}
+
+func (m closedNotice) ObserveConnection(e ConnectionEvent) {
+	if e.State == ConnectionClosed {
+		m.at <- time.Now()
+	}
+}
+
+// blockedHookClient returns a client whose RawHook blocks for the PDUs
+// after the association until hold is closed.
+func blockedHookClient(t *testing.T, m Metrics) (c *Client, sv Transport, served <-chan error, hold chan struct{}) {
+	t.Helper()
+	srv := identifyServer(t)
+	cl, sr := loopbackPair()
+	ch := make(chan error, 1)
+	go func() { ch <- srv.Serve(context.Background(), sr) }()
+	hold = make(chan struct{})
+	var armed atomic.Bool
+	c, err := NewClient(context.Background(), cl, DialOptions{Metrics: m, RawHook: func(string, []byte) {
+		if armed.Load() {
+			<-hold
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	armed.Store(true)
+	if _, err := c.Identify(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	return c, sr, ch, hold
+}
+
+// OBS-R03: a RawHook that blocks delays the ConnectionClosed observation
+// by at most closedOrderWait. Before v1.27.0 it held it for good.
+func TestClient_BlockedRawHookDoesNotHoldConnectionClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := closedNotice{at: make(chan time.Time, 1)}
+		c, sv, served, hold := blockedHookClient(t, m)
+		start := time.Now()
+		_ = sv.Close()
+		<-c.Done()
+		select {
+		case at := <-m.at:
+			if d := at.Sub(start); d != closedOrderWait {
+				t.Errorf("ConnectionClosed after %v, want %v", d, closedOrderWait)
+			}
+		case <-time.After(24 * time.Hour):
+			t.Errorf("ConnectionClosed not delivered a day after the association ended; %+v", c.ObservationStats())
+		}
+		_ = c.Close(context.Background())
+		if st := c.ObservationStats(); st.DroppedConnectionClosed != 0 {
+			t.Errorf("%+v, want no ConnectionClosed dropped", st)
+		}
+		close(hold)
+		<-served
+	})
+}
+
+// OBS-R03: Abort gives up a RawHook that was running and still delivers
+// ConnectionClosed before it returns.
+func TestAbort_BlockedRawHookDeliversConnectionClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := closedNotice{at: make(chan time.Time, 1)}
+		c, _, served, hold := blockedHookClient(t, m)
+		start := time.Now()
+		_ = c.Abort(context.Background())
+		if d := time.Since(start); d != 0 || len(m.at) != 1 {
+			t.Errorf("Abort returned after %v with %d ConnectionClosed delivered; want at once, 1", d, len(m.at))
+		}
+		if st := c.CloseStats(); st.Abandoned != 1 || st.Running != 1 {
+			t.Errorf("%+v, want the RawHook abandoned", st)
+		}
+		close(hold)
+		<-served
+	})
+}
+
+// OBS-R03: a ConnectionClosed observation that Close did not wait for is
+// counted on its own.
+func TestClose_DroppedConnectionClosedCounted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := closedNotice{at: make(chan time.Time, 1)}
+		c, _, served, hold := blockedHookClient(t, m)
+		ctx, cancel := context.WithTimeout(context.Background(), closedOrderWait/2)
+		defer cancel()
+		_ = c.Close(ctx)
+		if st := c.ObservationStats(); st.DroppedConnectionClosed != 1 || len(m.at) != 0 {
+			t.Errorf("%+v, %d delivered; want ConnectionClosed dropped, counted", st, len(m.at))
+		}
+		close(hold)
+		<-served
+		<-c.obs.done
+		if len(m.at) != 0 {
+			t.Error("ConnectionClosed delivered after Close gave it up")
+		}
+	})
+}

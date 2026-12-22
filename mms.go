@@ -130,12 +130,6 @@ func NewClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 }
 
 func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, error) {
-	if err := opts.Validate(); err != nil {
-		// Nothing was sent; the transport is closed as when the
-		// association fails.
-		_ = conn.Close()
-		return nil, err
-	}
 	remote := remoteAddrOf(conn)
 	c := &Client{
 		opts:       opts,
@@ -157,9 +151,13 @@ func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 	c.rlogger = logger
 	c.metrics = guardMetrics(opts.Metrics, logger)
 
+	if err := opts.Validate(); err != nil {
+		// Nothing was sent; the transport is closed as when the
+		// association fails.
+		return nil, c.closeFailed(err)
+	}
 	if err := c.associate(ctx); err != nil {
-		_ = conn.Close()
-		err = classify(err, ErrAssociationFailed)
+		err = c.closeFailed(classify(err, ErrAssociationFailed))
 		logger.Warn("mms: association failed", "error", err)
 		c.metricsSink().ObserveConnection(ConnectionEvent{Role: RoleClient, State: ConnectionRejected, RemoteAddr: remote, Err: err})
 		return nil, err
@@ -181,6 +179,7 @@ func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 			n = defaultObservationQueueLength
 		}
 		c.obs = newObsQueue(n)
+		c.obs.closedWait = min(closedOrderWait, c.drainTimeout()/2)
 		if opts.Logger != nil {
 			c.rlogger = clientLogger(queuedHandler{h: opts.Logger.Handler(), q: c.obs, level: opts.ObservationQueue.LogLevel}, remote)
 			c.closeLogger = clientLogger(queuedHandler{h: opts.Logger.Handler(), q: c.obs, level: opts.ObservationQueue.LogLevel, own: true}, remote)
@@ -200,6 +199,24 @@ func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 	c.metricsSink().ObserveConnection(ConnectionEvent{Role: RoleClient, State: ConnectionEstablished, RemoteAddr: remote})
 
 	return c, nil
+}
+
+// failedCloseTimeout bounds the wait of NewClient for the Close of a
+// Transport whose association failed.
+const failedCloseTimeout = time.Second
+
+// closeFailed closes the transport of a client whose association failed
+// for err and returns err. It waits for the Close at most
+// failedCloseTimeout, also when NewClient's context has ended: one that
+// has not returned then is left on its goroutine, and the error says so
+// (there is no Client whose CloseStats could).
+func (c *Client) closeFailed(err error) error {
+	bound, cancel := context.WithTimeout(context.Background(), failedCloseTimeout)
+	defer cancel()
+	if waitDone(bound, c.closeConn()) {
+		return err
+	}
+	return errors.Join(err, fmt.Errorf("mms: transport Close not returned within %v", failedCloseTimeout))
 }
 
 // clientLogger returns a logger of h with the client's attributes. It
@@ -501,12 +518,12 @@ func (c *Client) Abort(ctx context.Context) error {
 
 // runningMarks are the application operations that the delivery
 // goroutines ran when Abort started; Close passes none.
-type runningMarks struct{ delivery, obs uint64 }
+type runningMarks struct{ delivery, obs, closed uint64 }
 
 func (c *Client) runningCallbacks() runningMarks {
 	m := runningMarks{delivery: c.deliveryApp.mark()}
 	if c.obs != nil {
-		m.obs = c.obs.app.mark()
+		m.obs, m.closed = c.obs.app.mark(), c.obs.closedApp.mark()
 	}
 	return m
 }
@@ -573,17 +590,32 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 		if abort {
 			q.discardOptional()
 		}
-		stopped := false
+		// wait is what is waited for: the whole queue, or only the part
+		// whose callback was not running when Abort started.
+		wait := q.done
 		if q.app.abandon(running.obs) {
-			q.halt()
-			stopped = true
+			// The ConnectionClosed observation has a goroutine of its own
+			// and is still delivered.
+			q.haltOrdinary()
+			wait = q.closedDone
 			abandoned = append(abandoned, "observation delivery")
+		}
+		if q.closedApp.abandon(running.closed) {
+			if wait == q.done {
+				wait = q.drained
+			} else {
+				wait = nil
+			}
+			abandoned = append(abandoned, "ConnectionClosed observation")
 		}
 		if self {
 			// The callback running now may be the caller: it is
 			// abandoned, counted, and the queue drains behind it.
 			if m := q.app.mark(); m != 0 && q.app.abandon(m) {
 				abandoned = append(abandoned, "observation delivery")
+			}
+			if m := q.closedApp.mark(); m != 0 && q.closedApp.abandon(m) {
+				abandoned = append(abandoned, "ConnectionClosed observation")
 			}
 		}
 		if own {
@@ -592,11 +624,11 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 		}
 		if self {
 			c.drainBehind(ctx, q)
-		} else if !stopped && !waitDone(bound, q.done) {
+		} else if wait != nil && !waitDone(bound, wait) {
 			// Its record is queued already: what runs now is accounted
 			// in CloseStats.
 			q.halt()
-			q.app.abandon(q.app.mark())
+			q.abandonRunning()
 		}
 	}
 
@@ -657,7 +689,9 @@ func (c *Client) closeConn() <-chan struct{} {
 		c.connClosed = make(chan struct{})
 		go func() {
 			defer close(c.connClosed)
-			c.connCloseErr = c.conn.Close()
+			if cbErr := guard(c.rlog(), "Transport.Close", func() { c.connCloseErr = c.conn.Close() }); cbErr != nil {
+				c.connCloseErr = cbErr
+			}
 		}()
 	})
 	return c.connClosed
@@ -1473,7 +1507,7 @@ func (c *Client) readerLoop(ctx context.Context) {
 	}()
 
 	for {
-		rawData, err := c.conn.Receive(ctx)
+		rawData, err := c.transportReceive(ctx)
 		if err == nil && c.opts.RawHook != nil {
 			c.recvHook(rawData)
 		}
@@ -1862,10 +1896,13 @@ func (c *Client) sendBounded(ctx context.Context, data []byte) error {
 				close(exited)
 			}
 			if !state.CompareAndSwap(running, returned) {
-				c.shutdown.sendsRunning.Add(-1)
+				c.shutdown.callsRunning.Add(-1)
 			}
 		}()
-		err := c.conn.Send(sctx, data)
+		var err error
+		if cbErr := guard(c.rlog(), "Transport.Send", func() { err = c.conn.Send(sctx, data) }); cbErr != nil {
+			err = cbErr
+		}
 		ok = true
 		done <- err
 	}()
@@ -1879,10 +1916,10 @@ func (c *Client) sendBounded(ctx context.Context, data []byte) error {
 	if testHookSendBound != nil {
 		testHookSendBound()
 	}
-	c.shutdown.sendsRunning.Add(1)
+	c.shutdown.callsRunning.Add(1)
 	if !state.CompareAndSwap(running, abandoned) {
 		// Send returned (or exited) as the bound came.
-		c.shutdown.sendsRunning.Add(-1)
+		c.shutdown.callsRunning.Add(-1)
 		select {
 		case err := <-done:
 			return err
@@ -1890,7 +1927,7 @@ func (c *Client) sendBounded(ctx context.Context, data []byte) error {
 			runtime.Goexit()
 		}
 	}
-	c.shutdown.sends.Add(1)
+	c.shutdown.calls.Add(1)
 	err := classify(fmt.Errorf("mms: send not returned: %w", context.Cause(sctx)), ErrOutcomeUnknown, ErrClosed)
 	c.sendAbandoned(err)
 	return err
@@ -2017,8 +2054,80 @@ func (c *Client) recvHook(data []byte) {
 	c.obs.put(func() { c.rawHook(RawHookRecv, owned) }, len(owned))
 }
 
+// transportReceive is the Transport's Receive; a panic of it is recovered,
+// logged and returned as an error matching ErrCallbackFailed.
+func (c *Client) transportReceive(ctx context.Context) (data []byte, err error) {
+	if cbErr := guard(c.rlog(), "Transport.Receive", func() { data, err = c.conn.Receive(ctx) }); cbErr != nil {
+		return nil, cbErr
+	}
+	return data, err
+}
+
+// receiveGraceRaw is how long a Receive of receiveBounded may take to
+// return once its context ended and the transport is closed.
+const receiveGraceRaw = 100 * time.Millisecond
+
+// receiveBounded calls the Transport's Receive on a goroutine of its own
+// and waits for it until ctx ends: the transport is then closed, and a
+// Receive that has returned for neither within receiveGraceRaw is
+// abandoned and counted, so that a custom Transport whose Receive ignores
+// both its context and Close holds neither NewClient nor Close. A Receive
+// that calls runtime.Goexit ends the calling goroutine, as if it had run
+// there.
+func (c *Client) receiveBounded(ctx context.Context) ([]byte, error) {
+	const (
+		running int32 = iota
+		returned
+		abandoned
+	)
+	var (
+		state  atomic.Int32
+		data   []byte
+		err    error
+		exited = true
+	)
+	done := make(chan struct{})
+	go func() {
+		defer func() {
+			if !state.CompareAndSwap(running, returned) {
+				c.shutdown.callsRunning.Add(-1)
+			}
+			close(done)
+		}()
+		data, err = c.transportReceive(ctx)
+		exited = false
+	}()
+	ended := false
+	select {
+	case <-done:
+	case <-ctx.Done():
+		ended = true
+		c.closeConn()
+		t := time.NewTimer(receiveGraceRaw)
+		defer t.Stop()
+		select {
+		case <-done:
+		case <-t.C:
+			c.shutdown.callsRunning.Add(1)
+			if state.CompareAndSwap(running, abandoned) {
+				c.shutdown.calls.Add(1)
+				return nil, fmt.Errorf("mms: transport Receive not returned: %w", context.Cause(ctx))
+			}
+			c.shutdown.callsRunning.Add(-1)
+			<-done // it returned as the bound came
+		}
+	}
+	if exited {
+		runtime.Goexit()
+	}
+	if err == nil && ended {
+		return nil, context.Cause(ctx) // the transport is closed
+	}
+	return data, err
+}
+
 func (c *Client) receiveRaw(ctx context.Context) ([]byte, error) {
-	data, err := c.conn.Receive(ctx)
+	data, err := c.receiveBounded(ctx)
 	if err != nil {
 		return nil, err
 	}

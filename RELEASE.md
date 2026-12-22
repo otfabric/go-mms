@@ -1,5 +1,44 @@
 # go-mms Releases
 
+## v1.27.0
+
+**Date:** 2026-12-22
+**Previous release:** v1.26.0
+
+What one callback, custom `Transport` or observer can hold is bounded and counted in the places that were left, a panic of application code in them no longer ends the process, and security events have a queue and a goroutine that ordinary observations do not share. The repository moves to otfabric/engineering policy 1.11 (CONC-R01, CONC-R02, OBS-R03; ADR-0021, ADR-0022). Minor: see Breaking and [docs/upgrading.md](docs/upgrading.md#to-v1270). No option or zero value restores the behaviour before. New `iso.ListenerStats.RefusedLingering`, `DroppedLogRecords` and `DroppedSecurityEvents`, and `ObservationStats.DroppedConnectionClosed`; no exported identifier is removed or changed.
+
+### Breaking
+
+- **At most 128 connections of an `iso.Listener` handshake or linger together.** Before: a handshake goroutine whose connection authorizer or `tls.Config` callback did not return kept only its peer's share, so their number grew with the number of peers. Now: the listener closes a connection when it is accepted while 128 are handshaking or lingering, counted in `ListenerStats.RefusedLingering`. Who notices: listeners with a callback that does not return; after 128 such calls nothing is accepted until one does. Migration: honour the callback's `ctx`; watch `Lingering`.
+- **The log records and security events of an `iso.Listener` are delivered on a goroutine each.** Before: one queue of 256 and one goroutine for both. Now: 256 each, and no order between a record and an event. Who notices: programs whose `slog.Handler` and `WithSecurityEvents` function share state without a lock. Migration: guard it.
+- **The client's `ConnectionClosed` observation waits for the others at most 1 s** (half of `DrainTimeout` when that is less). Before: it was always the last observation, and never came while a `RawHook` or log handler blocked. Now: it has a goroutine of its own and can overlap an observation still running after that wait; `Abort` delivers it also when it gives up a running callback. Who notices: programs that take it as the last call. Migration: `FlushObservations` or `Close`; guard state that a `Metrics` shares with a `RawHook`.
+- **`ListenAndServe` closes each transport on a goroutine of its own**, as `Abort` does since v1.26.0: it waits at most 1 s, then counts the call in `Abandoned` and `AbandonedRunning`, and it holds a place of `MaxAssociations` until it returns. While such calls hold every place, no connection is accepted. Before: the `Close` was waited for without a bound, uncounted and without a place. Who notices: servers on a custom `Transport` whose `Close` blocks. Migration: make it return.
+- **A `Receive` that does not return before the association request holds a place of `MaxAssociations`** from 1 s after `AssociationTimeout` until it returns, counted in `Abandoned`; with every place held, a connection is refused before it is read (`ErrLimitReached`). Before: uncounted, without a place. Who notices: servers on a custom `Transport` whose `Receive` returns for neither its context nor `Close`. Migration: make it return.
+- **`ListenAndServe` waits for its listener's `Close` at most `ServeJoinTimeout`** (5 s by default), then counts it. Before: without a bound. Who notices: servers whose listener takes longer to close; `ListenAndServe` then returns before. Migration: raise `ServeJoinTimeout`.
+- **`NewClient` and `Client.Close` do not wait for a `Transport` that does not return.** `NewClient` returns 100 ms after its context ended although `Receive` has not, and waits 1 s for `Close` when the association failed (the error then says so); the release of `Client.Close` counts such a `Receive` in `CloseStats`. Before: they waited without a bound. Migration: none.
+- **A panic of a custom `Transport` ends its association, not the process**, logged with its stack, with an error matching `ErrCallbackFailed`. Before: on a goroutine of the library it ended the process; on the caller's it reached the caller of `Serve` or `NewClient`. Who notices: programs that recover it there. Migration: check for `ErrCallbackFailed`.
+
+### Fixed
+
+- An `Authenticator` that returned an error whose `Error` method panics, such as a typed nil pointer, made `Serve` panic, which under `ListenAndServe` ended the process. The association is now refused (`ErrCallbackFailed`). The `As`, `Is` and `Unwrap` methods of a handler's error are called under the same guard. `TestServer_AuthenticatorErrorMethodPanics`, `TestServer_HandlerErrorMethodPanics`.
+- A `Logger` that blocked, or many log records, delayed and dropped the security events of an `iso.Listener`. `TestListener_BlockedLoggerDoesNotHoldSecurityEvents`.
+- A `RawHook` or log handler that blocked held the client's `ConnectionClosed` observation back for good. `TestClient_BlockedRawHookDoesNotHoldConnectionClosed`.
+
+### Added
+
+- `iso.ListenerStats.RefusedLingering`, `DroppedLogRecords`, `DroppedSecurityEvents` (`DroppedEvents` is the sum of the last two), `ObservationStats.DroppedConnectionClosed`.
+- `Server.AbandonedRunning` counts the listener `Close` calls that `Shutdown` and `ListenAndServe` stopped waiting for.
+
+### Corrections
+
+- KNOWN_LIMITATIONS.md said that a panic of a custom `Transport` reaches the caller; on a goroutine of the library it ended the process (fixed above). v1.26.0 said that the server closes a custom `Transport` on a goroutine of its own; that did not hold for the normal end of an association under `ListenAndServe` (fixed above).
+
+### Docs
+
+OBSERVABILITY.md (Security-event capacity: admission, saturation, delivery and shutdown per channel), TESTING.md (OBS-R03, C6, C10, C11), LIMITS.md, KNOWN_LIMITATIONS.md, RACE_NOTES.md, TIMEOUT_AND_CLOSE.md, ARCHITECTURE.md, API.md, docs/upgrading.md (To v1.27.0); docs/api.
+
+---
+
 ## v1.26.0
 
 **Date:** 2026-12-09
