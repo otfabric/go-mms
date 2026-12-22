@@ -1,5 +1,18 @@
 # go-mms Releases
 
+## v1.28.1
+
+**Date:** 2026-12-22
+**Previous release:** v1.28.0
+
+A client whose context ends during the association always gets an error that matches the context's. A patch: no exported identifier or option changes.
+
+### Fixed
+
+- `iso.Dial` and `NewClient` could return an error that did not match `context.Canceled` or `context.DeadlineExceeded` ("use of closed network connection") when their context ended while they waited for the association response: the transport is closed then, and its `Receive` could report only that. Since v1.27.0. With a context cancelled with a cause, the error now matches both the cause and `ctx.Err()`. `TestNewClient_ContextErrorKept`.
+
+---
+
 ## v1.28.0
 
 **Date:** 2026-12-22
