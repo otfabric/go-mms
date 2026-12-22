@@ -2137,7 +2137,7 @@ func (c *Client) receiveBounded(ctx context.Context) ([]byte, error) {
 			c.shutdown.callsRunning.Add(1)
 			if state.CompareAndSwap(running, abandoned) {
 				c.shutdown.calls.Add(1)
-				return nil, fmt.Errorf("mms: transport Receive not returned: %w", context.Cause(ctx))
+				return nil, fmt.Errorf("mms: transport Receive not returned: %w", endedError(ctx, nil))
 			}
 			c.shutdown.callsRunning.Add(-1)
 			<-done // it returned as the bound came
@@ -2146,10 +2146,26 @@ func (c *Client) receiveBounded(ctx context.Context) ([]byte, error) {
 	if exited {
 		runtime.Goexit()
 	}
-	if err == nil && ended {
-		return nil, context.Cause(ctx) // the transport is closed
+	if ended {
+		// The transport is closed: what Receive returned is lost, and an
+		// error of it may be only that of the Close above.
+		return nil, endedError(ctx, err)
 	}
 	return data, err
+}
+
+// endedError returns an error that matches the Err and the Cause of ctx,
+// which has ended, and err unless that is nil.
+func endedError(ctx context.Context, err error) error {
+	for _, e := range []error{context.Cause(ctx), ctx.Err()} {
+		switch {
+		case err == nil:
+			err = e
+		case !errors.Is(err, e):
+			err = fmt.Errorf("%w: %w", e, err)
+		}
+	}
+	return err
 }
 
 func (c *Client) receiveRaw(ctx context.Context) ([]byte, error) {
