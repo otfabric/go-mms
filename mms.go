@@ -452,6 +452,8 @@ func (c *Client) Close(ctx context.Context) error {
 	c.mu.Unlock()
 	self := onCallbackGoroutine()
 	own := c.holdCloseRecords()
+	returned := false
+	defer c.endOnExit(&returned, own)
 	c.reports.discard()
 
 	c.tracker.Close(ErrClosed)
@@ -469,7 +471,23 @@ func (c *Client) Close(ctx context.Context) error {
 	if err == nil {
 		err = closeErr
 	}
+	returned = true
 	return err
+}
+
+// endOnExit is deferred by Close and Abort. When the transport ended their
+// goroutine with runtime.Goexit, the rest of them does not run: it closes
+// the transport, stops the reader and gives back the place of their log
+// records, so that the client's goroutines end.
+func (c *Client) endOnExit(returned *bool, own bool) {
+	if *returned {
+		return
+	}
+	c.readerCancel()
+	c.closeConn()
+	if own {
+		c.obs.releaseOwn()
+	}
 }
 
 // Abort performs a hard, immediate association abort without the
@@ -501,6 +519,8 @@ func (c *Client) Abort(ctx context.Context) error {
 	c.mu.Unlock()
 	running := c.runningCallbacks()
 	own := c.holdCloseRecords()
+	returned := false
+	defer c.endOnExit(&returned, own)
 	c.reports.discard()
 
 	// Best-effort send of the protocol abort PDU (ACSE ABRT wrapped in
@@ -516,7 +536,9 @@ func (c *Client) Abort(ctx context.Context) error {
 
 	c.tracker.Close(ErrClosed)
 	c.readerCancel()
-	return c.finishShutdown(ctx, running, true, own, false, "mms: aborted")
+	err := c.finishShutdown(ctx, running, true, own, false, "mms: aborted")
+	returned = true
+	return err
 }
 
 // runningMarks are the application operations that the delivery

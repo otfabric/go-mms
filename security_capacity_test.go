@@ -4,6 +4,7 @@ package mms
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"runtime"
 	"sync"
@@ -307,30 +308,49 @@ func (e *exitOnSend) Send(ctx context.Context, b []byte) error {
 	return e.Transport.Send(ctx, b)
 }
 
-// C10: a Send that calls runtime.Goexit in the release that Close makes
-// does not hold the ConnectionClosed observation back.
-func TestClose_GoexitInReleaseDeliversConnectionClosed(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := closedNotice{at: make(chan time.Time, 1)}
-		srv := identifyServer(t)
-		cl, sv := loopbackPair()
-		served := make(chan error, 1)
-		go func() { served <- srv.Serve(context.Background(), sv) }()
-		tr := &exitOnSend{Transport: cl}
-		c, err := NewClient(context.Background(), tr, DialOptions{Metrics: m, RawHook: func(string, []byte) {}})
-		if err != nil {
-			t.Fatal(err)
+// C10: a Send that calls runtime.Goexit in Close or Abort leaves neither
+// the association up nor a goroutine of the client, and the
+// ConnectionClosed observation is delivered.
+func TestClose_GoexitInSendEndsTheClient(t *testing.T) {
+	hook := func(string, []byte) {}
+	for name, opts := range map[string]DialOptions{
+		"RawHook": {RawHook: hook}, "Logger": {Logger: slog.New(slog.DiscardHandler)},
+		"both": {RawHook: hook, Logger: slog.New(slog.DiscardHandler)},
+	} {
+		for _, abort := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s abort=%v", name, abort), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					m := closedNotice{at: make(chan time.Time, 1)}
+					opts := opts
+					opts.Metrics = m
+					srv := identifyServer(t)
+					cl, sv := loopbackPair()
+					served := make(chan error, 1)
+					go func() { served <- srv.Serve(context.Background(), sv) }()
+					tr := &exitOnSend{Transport: cl}
+					c, err := NewClient(context.Background(), tr, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					tr.armed.Store(true)
+					ended := make(chan struct{})
+					go func() {
+						defer close(ended)
+						if abort {
+							_ = c.Abort(context.Background())
+						} else {
+							_ = c.Close(context.Background())
+						}
+					}()
+					<-ended
+					_ = waitServe(t, served)
+					<-c.Done()
+					<-c.obs.done
+					if len(m.at) != 1 {
+						t.Errorf("ConnectionClosed not delivered: %+v", c.ObservationStats())
+					}
+				})
+			})
 		}
-		tr.armed.Store(true)
-		ended := make(chan struct{})
-		go func() { defer close(ended); _ = c.Close(context.Background()) }()
-		<-ended
-		_ = sv.Close()
-		_ = waitServe(t, served)
-		<-c.Done()
-		<-c.obs.done
-		if len(m.at) != 1 {
-			t.Errorf("ConnectionClosed not delivered: %+v", c.ObservationStats())
-		}
-	})
+	}
 }
