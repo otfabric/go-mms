@@ -456,9 +456,11 @@ func (c *Client) Close(ctx context.Context) error {
 
 	c.tracker.Close(ErrClosed)
 
-	held := c.holdRelease()
-	err := c.conclude(ctx)
-	c.endRelease(held)
+	err := func() error {
+		// Deferred: a Transport can end this goroutine with Goexit.
+		defer c.endRelease(c.holdRelease())
+		return c.conclude(ctx)
+	}()
 
 	c.readerCancel()
 	// Close waits for a running callback within its bounds (no marks),

@@ -101,12 +101,24 @@ func (t *cotpTransport) Receive(ctx context.Context) ([]byte, error) {
 	return data, ctxIOError(ctx, err)
 }
 
+// tlsCloseWait is how long Close lets TLS send its close_notify alert to a
+// peer that reads nothing (crypto/tls allows it 5 s) before it closes the
+// TCP connection. It is below the second that a Server waits for a Close
+// before it counts it as abandoned.
+const tlsCloseWait = 500 * time.Millisecond
+
 // Close closes the TP0 connection. Idempotent; returns nil on success.
+// Under TLS it takes at most about tlsCloseWait: a peer that does not read
+// then misses the close_notify alert.
 func (t *cotpTransport) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.cotp == nil {
 		return nil
+	}
+	if tc, ok := t.raw.(*tls.Conn); ok {
+		stop := time.AfterFunc(tlsCloseWait, func() { _ = tc.NetConn().Close() })
+		defer stop.Stop()
 	}
 	err := t.cotp.Close()
 	t.cotp = nil

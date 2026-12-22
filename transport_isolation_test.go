@@ -63,11 +63,11 @@ func (l *handOver) Addr() net.Addr { return &net.TCPAddr{} }
 
 // listening runs ListenAndServe on a handOver; stop shuts the server down
 // and waits for ListenAndServe.
-func listening(srv *Server) (ln *handOver, stop func()) {
+func listening(t *testing.T, srv *Server) (ln *handOver, stop func()) {
 	ln = newHandOver()
 	ret := make(chan error, 1)
 	go func() { ret <- srv.ListenAndServe(context.Background(), ln) }()
-	return ln, func() { _ = srv.Shutdown(context.Background()); <-ret }
+	return ln, func() { _ = srv.Shutdown(context.Background()); _ = waitServe(t, ret) }
 }
 
 // C2, C10: an Authenticator that returns an error whose Error method
@@ -85,7 +85,7 @@ func TestServer_AuthenticatorErrorMethodPanics(t *testing.T) {
 			},
 			SecurityEvents: func(e SecurityEvent) { mu.Lock(); events = append(events, e); mu.Unlock() },
 		})
-		ln, stop := listening(srv)
+		ln, stop := listening(t, srv)
 		for range 2 {
 			cl, sv := loopbackPair()
 			ln.ch <- sv
@@ -130,7 +130,7 @@ func TestServer_HandlerErrorMethodPanics(t *testing.T) {
 			t.Errorf("second Identify = %v", err)
 		}
 		_ = c.Close(context.Background())
-		<-served
+		_ = waitServe(t, served)
 	})
 }
 
@@ -145,7 +145,7 @@ func TestListenAndServe_TransportCloseHeldBounded(t *testing.T) {
 		const limit = 2
 		srv := NewServer(ServerOptions{MaxAssociations: limit, ReleaseTimeout: -1})
 		srv.HandleIdentify(identifyAnything)
-		ln, stop := listening(srv)
+		ln, stop := listening(t, srv)
 		var held []*closeHeldTransport
 		connect := func() (accepted bool, err error) {
 			cl, sv := loopbackPair()
@@ -277,7 +277,7 @@ func TestServe_ReceiveHeldBeforeAssociationBounded(t *testing.T) {
 		}
 		c, served := serveLoopback(t, srv, DialOptions{})
 		_ = c.Close(context.Background())
-		<-served
+		_ = waitServe(t, served)
 	})
 }
 
@@ -353,7 +353,7 @@ func TestListenAndServe_TransportPanics(t *testing.T) {
 				var log syncBuffer
 				srv := NewServer(ServerOptions{Logger: slog.New(slog.NewTextHandler(&log, nil))})
 				srv.HandleIdentify(identifyAnything)
-				ln, stop := listening(srv)
+				ln, stop := listening(t, srv)
 				cl, sv := loopbackPair()
 				p := &panicTransport{Transport: sv, in: in}
 				early := in == "RemoteAddr" || in == "MaxMMSPDU"
@@ -464,7 +464,7 @@ func TestClient_TransportPanics(t *testing.T) {
 				}
 				<-c.Done()
 				_ = sv.Close()
-				<-served
+				_ = waitServe(t, served)
 			})
 		})
 	}
@@ -563,7 +563,7 @@ func TestClose_ReleaseReceiveHeld(t *testing.T) {
 			t.Errorf("%+v, want the Receive abandoned and running", st)
 		}
 		close(r.hold)
-		<-served
+		_ = waitServe(t, served)
 		synctest.Wait()
 		if st := c.CloseStats(); st.Abandoned != 1 || st.Running != 0 {
 			t.Errorf("%+v after the Receive returned", st)
@@ -580,7 +580,7 @@ func TestListenAndServe_BurstOfHeldTransportsBounded(t *testing.T) {
 	t.Run("Close", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			srv := NewServer(ServerOptions{MaxAssociations: limit})
-			ln, stop := listening(srv)
+			ln, stop := listening(t, srv)
 			var held []*closeHeldTransport
 			for range peers {
 				cl, sv := loopbackPair()
@@ -612,7 +612,7 @@ func TestListenAndServe_BurstOfHeldTransportsBounded(t *testing.T) {
 	t.Run("Receive", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			srv := NewServer(ServerOptions{MaxAssociations: limit})
-			ln, stop := listening(srv)
+			ln, stop := listening(t, srv)
 			d := &deafTransport{hold: make(chan struct{})}
 			accepted := 0
 			for range peers {
@@ -644,7 +644,7 @@ func (s silentTransport) RemoteAddr() net.Addr { return s.addr }
 func TestListenAndServe_SilentSourceLeavesRoom(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := NewServer(ServerOptions{MaxAssociations: 4})
-		ln, stop := listening(srv)
+		ln, stop := listening(t, srv)
 		from := func(tr Transport, host string) Transport {
 			return silentTransport{tr, &net.TCPAddr{IP: net.ParseIP(host), Port: 40000}}
 		}
@@ -716,7 +716,66 @@ func TestServer_HandlerErrorNotWalkedOutsideTheGuard(t *testing.T) {
 				t.Errorf("As panics on call %d: second Identify = %v", n, err)
 			}
 			_ = c.Close(context.Background())
-			<-served
+			_ = waitServe(t, served)
+		})
+	}
+}
+
+// sendStuckTransport is a transport whose Send does not return until hold
+// is closed; its Close does.
+type sendStuckTransport struct {
+	Transport
+	hold    chan struct{}
+	running *atomic.Int32
+}
+
+func (s *sendStuckTransport) Send(context.Context, []byte) error {
+	s.running.Add(1)
+	defer s.running.Add(-1)
+	<-s.hold
+	return net.ErrClosed
+}
+
+// C5, C6: Send calls that do not return, of an AARE or of the refusal of
+// a connection beyond MaxAssociations, are bounded: with every place held
+// a connection is refused with nothing sent to it.
+func TestServer_HeldSendsBounded(t *testing.T) {
+	const limit, peers = 2, 60
+	for _, direct := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			srv := NewServer(ServerOptions{MaxAssociations: limit})
+			hold := make(chan struct{})
+			var running atomic.Int32
+			var ln *handOver
+			stop := func() {}
+			var serves sync.WaitGroup
+			if !direct {
+				ln, stop = listening(t, srv)
+			}
+			for range peers {
+				cl, sv := loopbackPair()
+				tr := &sendStuckTransport{sv, hold, &running}
+				if direct {
+					serves.Go(func() { _ = srv.Serve(context.Background(), tr) })
+				} else {
+					ln.ch <- tr
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				if _, err := NewClient(ctx, cl, DialOptions{}); err == nil {
+					t.Error("associated over a transport that sends nothing")
+				}
+				cancel()
+			}
+			if n := int(running.Load()); n < 1 || n > limit {
+				t.Errorf("direct %v: %d Send calls held after %d connections, want at most %d", direct, n, peers, limit)
+			}
+			close(hold)
+			serves.Wait()
+			synctest.Wait()
+			if n := srv.AbandonedRunning(); n != 0 {
+				t.Errorf("AbandonedRunning %d after every Send returned", n)
+			}
+			stop()
 		})
 	}
 }

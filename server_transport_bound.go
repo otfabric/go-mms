@@ -83,14 +83,18 @@ func (s *Server) endReceiveLocked(sc *ServerConn) {
 	}
 }
 
-// receivesHeld returns the number of Receive calls that abandonReceive
-// gave up and that still run, and whether they take every place of
-// MaxAssociations: a further connection is then refused before anything
-// is read from it, so that they stay bounded.
-func (s *Server) receivesHeld() (n int, all bool) {
+// placesHeld returns the number of abandoned calls that still run, of
+// abandonReceive and abandonWork except the transports' Closes, and
+// whether they alone take every place of MaxAssociations: a further
+// connection is then refused before anything is read from it or sent to
+// it, so that neither its Receive nor the Send of its refusal is one more.
+// The Closes are bounded by waitRoom, and a refusal is still sent while
+// they hold the places.
+func (s *Server) placesHeld() (n int, all bool) {
 	s.connsMu.RLock()
 	defer s.connsMu.RUnlock()
-	return s.heldReceives, s.heldReceives > 0 && s.heldReceives >= s.maxAssociations
+	n = s.held - s.heldCloses + s.heldReceives
+	return n, n > 0 && n >= s.maxAssociations
 }
 
 // connPlace is the place that a connection ListenAndServe accepted holds
@@ -146,13 +150,13 @@ func (s *Server) leave(p *connPlace) {
 // returns.
 func (s *Server) abandonClose(p *connPlace) func() (returned func()) {
 	return func() (returned func()) {
-		release := s.abandonWork()
 		s.connsMu.Lock()
 		s.heldCloses++
 		if p != nil {
 			p.refs++
 		}
 		s.connsMu.Unlock()
+		release := s.abandonWork()
 		return func() {
 			release()
 			s.connsMu.Lock()

@@ -84,6 +84,8 @@ octets with Initiate-ErrorPDU max-segment-insufficient.
 | Transport protocol | TCP only (RFC 1006 TPKT framing). No native OSI transport, UDP, or serial support. |
 | TLS | Supported via `iso.WithTLSConfig`, but DTLS and other non-TCP-TLS variants are not supported. |
 | Custom transports | The `Transport` interface allows arbitrary implementations, but the library does not provide any beyond `transport/iso`. |
+| Connections without an association | Connections that send no association request are bounded per source and in total ([LIMITS.md](LIMITS.md)), but peers with many addresses can take every place: with the defaults, 13 sources hold the 200 connections `ListenAndServe` keeps open, for `AssociationTimeout` at a time. Restrict who can connect in front of the server. Behind a gateway that opens many connections at once, raise `MaxAssociations`: half of it (at least 8, at most 64) bounds the connections of one source that wait, whatever `MaxAssociationsPerSource`. |
+| Slow `Close` of a custom transport | A `Close` that takes more than 1 s holds a place of `MaxAssociations` until it returns, and is not counted against its peer's source. |
 | TSDU size of a `Listener` | An `iso.Listener` does not know the PDU size of the `Server` it serves, so it bounds TSDUs for the default of 65,000 octets (65,539 octets per TSDU) and has no setting to raise it: a server configured with a larger `ServerMMSOptions.MaxPDUSize` negotiates 65,475 octets over it. A server that needs larger PDUs serves a `Transport` of its own. A client raises its bound with `MMS.MaxPDUSize` in `iso.WithClientDialOptions`. See [LIMITS.md](LIMITS.md). |
 
 ## Behavioral Limitations

@@ -4,12 +4,16 @@ package iso
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
+	"net"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	mms "github.com/otfabric/go-mms"
 )
 
 // OBS-R03: a log handler that blocks neither delays nor drops a security
@@ -31,7 +35,9 @@ func TestListener_BlockedLoggerDoesNotHoldSecurityEvents(t *testing.T) {
 		startAcceptLoop(l)
 		const n = 400
 		for range n {
-			<-opening(t, pl, nil)
+			if err := <-opening(t, pl, nil); err == nil {
+				t.Fatal("connected, want a refusal")
+			}
 			synctest.Wait()
 		}
 		st := l.Stats()
@@ -64,7 +70,9 @@ func TestListener_SecurityEventFloodBoundedAndCounted(t *testing.T) {
 		startAcceptLoop(l)
 		const n = 400
 		for range n {
-			<-opening(t, pl, nil)
+			if err := <-opening(t, pl, nil); err == nil {
+				t.Fatal("connected, want a refusal")
+			}
 			synctest.Wait()
 		}
 		// One runs, 256 wait.
@@ -83,4 +91,47 @@ func TestListener_SecurityEventFloodBoundedAndCounted(t *testing.T) {
 			t.Errorf("%+v after the function returned", st)
 		}
 	})
+}
+
+// A Close under TLS does not wait the 5 s crypto/tls allows its alert when
+// the peer reads nothing and the socket buffer is full.
+func TestClose_TLSPeerThatDoesNotRead(t *testing.T) {
+	nl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := NewListener(nl, WithTLSConfig(&tls.Config{Certificates: []tls.Certificate{testCertificate(t)}}))
+	defer func() { _ = l.Close() }()
+	type accepted struct {
+		tr  mms.Transport
+		err error
+	}
+	got := make(chan accepted, 1)
+	go func() { tr, err := l.Accept(context.Background()); got <- accepted{tr, err} }()
+	cl, err := DialTCP(context.Background(), l.Addr().String(), WithTLSConfig(&tls.Config{InsecureSkipVerify: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cl.Close() }()
+	a := <-got
+	if a.err != nil {
+		t.Fatal(a.err)
+	}
+	raw := a.tr.(*cotpTransport).raw.(*tls.Conn).NetConn()
+	for size := 64 << 10; size > 0; {
+		if err := raw.SetWriteDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := raw.Write(make([]byte, size)); err != nil && n == 0 {
+			size /= 2
+		}
+	}
+	if err := raw.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err = a.tr.Close()
+	if took := time.Since(start); took > 2*time.Second || err != nil {
+		t.Errorf("Close = %v after %v, want nil within about %v", err, took, tlsCloseWait)
+	}
 }

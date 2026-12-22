@@ -5,6 +5,7 @@ package mms
 import (
 	"context"
 	"log/slog"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -58,7 +59,7 @@ func TestServer_BlockedLoggerAndMetricsDoNotHoldSecurityEvents(t *testing.T) {
 		}
 		close(hold)
 		_ = c.Close(context.Background())
-		<-served
+		_ = waitServe(t, served)
 		_ = srv.Shutdown(context.Background())
 	})
 }
@@ -83,7 +84,7 @@ func TestServer_SecurityEventFloodBoundedAndCounted(t *testing.T) {
 		}
 		close(hold)
 		_ = c.Close(context.Background())
-		<-served
+		_ = waitServe(t, served)
 		_ = srv.Shutdown(context.Background())
 	})
 }
@@ -148,7 +149,7 @@ func TestClient_BlockedRawHookDoesNotHoldConnectionClosed(t *testing.T) {
 			t.Errorf("%+v, want no ConnectionClosed dropped", st)
 		}
 		close(hold)
-		<-served
+		_ = waitServe(t, served)
 	})
 }
 
@@ -167,7 +168,7 @@ func TestAbort_BlockedRawHookDeliversConnectionClosed(t *testing.T) {
 			t.Errorf("%+v, want the RawHook abandoned", st)
 		}
 		close(hold)
-		<-served
+		_ = waitServe(t, served)
 	})
 }
 
@@ -194,7 +195,7 @@ func TestClose_BlockedRawHookDeliversConnectionClosed(t *testing.T) {
 					t.Errorf("CloseStats %+v, want the RawHook abandoned", st)
 				}
 				close(hold)
-				<-served
+				_ = waitServe(t, served)
 				<-c.obs.done
 			})
 		})
@@ -230,7 +231,7 @@ func TestAbort_DroppedConnectionClosedCounted(t *testing.T) {
 				<-c.readerDone
 			}
 		}
-		<-served
+		_ = waitServe(t, served)
 	})
 }
 
@@ -283,7 +284,7 @@ func TestClose_ConnectionClosedLastWithSlowPeer(t *testing.T) {
 			synctest.Wait()
 			tr.armed.Store(true)
 			_ = c.Close(context.Background())
-			<-served
+			_ = waitServe(t, served)
 			mu.Lock()
 			defer mu.Unlock()
 			if len(got) == 0 || got[len(got)-1] != "closed" {
@@ -291,4 +292,45 @@ func TestClose_ConnectionClosedLastWithSlowPeer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// exitOnSend ends the calling goroutine in Send once armed.
+type exitOnSend struct {
+	Transport
+	armed atomic.Bool
+}
+
+func (e *exitOnSend) Send(ctx context.Context, b []byte) error {
+	if e.armed.Load() {
+		runtime.Goexit()
+	}
+	return e.Transport.Send(ctx, b)
+}
+
+// C10: a Send that calls runtime.Goexit in the release that Close makes
+// does not hold the ConnectionClosed observation back.
+func TestClose_GoexitInReleaseDeliversConnectionClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := closedNotice{at: make(chan time.Time, 1)}
+		srv := identifyServer(t)
+		cl, sv := loopbackPair()
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(context.Background(), sv) }()
+		tr := &exitOnSend{Transport: cl}
+		c, err := NewClient(context.Background(), tr, DialOptions{Metrics: m, RawHook: func(string, []byte) {}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.armed.Store(true)
+		ended := make(chan struct{})
+		go func() { defer close(ended); _ = c.Close(context.Background()) }()
+		<-ended
+		_ = sv.Close()
+		_ = waitServe(t, served)
+		<-c.Done()
+		<-c.obs.done
+		if len(m.at) != 1 {
+			t.Errorf("ConnectionClosed not delivered: %+v", c.ObservationStats())
+		}
+	})
 }

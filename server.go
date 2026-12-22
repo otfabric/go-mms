@@ -642,9 +642,9 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 	stop := context.AfterFunc(actx, c.StartClose)
 	defer stop()
 
-	if n, held := s.receivesHeld(); held {
-		logger.Warn("mms: limit reached", "limit", "MaxAssociations", "max", s.maxAssociations, "held_receives", n)
-		limErr := fmt.Errorf("mms: association refused: %d Transport Receive calls that did not return hold every place of ServerOptions.MaxAssociations (%d)", n, s.maxAssociations)
+	if n, held := s.placesHeld(); held {
+		logger.Warn("mms: limit reached", "limit", "MaxAssociations", "max", s.maxAssociations, "held_calls", n)
+		limErr := fmt.Errorf("mms: association refused: %d calls of application code that did not return hold every place of ServerOptions.MaxAssociations (%d)", n, s.maxAssociations)
 		return nil, classify(limErr, ErrAssociationFailed, ErrLimitReached)
 	}
 	authInfo, err := s.receiveAssociation(actx, sc, logger)
