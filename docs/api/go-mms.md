@@ -3418,9 +3418,12 @@ type Server struct {
 	// closed the transport (abandonReceive); each holds a place of
 	// maxAssociations until its Receive returns. heldCloses is the part of
 	// held that are Transport Close calls: while it reaches
-	// maxAssociations, ListenAndServe accepts nothing (waitCloses), and
-	// closesChanged, when not nil, is closed when it goes down or Shutdown
-	// starts. Guarded by connsMu.
+	// maxAssociations, ListenAndServe accepts nothing (waitRoom), nor while
+	// open, the connections it accepted that are still open (connPlace),
+	// is maxOpen; closesChanged, when not nil, is closed when either goes
+	// down or Shutdown starts. receiving counts the connections waiting for
+	// their association request by source, at most maxReceiving each.
+	// Guarded by connsMu.
 
 	// listenerCloses is the number of abandoned listener Close calls that
 	// have not returned yet (listenerClose).
@@ -3564,6 +3567,7 @@ Ownership:
 
   - ListenAndServe takes ownership of the listener and closes it on return. The caller must not close the listener separately.
   - Each accepted transport is closed automatically when its Serve goroutine finishes: once, on a goroutine of its own, waited for at most 1s and then counted ([Server.Abandoned](#func-server-abandoned)), holding a place of [ServerOptions.MaxAssociations](#func-serveroptions-maxassociations) until it returns. While such calls hold every place, no connection is accepted (since v1.27.0).
+  - At most MaxAssociations connections and 16 to 128 more (as many as MaxAssociations within those) are open, from Accept until the transport's Close returned; at that bound none is accepted until one ends (since v1.27.0).
 
 A panic of a [Transport](#type-transport) method ends that connection, logged, with an error matching ErrCallbackFailed (since v1.27.0; before, it ended the process).
 

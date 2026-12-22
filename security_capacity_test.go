@@ -5,6 +5,7 @@ package mms
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -170,23 +171,124 @@ func TestAbort_BlockedRawHookDeliversConnectionClosed(t *testing.T) {
 	})
 }
 
-// OBS-R03: a ConnectionClosed observation that Close did not wait for is
-// counted on its own.
-func TestClose_DroppedConnectionClosedCounted(t *testing.T) {
+// OBS-R03: a Close whose bound ends while a RawHook blocks still delivers
+// the ConnectionClosed observation, however short the bound; the RawHook is
+// abandoned.
+func TestClose_BlockedRawHookDeliversConnectionClosed(t *testing.T) {
+	for _, d := range []time.Duration{time.Millisecond, closedOrderWait / 2, closedOrderWait, 2 * closedOrderWait} {
+		t.Run(d.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := closedNotice{at: make(chan time.Time, 1)}
+				c, _, served, hold := blockedHookClient(t, m)
+				ctx, cancel := context.WithTimeout(context.Background(), d)
+				defer cancel()
+				start := time.Now()
+				_ = c.Close(ctx)
+				if took := time.Since(start); took > d+receiveGraceRaw+closedGrace {
+					t.Errorf("Close took %v with a bound of %v", took, d)
+				}
+				if st := c.ObservationStats(); st.DroppedConnectionClosed != 0 || len(m.at) != 1 {
+					t.Errorf("%+v, %d delivered; want ConnectionClosed delivered", st, len(m.at))
+				}
+				if st := c.CloseStats(); st.Running != 1 {
+					t.Errorf("CloseStats %+v, want the RawHook abandoned", st)
+				}
+				close(hold)
+				<-served
+				<-c.obs.done
+			})
+		})
+	}
+}
+
+// OBS-R03: a ConnectionClosed observation lost with a reader that Close or
+// Abort gave up is counted, at once and once.
+func TestAbort_DroppedConnectionClosedCounted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		srv := identifyServer(t)
+		cl, sv := loopbackPair()
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(context.Background(), sv) }()
+		r := &receiveArmed{Transport: cl, hold: make(chan struct{})}
 		m := closedNotice{at: make(chan time.Time, 1)}
-		c, _, served, hold := blockedHookClient(t, m)
-		ctx, cancel := context.WithTimeout(context.Background(), closedOrderWait/2)
-		defer cancel()
-		_ = c.Close(ctx)
-		if st := c.ObservationStats(); st.DroppedConnectionClosed != 1 || len(m.at) != 0 {
-			t.Errorf("%+v, %d delivered; want ConnectionClosed dropped, counted", st, len(m.at))
+		c, err := NewClient(context.Background(), r, DialOptions{Metrics: m})
+		if err != nil {
+			t.Fatal(err)
 		}
-		close(hold)
+		synctest.Wait()
+		r.deaf.Store(true)
+		if _, err := c.Identify(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Abort(context.Background())
+		for _, when := range []string{"after Abort", "after the reader returned"} {
+			if st := c.ObservationStats(); st.DroppedConnectionClosed != 1 || len(m.at) != 0 {
+				t.Errorf("%s: %+v, %d delivered; want one ConnectionClosed dropped", when, st, len(m.at))
+			}
+			if when == "after Abort" {
+				close(r.hold)
+				<-c.readerDone
+			}
+		}
 		<-served
-		<-c.obs.done
-		if len(m.at) != 0 {
-			t.Error("ConnectionClosed delivered after Close gave it up")
-		}
 	})
+}
+
+// slowReceive delays what Receive returns once armed.
+type slowReceive struct {
+	Transport
+	d     time.Duration
+	armed atomic.Bool
+}
+
+func (s *slowReceive) Receive(ctx context.Context) ([]byte, error) {
+	b, err := s.Transport.Receive(ctx)
+	if s.armed.Load() {
+		time.Sleep(s.d)
+	}
+	return b, err
+}
+
+type closedMetrics struct {
+	NopMetrics
+	f func()
+}
+
+func (m closedMetrics) ObserveConnection(e ConnectionEvent) {
+	if e.State == ConnectionClosed {
+		m.f()
+	}
+}
+
+// With callbacks that return, ConnectionClosed is the last observation
+// however long the peer takes for the release.
+func TestClose_ConnectionClosedLastWithSlowPeer(t *testing.T) {
+	for _, tc := range []struct{ delay, drain time.Duration }{
+		{1200 * time.Millisecond, 0}, {40 * time.Millisecond, 50 * time.Millisecond},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var mu sync.Mutex
+			var got []string
+			add := func(s string) { mu.Lock(); got = append(got, s); mu.Unlock() }
+			srv := identifyServer(t)
+			cl, sv := loopbackPair()
+			served := make(chan error, 1)
+			go func() { served <- srv.Serve(context.Background(), sv) }()
+			tr := &slowReceive{Transport: cl, d: tc.delay}
+			c, err := NewClient(context.Background(), tr, DialOptions{DrainTimeout: tc.drain,
+				Metrics: closedMetrics{f: func() { add("closed") }}, RawHook: func(d string, _ []byte) { add(d) }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			tr.armed.Store(true)
+			_ = c.Close(context.Background())
+			<-served
+			mu.Lock()
+			defer mu.Unlock()
+			if len(got) == 0 || got[len(got)-1] != "closed" {
+				t.Errorf("delay %v, DrainTimeout %v: observations %v, want ConnectionClosed last", tc.delay, tc.drain, got)
+			}
+		})
+	}
 }

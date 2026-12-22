@@ -570,3 +570,153 @@ func TestClose_ReleaseReceiveHeld(t *testing.T) {
 		}
 	})
 }
+
+// C5, C6: connections that arrive before any call is counted as abandoned
+// are bounded too: ListenAndServe keeps at most openHeadroom connections
+// beyond MaxAssociations, and one that an Accept was waiting for.
+func TestListenAndServe_BurstOfHeldTransportsBounded(t *testing.T) {
+	const limit, peers = 2, 100
+	bound := limit + openHeadroom(limit) + 1
+	t.Run("Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv := NewServer(ServerOptions{MaxAssociations: limit})
+			ln, stop := listening(srv)
+			var held []*closeHeldTransport
+			for range peers {
+				cl, sv := loopbackPair()
+				h := newCloseHeldTransport(sv)
+				h.armed.Store(true)
+				_ = cl.Close()
+				select {
+				case ln.ch <- h:
+					held = append(held, h)
+				case <-time.After(time.Minute):
+				}
+			}
+			if n := srv.AbandonedRunning(); n != len(held) || n < limit || n > bound {
+				t.Errorf("%d Closes held of %d accepted, want at most %d", n, len(held), bound)
+			}
+			for _, h := range held {
+				h.free()
+			}
+			synctest.Wait()
+			srv.connsMu.Lock()
+			open := srv.open
+			srv.connsMu.Unlock()
+			if open != 0 {
+				t.Errorf("%d places held after every Close returned", open)
+			}
+			stop()
+		})
+	})
+	t.Run("Receive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv := NewServer(ServerOptions{MaxAssociations: limit})
+			ln, stop := listening(srv)
+			d := &deafTransport{hold: make(chan struct{})}
+			accepted := 0
+			for range peers {
+				select {
+				case ln.ch <- d:
+					accepted++
+				case <-time.After(time.Minute):
+				}
+			}
+			if n := srv.AbandonedRunning(); n > bound || accepted < limit {
+				t.Errorf("%d Receives held, %d accepted; want at most %d", n, accepted, bound)
+			}
+			close(d.hold)
+			stop()
+		})
+	})
+}
+
+// silentTransport is a connection from addr that sends nothing.
+type silentTransport struct {
+	Transport
+	addr net.Addr
+}
+
+func (s silentTransport) RemoteAddr() net.Addr { return s.addr }
+
+// C5: one source that connects and sends no association request holds at
+// most its share of the connections: another source associates.
+func TestListenAndServe_SilentSourceLeavesRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewServer(ServerOptions{MaxAssociations: 4})
+		ln, stop := listening(srv)
+		from := func(tr Transport, host string) Transport {
+			return silentTransport{tr, &net.TCPAddr{IP: net.ParseIP(host), Port: 40000}}
+		}
+		for range 60 {
+			_, sv := loopbackPair()
+			ln.ch <- from(sv, "192.0.2.1")
+			synctest.Wait()
+		}
+		srv.connsMu.Lock()
+		waiting := srv.receiving[sourceKey{host: "192.0.2.1"}]
+		srv.connsMu.Unlock()
+		if waiting != srv.maxReceiving {
+			t.Errorf("%d connections of the silent source wait, want its share %d", waiting, srv.maxReceiving)
+		}
+		cl, sv := loopbackPair()
+		ln.ch <- from(sv, "192.0.2.2")
+		c, err := NewClient(t.Context(), cl, DialOptions{})
+		if err != nil {
+			t.Fatalf("association of another source = %v", err)
+		}
+		_ = c.Close(context.Background())
+		stop()
+	})
+}
+
+func TestReceivingPerSource(t *testing.T) {
+	for _, tc := range []struct{ maxAssoc, perSource, headroom, want int }{
+		{-1, 1, 16, 8}, {1, 1, 16, 8}, {4, 3, 16, 8}, {100, 8, 100, 16}, {1000, 8, 128, 16}, {1000, 900, 128, 64},
+	} {
+		if h, n := openHeadroom(tc.maxAssoc), receivingPerSource(tc.maxAssoc, tc.perSource); h != tc.headroom || n != tc.want {
+			t.Errorf("MaxAssociations %d, per source %d: headroom %d, share %d; want %d, %d", tc.maxAssoc, tc.perSource, h, n, tc.headroom, tc.want)
+		}
+	}
+}
+
+// laterAsPanicErr is an error whose As method panics from its nth call on.
+type laterAsPanicErr struct {
+	calls *atomic.Int32
+	n     int32
+}
+
+func (laterAsPanicErr) Error() string { return "later" }
+func (e laterAsPanicErr) As(any) bool {
+	if e.calls.Add(1) >= e.n {
+		panic("As")
+	}
+	return false
+}
+
+// C10: whichever call of a method of the handler's error panics, the
+// request is answered and the association goes on: none is made outside
+// the recover.
+func TestServer_HandlerErrorNotWalkedOutsideTheGuard(t *testing.T) {
+	for n := int32(1); n <= 10; n++ {
+		synctest.Test(t, func(t *testing.T) {
+			srv := NewServer(ServerOptions{})
+			var calls, asCalls atomic.Int32
+			srv.HandleIdentify(func(context.Context, IdentifyRequest) (*ServerIdentity, error) {
+				if calls.Add(1) == 1 {
+					return nil, laterAsPanicErr{&asCalls, n}
+				}
+				return &ServerIdentity{}, nil
+			})
+			c, served := serveLoopback(t, srv, DialOptions{})
+			if _, err := c.Identify(context.Background()); err == nil {
+				t.Error("Identify succeeded, want a ServiceError")
+			}
+			if _, err := c.Identify(context.Background()); err != nil {
+				t.Errorf("As panics on call %d: second Identify = %v", n, err)
+			}
+			_ = c.Close(context.Background())
+			<-served
+		})
+	}
+}

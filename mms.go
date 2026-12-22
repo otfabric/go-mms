@@ -180,6 +180,7 @@ func newClient(ctx context.Context, conn Transport, opts DialOptions) (*Client, 
 		}
 		c.obs = newObsQueue(n)
 		c.obs.closedWait = min(closedOrderWait, c.drainTimeout()/2)
+		c.obs.expectClosed = c.opts.Metrics != nil
 		if opts.Logger != nil {
 			c.rlogger = clientLogger(queuedHandler{h: opts.Logger.Handler(), q: c.obs, level: opts.ObservationQueue.LogLevel}, remote)
 			c.closeLogger = clientLogger(queuedHandler{h: opts.Logger.Handler(), q: c.obs, level: opts.ObservationQueue.LogLevel, own: true}, remote)
@@ -627,8 +628,7 @@ func (c *Client) finishShutdown(ctx context.Context, running runningMarks, abort
 		} else if wait != nil && !waitDone(bound, wait) {
 			// Its record is queued already: what runs now is accounted
 			// in CloseStats.
-			q.halt()
-			q.abandonRunning()
+			q.giveUp()
 		}
 	}
 
@@ -1990,6 +1990,7 @@ func (c *Client) holdRelease() bool {
 	if c.obs == nil || c.opts.RawHook == nil || !c.obs.reserve() {
 		return false
 	}
+	c.obs.beginRelease()
 	c.releaseHeld.Store(true)
 	return true
 }
@@ -1998,6 +1999,7 @@ func (c *Client) endRelease(held bool) {
 	if held {
 		c.releaseHeld.Store(false)
 		c.obs.fill(nil, 0)
+		c.obs.endRelease()
 	}
 }
 
