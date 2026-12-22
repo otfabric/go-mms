@@ -290,7 +290,7 @@ func TestObservationQueue_HeldClosedObserver(t *testing.T) {
 			t.Fatal("Done held by the ConnectionClosed observation")
 		}
 		<-g.entered
-		if !c.obs.app.holdsAbandoned() {
+		if !c.obs.closedApp.holdsAbandoned() {
 			t.Error("the held observation is not accounted as abandoned")
 		}
 		close(g.open)

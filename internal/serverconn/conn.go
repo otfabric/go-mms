@@ -19,6 +19,7 @@ import (
 	"github.com/otfabric/go-mms/internal/berutil"
 	"github.com/otfabric/go-mms/internal/codec"
 	"github.com/otfabric/go-mms/internal/isostack"
+	"github.com/otfabric/go-mms/internal/panicval"
 	"github.com/otfabric/go-mms/internal/pdu"
 )
 
@@ -96,6 +97,13 @@ type Conn struct {
 	mmsOpts   MMSOptions
 	contexts  isostack.Contexts
 
+	// abandonSend, abandonClose and panicked are the hooks of the options
+	// New got (Abandon, AbandonClose or else Abandon, Panicked). They never
+	// change: a close or a timer on another goroutine reads them while
+	// AcceptAssociation replaces mmsOpts.
+	abandonSend, abandonClose func() (returned func())
+	panicked                  func(method string, value any) error
+
 	pendingReq        *isostack.AssociateRequest
 	pendingInitReq    *pdu.InitiateRequest
 	pendingNegotiated MMSOptions
@@ -172,18 +180,61 @@ type MMSOptions struct {
 	// goroutine that stopped waiting, and returns the function the
 	// abandoned call's own goroutine calls when the call finally returns.
 	Abandon func() (returned func())
+
+	// AbandonClose, when set, is called instead of Abandon for the
+	// transport's Close.
+	AbandonClose func() (returned func())
+
+	// Panicked, when set, is called on the goroutine that recovered a
+	// panic with value raised by the transport's method (Send, Receive or
+	// Close), and returns the error that reports it. It runs library code
+	// only.
+	Panicked func(method string, value any) error
 }
 
 // New creates a new server connection.
 func New(t Transport, logger *slog.Logger, handler ServiceHandler, opts MMSOptions) *Conn {
-	return &Conn{
-		sendSem:   make(chan struct{}, 1),
-		transport: t,
-		logger:    logger,
-		handler:   handler,
-		mmsOpts:   opts,
-		contexts:  isostack.DefaultContexts,
+	c := &Conn{
+		sendSem:      make(chan struct{}, 1),
+		transport:    t,
+		logger:       logger,
+		handler:      handler,
+		mmsOpts:      opts,
+		contexts:     isostack.DefaultContexts,
+		abandonSend:  opts.Abandon,
+		abandonClose: opts.AbandonClose,
+		panicked:     opts.Panicked,
 	}
+	if c.abandonClose == nil {
+		c.abandonClose = opts.Abandon
+	}
+	return c
+}
+
+// transportCall runs fn, which calls the transport's method, and returns
+// its error. A panic of the transport is recovered and returned as an
+// error (MMSOptions.Panicked): it ends the association, not the process,
+// whatever goroutine the call runs on. runtime.Goexit is left alone.
+func (c *Conn) transportCall(method string, fn func() error) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			if p := c.panicked; p != nil {
+				err = p(method, v)
+				return
+			}
+			err = fmt.Errorf("serverconn: transport %s panicked: %s", method, panicval.String(v))
+		}
+	}()
+	return fn()
+}
+
+// transportReceive is the transport's Receive through transportCall.
+func (c *Conn) transportReceive(ctx context.Context) (data []byte, err error) {
+	err = c.transportCall("Receive", func() (err error) {
+		data, err = c.transport.Receive(ctx)
+		return err
+	})
+	return data, err
 }
 
 // Serve runs the request/response loop until the client disconnects
@@ -231,7 +282,7 @@ const idleAbortTimeout = time.Second
 // receive returns at most 2*idleAbortTimeout after the abort started.
 func (c *Conn) receive(ctx context.Context) ([]byte, error) {
 	if c.mmsOpts.IdleTimeout <= 0 {
-		return c.transport.Receive(ctx)
+		return c.transportReceive(ctx)
 	}
 	rctx, cancel := context.WithTimeoutCause(ctx, c.mmsOpts.IdleTimeout, ErrIdle)
 	defer cancel()
@@ -255,7 +306,7 @@ func (c *Conn) receive(ctx context.Context) ([]byte, error) {
 			abort()
 		}
 	})
-	data, err := c.transport.Receive(rctx)
+	data, err := c.transportReceive(rctx)
 	stop()
 	if !idle() {
 		return data, err
@@ -517,12 +568,12 @@ func (c *Conn) sendBounded(ctx context.Context, lead time.Duration, data []byte)
 		c.release()
 		return ErrClosing
 	}
-	call := c.watch()
+	call := c.watch(c.abandonSend)
 	var err error
 	go func() {
 		defer call.finish()
 		defer c.release()
-		err = c.transport.Send(ctx, data)
+		err = c.transportCall("Send", func() error { return c.transport.Send(ctx, data) })
 		call.returned = true
 	}()
 	select {
@@ -565,7 +616,7 @@ const (
 // finished it, returned is set before when the call returned (not
 // runtime.Goexit).
 type watchedCall struct {
-	c        *Conn
+	account  func() (returned func()) // counts the call when it is abandoned; may be nil
 	state    atomic.Int32
 	done     chan struct{}
 	recorded chan struct{} // closed once abandon recorded the call
@@ -573,8 +624,8 @@ type watchedCall struct {
 	release  func()
 }
 
-func (c *Conn) watch() *watchedCall {
-	return &watchedCall{c: c, done: make(chan struct{}), recorded: make(chan struct{})}
+func (c *Conn) watch(account func() (returned func())) *watchedCall {
+	return &watchedCall{account: account, done: make(chan struct{}), recorded: make(chan struct{})}
 }
 
 // finish ends the call on its own goroutine; a call that was abandoned
@@ -600,8 +651,8 @@ func (w *watchedCall) abandon() bool {
 	if !w.state.CompareAndSwap(callRunning, callAbandoned) {
 		return false
 	}
-	if a := w.c.mmsOpts.Abandon; a != nil {
-		w.release = a()
+	if w.account != nil {
+		w.release = w.account()
 	}
 	close(w.recorded)
 	return true
@@ -700,13 +751,13 @@ func (c *Conn) StartClose() { c.startClose() }
 func (c *Conn) startClose() *watchedCall {
 	c.closeOnce.Do(func() {
 		c.closeStarted.Store(true)
-		call := c.watch()
+		call := c.watch(c.abandonClose)
 		c.closing = call
 		overdue := time.AfterFunc(closeTimeout, func() { call.abandon() })
 		go func() {
 			defer call.finish()
 			defer overdue.Stop()
-			c.closeErr = c.transport.Close()
+			c.closeErr = c.transportCall("Close", c.transport.Close)
 			call.returned = true
 		}()
 	})

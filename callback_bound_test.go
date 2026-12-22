@@ -48,10 +48,10 @@ func (o closedObserver) ObserveConnection(ev ConnectionEvent) {
 }
 
 // C11: Close returns at its context while the Closed observation, which
-// started after Close was called, is held. Since v1.18.0 it runs on the
-// observation goroutine, not on the reader: the reader has exited (Done is
-// closed) and the observation goroutine is the only one left, accounted as
-// abandoned until the observer returns. At v1.17.0 the observer held the
+// started after Close was called, is held. Since v1.27.0 it runs on a
+// goroutine of its own (since v1.18.0 not on the reader): the reader has
+// exited (Done is closed) and that goroutine is the only one left,
+// accounted as abandoned until the observer returns. At v1.17.0 the observer held the
 // reader, and Done stayed open.
 func TestClose_ObserverHeld_ReturnsAtContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -74,17 +74,17 @@ func TestClose_ObserverHeld_ReturnsAtContext(t *testing.T) {
 		default:
 			t.Fatal("the reader waits for the held observer")
 		}
-		if !c.obs.app.holdsAbandoned() {
+		if !c.obs.closedApp.holdsAbandoned() {
 			t.Error("the held observer is not accounted as abandoned")
 		}
 
 		close(g.open)
 		<-c.obs.done
 		synctest.Wait()
-		if c.obs.app.holdsAbandoned() {
+		if c.obs.closedApp.holdsAbandoned() {
 			t.Error("the account of the returned observer is not released")
 		}
-		if n := c.obs.app.abandoned.Load(); n != 1 {
+		if n := c.obs.closedApp.abandoned.Load(); n != 1 {
 			t.Errorf("abandoned = %d, want 1", n)
 		}
 		_ = waitServe(t, served)

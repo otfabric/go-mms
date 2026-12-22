@@ -44,9 +44,17 @@ import (
 //     client without calling the handler's Enabled; the delivery goroutine
 //     then calls Enabled and Handle.
 //   - The ConnectionClosed observation is delivered after [Client.Done]
-//     is closed, possibly after Close or Abort returned. It is the last
-//     observation of the association; only the records of Close and Abort
-//     may follow it. The send-side RawHook observation of a PDU whose
+//     is closed, possibly after Close or Abort returned, on a goroutine of
+//     its own that starts when the association ends: a callback that
+//     blocks does not hold it back, and no observation takes its place. It
+//     waits for the observations queued before it at most 1s (half of
+//     [DialOptions.DrainTimeout] when that is less), and not at all once
+//     Abort stopped waiting for a running callback; within that wait it is
+//     the last observation of the association, which only the records of
+//     Close and Abort may follow. Past it, it is delivered while the
+//     others go on, so a [Metrics] method may then run at the same time as
+//     a RawHook or a log handler. Before v1.27.0 it always waited, however
+//     long a callback blocked. The send-side RawHook observation of a PDU whose
 //     write started before the reader ended is delivered before it, also
 //     when the writer queues it after the reader ended; the RawHook
 //     observations of the release that Close makes after the Conclude,
@@ -102,6 +110,11 @@ type ObservationStats struct {
 	// Close or Abort (also counted in [CloseStats.DiscardedObservations]);
 	// and log records whose handler panicked.
 	Dropped uint64
+	// DroppedConnectionClosed is the number of ConnectionClosed
+	// observations not delivered (zero or one), also counted in Dropped:
+	// Close or Abort stopped waiting before it was, or gave up the reader
+	// that makes it. Since v1.27.0.
+	DroppedConnectionClosed uint64
 	// Exited is the number of observation callbacks that called
 	// runtime.Goexit.
 	Exited uint64
@@ -120,6 +133,7 @@ func (c *Client) ObservationStats() ObservationStats {
 	if q := c.obs; q != nil {
 		st.Delivered = q.delivered.Load()
 		st.Dropped = q.dropped.Load()
+		st.DroppedConnectionClosed = q.droppedClosed.Load()
 		st.Exited = q.exited.Load()
 	}
 	return st
@@ -148,8 +162,8 @@ func (c *Client) FlushObservations(ctx context.Context) error {
 	}
 	w, ended := q.flush()
 	if ended {
-		// Once the queue has ended, everything is done when its delivery
-		// goroutine ends.
+		// Once the queue has ended, everything is done when its goroutines
+		// end.
 		return waitCtx(ctx, q.done)
 	}
 	if w == nil {
@@ -186,10 +200,32 @@ type obsQueue struct {
 	final  bool // the reader ended: nothing more is queued but reserved places
 	// writers counts the places reserved by writers (a write that started
 	// while the reader ran, Close's release, the record of Close or
-	// Abort), not yet filled. closed is the reader's last observation,
-	// delivered when the queue is empty and writers is zero.
+	// Abort), not yet filled.
 	writers int
-	closed  func()
+	// closed is the reader's last observation, the ConnectionClosed one,
+	// until deliverClosed takes it: it has a goroutine and an account of
+	// its own, so that a callback that blocks the delivery goroutine does
+	// not hold it. closedWait bounds how long it waits for the queue, for
+	// the order of the two. closedOff is set by halt. closedDone is closed
+	// when it was delivered or dropped, or there is none.
+	closed        func()
+	closedWait    time.Duration
+	closedOff     bool
+	closedApp     appAccount
+	closedDone    chan struct{}
+	closedStarted bool // deliverClosed runs, or ran
+	closedSettled bool
+	droppedClosed atomic.Uint64
+	// expectClosed is set when the client has a Metrics: the reader ends
+	// with a ConnectionClosed observation. closedLost is set when its loss
+	// was counted already, with the reader that Close or Abort gave up.
+	// releasing, when not nil, is closed when Close's release has ended.
+	expectClosed bool
+	closedLost   bool
+	releasing    chan struct{}
+	// halted is closed when the queue is given up (halt, haltOrdinary).
+	halted     chan struct{}
+	haltedOnce sync.Once
 	// optionalOff is set by Abort: the observations queued and those still
 	// to come are discarded, except the ConnectionClosed observation and
 	// Abort's own record. stop is set when Close or Abort stops waiting
@@ -222,8 +258,10 @@ type obsQueue struct {
 	discarded atomic.Uint64 // the part of dropped that Close or Abort discarded
 	exited    atomic.Uint64
 
-	app  appAccount
-	done chan struct{} // closed when the delivery goroutine ends
+	app     appAccount
+	drained chan struct{} // closed when the delivery goroutine ends
+	parts   int           // of done, not yet over: the delivery goroutine and closed; guarded by mu
+	done    chan struct{} // closed when drained and closedDone are
 	// bound is the timer of drainBehind, stopped when the queue ends.
 	bound *time.Timer
 }
@@ -246,7 +284,38 @@ type flushWaiter struct {
 }
 
 func newObsQueue(limit int) *obsQueue {
-	return &obsQueue{limit: limit, budget: queueByteBudget(limit), wake: make(chan struct{}, 1), logger: slog.New(discardHandler{}), done: make(chan struct{})}
+	return &obsQueue{
+		limit: limit, budget: queueByteBudget(limit), wake: make(chan struct{}, 1), logger: slog.New(discardHandler{}),
+		closedWait: closedOrderWait, closedDone: make(chan struct{}), halted: make(chan struct{}),
+		drained: make(chan struct{}), parts: 2, done: make(chan struct{}),
+	}
+}
+
+// closedOrderWait is the longest that the ConnectionClosed observation
+// waits for the observations queued before it.
+const closedOrderWait = time.Second
+
+// endPartLocked records that the delivery goroutine ended, or that the
+// ConnectionClosed observation is settled; with both, the queue is done.
+func (q *obsQueue) endPartLocked() {
+	if q.parts--; q.parts > 0 {
+		return
+	}
+	if q.bound != nil {
+		q.bound.Stop()
+	}
+	close(q.done)
+}
+
+// settleClosedLocked records that the ConnectionClosed observation was
+// delivered or dropped, or that there is none, once.
+func (q *obsQueue) settleClosedLocked() {
+	if q.closedSettled {
+		return
+	}
+	q.closedSettled = true
+	close(q.closedDone)
+	q.endPartLocked()
 }
 
 // fitsLocked reports whether an observation of size octets fits.
@@ -414,6 +483,22 @@ func (q *obsQueue) releaseOwn() {
 	q.signal()
 }
 
+// beginRelease and endRelease mark the release that Close makes in a place
+// taken by reserve: the ConnectionClosed observation waits for its end, so
+// that however long the peer takes, closedWait bounds only the callbacks.
+func (q *obsQueue) beginRelease() {
+	q.mu.Lock()
+	q.releasing = make(chan struct{})
+	q.mu.Unlock()
+}
+
+func (q *obsQueue) endRelease() {
+	q.mu.Lock()
+	close(q.releasing)
+	q.releasing = nil
+	q.mu.Unlock()
+}
+
 // fill queues fn, which owns size octets of payload, in a place taken by
 // reserve, or gives the place up when fn is nil. A full queue drops fn,
 // counted.
@@ -439,24 +524,78 @@ func (q *obsQueue) fillItem(it obsItem) {
 	q.signal()
 }
 
-// finish keeps the reader's last observation, fn (nil for none), in a
-// place of its own and ends the queue: the delivery goroutine delivers fn
-// and ends once what is queued is delivered and every reserved place is
-// filled. A second call (Close ended the queue of a reader it abandoned)
-// drops fn, counted.
+// finish ends the queue: the delivery goroutine ends once what is queued
+// is delivered and every reserved place is filled. fn (nil for none) is
+// the reader's last observation, the ConnectionClosed one, which
+// deliverClosed delivers. After a first call (Close ended the queue of a
+// reader it abandoned), or once Close or Abort gave it up, fn is dropped,
+// counted.
 func (q *obsQueue) finish(fn func()) {
 	q.mu.Lock()
-	late := q.final || q.stop.Load()
-	if !late {
-		q.closed = fn
-	}
+	late := q.final || q.closedOff
 	q.final = true
+	switch {
+	case !late && fn != nil:
+		q.closed, q.closedStarted = fn, true
+		go q.deliverClosed()
+	case !q.closedStarted:
+		q.settleClosedLocked()
+	}
+	lost := !q.closedLost && (late && fn != nil || !late && fn == nil && q.expectClosed)
+	q.closedLost = q.closedLost || lost
 	q.mu.Unlock()
-	if late && fn != nil {
-		q.dropped.Add(1)
-		q.discarded.Add(1)
+	if lost {
+		q.countClosedDropped()
 	}
 	q.signal()
+}
+
+func (q *obsQueue) countClosedDropped() {
+	q.dropped.Add(1)
+	q.discarded.Add(1)
+	q.droppedClosed.Add(1)
+}
+
+// deliverClosed delivers the ConnectionClosed observation on a goroutine
+// of its own: when what was queued before it was delivered, or was given
+// up, and at most closedWait after the association ended, the release
+// that Close makes included.
+func (q *obsQueue) deliverClosed() {
+	returned := false
+	defer func() {
+		if !returned {
+			q.exited.Add(1)
+			q.logger.Error("mms: an observation callback called runtime.Goexit; observations go on", "error", errCallbackExited)
+		}
+		q.mu.Lock()
+		q.settleClosedLocked()
+		q.mu.Unlock()
+	}()
+	q.mu.Lock()
+	releasing := q.releasing
+	q.mu.Unlock()
+	if releasing != nil {
+		select {
+		case <-releasing:
+		case <-q.halted:
+		}
+	}
+	t := time.NewTimer(q.closedWait)
+	defer t.Stop()
+	select {
+	case <-q.drained:
+	case <-q.halted:
+	case <-t.C:
+	}
+	q.mu.Lock()
+	fn := q.closed
+	q.closed = nil
+	q.mu.Unlock()
+	if fn != nil {
+		q.closedApp.run(fn)
+		q.delivered.Add(1)
+	}
+	returned = true
 }
 
 // discardOptional is Abort's: the observations queued now, and those
@@ -479,16 +618,47 @@ func (q *obsQueue) boundBy(t *time.Timer) {
 	q.mu.Unlock()
 }
 
-// stopAtBound ends a queue that has not ended at its bound: it halts it
-// and abandons the callback running now, if any, both counted.
+// closedGrace is how long after the bound of Close or Abort the
+// ConnectionClosed observation, held until then by the order after a
+// callback that does not return, may take to be delivered.
+const closedGrace = 100 * time.Millisecond
+
+// giveUp ends the queue at the bound of Close or Abort: what is queued is
+// discarded and the callback running now abandoned, both counted. The
+// ConnectionClosed observation waits for the others no longer and is
+// delivered now: when it was not running yet, giveUp waits closedGrace for
+// it, and then it is abandoned, counted.
+func (q *obsQueue) giveUp() {
+	q.haltOrdinary()
+	q.mu.Lock()
+	pending := q.closedStarted && !q.closedSettled
+	q.mu.Unlock()
+	if pending && q.closedApp.mark() == 0 {
+		t := time.NewTimer(closedGrace)
+		select {
+		case <-q.closedDone:
+		case <-t.C:
+		}
+		t.Stop()
+	}
+	q.halt()
+	q.abandonRunning()
+}
+
+// stopAtBound ends a queue that has not ended at its bound (giveUp).
 func (q *obsQueue) stopAtBound() {
 	select {
 	case <-q.done:
 		return
 	default:
 	}
-	q.halt()
+	q.giveUp()
+}
+
+// abandonRunning abandons the callbacks running now, if any, counted.
+func (q *obsQueue) abandonRunning() {
 	q.app.abandon(q.app.mark())
+	q.closedApp.abandon(q.closedApp.mark())
 }
 
 // halt is called when Close or Abort stops waiting for the queue: every
@@ -498,14 +668,27 @@ func (q *obsQueue) stopAtBound() {
 // discarded now.
 func (q *obsQueue) halt() int {
 	q.mu.Lock()
-	q.stop.Store(true)
-	n := q.dropQueuedLocked(func(obsItem) bool { return true })
-	if q.closed != nil {
-		q.closed = nil
+	q.closedOff = true
+	closed := q.closed != nil
+	q.closed = nil
+	q.mu.Unlock()
+	n := q.haltOrdinary()
+	if closed {
+		q.countClosedDropped()
 		n++
 	}
+	return n
+}
+
+// haltOrdinary is halt for every observation but the ConnectionClosed one,
+// which is delivered now, on its own goroutine.
+func (q *obsQueue) haltOrdinary() int {
+	q.mu.Lock()
+	q.stop.Store(true)
+	n := q.dropQueuedLocked(func(obsItem) bool { return true })
 	q.mu.Unlock()
 	q.countDiscarded(n)
+	q.haltedOnce.Do(func() { close(q.halted) })
 	q.signal()
 	return n
 }
@@ -567,16 +750,12 @@ func (q *obsQueue) next() (obsItem, bool) {
 			return it, true
 		}
 		if q.final && q.writers == 0 {
-			fn := q.closed
-			q.closed = nil
-			if fn == nil {
-				q.ended = true
-				// Nothing is queued any more: a FlushObservations waiting
-				// now waits for nothing.
-				q.settleLocked(q.queued - q.settled)
-			}
+			q.ended = true
+			// Nothing is queued any more: a FlushObservations waiting now
+			// waits for nothing.
+			q.settleLocked(q.queued - q.settled)
 			q.mu.Unlock()
-			return obsItem{fn: fn}, fn != nil
+			return obsItem{}, false
 		}
 		q.mu.Unlock()
 		<-q.wake
@@ -593,11 +772,9 @@ func (q *obsQueue) deliver() {
 	defer func() {
 		if returned {
 			q.mu.Lock()
-			if q.bound != nil {
-				q.bound.Stop()
-			}
+			close(q.drained)
+			q.endPartLocked()
 			q.mu.Unlock()
-			close(q.done)
 			return
 		}
 		q.exited.Add(1)

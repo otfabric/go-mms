@@ -113,7 +113,7 @@ var ErrRefused = errors.New("serverconn: association refused")
 func (c *Conn) ReceiveAssociation(ctx context.Context) (acse.AuthInfo, error) {
 	var noAuth acse.AuthInfo
 
-	data, err := c.transport.Receive(ctx)
+	data, err := c.transportReceive(ctx)
 	if err != nil {
 		return noAuth, fmt.Errorf("serverconn: receive association: %w", err)
 	}

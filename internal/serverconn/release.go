@@ -48,7 +48,7 @@ func (c *Conn) awaitRelease(ctx context.Context) error {
 	}
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	data, err := c.transport.Receive(rctx)
+	data, err := c.transportReceive(rctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("serverconn: await release: %w", ctx.Err())

@@ -163,11 +163,14 @@ type Listener struct {
 	// handshake goroutines running after their opening expired
 	// lingeringTotal counts the openings that expired (ListenerStats.LingeringTotal).
 
-	// events runs the log records and SecurityEvents of the listener;
-	// log queues its records there (nil without WithLogger).
+	// events runs the SecurityEvents of the listener and logs its log
+	// records, each on a goroutine of its own: a log handler that blocks
+	// never holds an event back. log queues its records in logs (nil
+	// without WithLogger).
 
 	// taken after a slot's mu, never before
 	// handshaking and lingering connections per peer
+	// handshaking and lingering connections, at most maxOpen
 
 	// closed when the accept loop stops
 	// why the accept loop stopped; set before done is closed
@@ -182,9 +185,9 @@ Listener accepts TCP connections, performs the TP0 handshake for each, and retur
 
 Handshakes run concurrently in the background, bounded by [WithHandshakeTimeout](#func-withhandshaketimeout), so a peer that connects and stays silent never blocks other connections. At most 64 connections handshake at a time, at most 8 of them from one peer: an IPv4 address, or an IPv6 /64, which holds every address one host can take. A connection beyond either is closed as soon as it is accepted, and the listener goes on accepting. Handshaken connections wait for Accept outside these places, at most 64; one beyond is closed. [Listener.Stats](#func-listener-stats) counts both.
 
-A connection holds its handshake place for at most the handshake deadline, application code included: at the deadline the listener closes a connection whose opening has not ended and gives its place back, even while a connection authorizer or a tls.Config callback is still running on it; what the callback returns later is discarded. Its goroutine lingers until the callback returns, counted in [ListenerStats.Lingering](#func-listenerstats-lingering) and [ListenerStats.LingeringTotal](#func-listenerstats-lingeringtotal), and keeps its peer's share, never a handshake place.
+A connection holds its handshake place for at most the handshake deadline, application code included: at the deadline the listener closes a connection whose opening has not ended and gives its place back, even while a connection authorizer or a tls.Config callback is still running on it; what the callback returns later is discarded. Its goroutine lingers until the callback returns, counted in [ListenerStats.Lingering](#func-listenerstats-lingering) and [ListenerStats.LingeringTotal](#func-listenerstats-lingeringtotal), and keeps its peer's share, never a handshake place. At most 128 connections are handshaking or lingering together: with more than 64 lingering, fewer than 64 handshake, and with 128 every new connection is closed when it is accepted, counted in [ListenerStats.RefusedLingering](#func-listenerstats-refusedlingering), until a callback returns (since v1.27.0; before, only a peer's share bounded the lingering goroutines).
 
-The listener's log records ([WithLogger](#func-withlogger)) and \[SecurityEvent]s ([WithSecurityEvents](#func-withsecurityevents)) are handed to the application on a goroutine of their own, in order, at most 256 queued; one beyond is dropped and counted in [ListenerStats.DroppedEvents](#func-listenerstats-droppedevents). A handler or function that blocks holds no handshake place and no other connection.
+The listener's log records ([WithLogger](#func-withlogger)) and \[SecurityEvent]s ([WithSecurityEvents](#func-withsecurityevents)) are handed to the application on two goroutines of their own, each in order, at most 256 of each queued; one beyond is dropped and counted in [ListenerStats.DroppedLogRecords](#func-listenerstats-droppedlogrecords) or [ListenerStats.DroppedSecurityEvents](#func-listenerstats-droppedsecurityevents). A handler or function that blocks holds no handshake place, no other connection and not the other one: neither a log handler that blocks nor any number of log records delays or drops a security event (since v1.27.0; before, both shared one queue and one goroutine). There is no order between a record and an event.
 
 Listener implements [mms.TransportListener](https://pkg.go.dev/github.com/otfabric/go-mms#TransportListener).
 
@@ -234,7 +237,7 @@ func (l *Listener) Close() error
 
 Close closes the underlying TCP listener and any connection still handshaking or waiting for Accept, and returns when the goroutines of the listener have stopped, except handshake goroutines whose opening had not ended: Close ends their opening as the deadline does and does not wait for application code still running on them (a connection authorizer, a tls.Config callback); [ListenerStats.Lingering](#func-listenerstats-lingering) counts them until they return. A blocked [Listener.Accept](#func-listener-accept) returns an error.
 
-Close then hands the queued log records and SecurityEvents to the application within the handshake timeout ([WithHandshakeTimeout](#func-withhandshaketimeout)). What is still queued then is discarded, counted in [ListenerStats.DroppedEvents](#func-listenerstats-droppedevents), and a call still running is abandoned, counted in [ListenerStats.AbandonedEvents](#func-listenerstats-abandonedevents); nothing queued is handed over after Close returned (since v1.23.0). Records and events after Close are dropped, counted. Close is idempotent.
+Close then hands the queued log records and SecurityEvents to the application, both within one handshake timeout ([WithHandshakeTimeout](#func-withhandshaketimeout)). What is still queued then is discarded, counted in [ListenerStats.DroppedLogRecords](#func-listenerstats-droppedlogrecords) and [ListenerStats.DroppedSecurityEvents](#func-listenerstats-droppedsecurityevents), and a call still running is abandoned, counted in [ListenerStats.AbandonedEvents](#func-listenerstats-abandonedevents); nothing queued is handed over after Close returned (since v1.23.0). Records and events after Close are dropped, counted. Close is idempotent.
 
 #### func (Listener) Stats
 
@@ -277,26 +280,43 @@ type ListenerStats struct {
 	// that has not returned. Each keeps its peer's share until it returns,
 	// so a peer has at most 8; none keeps a handshake place. Since
 	// v1.16.0; before v1.20.0 at most 64 lingered and a further opening
-	// that reached its deadline kept its handshake place.
+	// that reached its deadline kept its handshake place. Since v1.27.0
+	// at most 128 connections are handshaking or lingering together
+	// (RefusedLingering), so at most 128 linger.
 	Lingering int
+	// RefusedLingering counts connections closed when they were accepted
+	// because 128 connections were handshaking or lingering: application
+	// code that does not return (see Lingering) has used up the listener's
+	// budget. Since v1.27.0.
+	RefusedLingering uint64
 	// LingeringTotal counts the handshake goroutines counted in
 	// Lingering, whether or not they have returned since: those whose
 	// opening ended at its deadline (also counted in TimedOut) and those
 	// whose opening [Listener.Close] ended. It only grows. Since v1.25.0.
 	LingeringTotal uint64
-	// DroppedEvents counts the log records and [SecurityEvent]s of the
-	// listener that were not handed to the application: 256 were queued,
-	// or the handler or function called runtime.Goexit or a log handler
-	// panicked. Since v1.20.0. Since v1.23.0 it also counts those that
-	// [Listener.Close] discarded when it stopped waiting for them, and
-	// those after Close.
+	// DroppedEvents is the sum of DroppedLogRecords and
+	// DroppedSecurityEvents. Since v1.20.0.
 	DroppedEvents uint64
-	// AbandonedEvents counts the calls of the log handler or of the
+	// DroppedLogRecords counts the log records of the listener that were
+	// not handed to the handler of [WithLogger]: 256 were queued, the
+	// handler panicked or called runtime.Goexit, [Listener.Close]
+	// discarded them when it stopped waiting, or they came after Close.
+	// Since v1.27.0; before, DroppedEvents counted them together with the
+	// security events.
+	DroppedLogRecords uint64
+	// DroppedSecurityEvents counts the [SecurityEvent]s that were not
+	// handed to the function of [WithSecurityEvents]: 256 were queued, the
+	// function called runtime.Goexit, Close discarded them when it stopped
+	// waiting, or they came after Close. Log records never take their
+	// places. Since v1.27.0.
+	DroppedSecurityEvents uint64
+	// AbandonedEvents counts the calls of the log handler and of the
 	// SecurityEvents function that [Listener.Close] stopped waiting for
 	// while they ran. It only grows. Since v1.23.0.
 	AbandonedEvents uint64
 	// AbandonedEventsRunning is the number of the calls counted in
-	// AbandonedEvents that still run now (zero or one). Since v1.23.0.
+	// AbandonedEvents that still run now: at most one of the log handler
+	// and one of the SecurityEvents function. Since v1.23.0.
 	AbandonedEventsRunning int
 }
 ```
@@ -401,7 +421,7 @@ WithRetry makes [DialTCP](#func-dialtcp) and [Dial](#func-dial) retry failed att
 func WithSecurityEvents(f func(SecurityEvent)) Option
 ```
 
-WithSecurityEvents makes a [Listener](#type-listener) report the facts of [SecurityEventKind](#type-securityeventkind) to f. f is called on a goroutine of the listener's own, in order, after the connection was closed and its handshake place given back: an f that blocks holds no handshake place and no other connection. At most 256 events wait; one beyond is dropped and counted in [ListenerStats.DroppedEvents](#func-listenerstats-droppedevents). A panic in f is logged (with [WithLogger](#func-withlogger)) and changes nothing; the event is a copy. Ignored by [Dial](#func-dial) and [DialTCP](#func-dialtcp). Since v1.13.0; before v1.20.0 f was called on the handshake goroutine and held the handshake place.
+WithSecurityEvents makes a [Listener](#type-listener) report the facts of [SecurityEventKind](#type-securityeventkind) to f. f is called on a goroutine of the listener's own, in order, after the connection was closed and its handshake place given back: an f that blocks holds no handshake place and no other connection. The events have a queue and a goroutine apart from the log records of [WithLogger](#func-withlogger) (since v1.27.0): a log handler that blocks, or any number of records, neither delays nor drops one. At most 256 events wait; one beyond is dropped and counted in [ListenerStats.DroppedSecurityEvents](#func-listenerstats-droppedsecurityevents). A panic in f is logged (with [WithLogger](#func-withlogger)) and changes nothing; the event is a copy. Ignored by [Dial](#func-dial) and [DialTCP](#func-dialtcp). Since v1.13.0; before v1.20.0 f was called on the handshake goroutine and held the handshake place.
 
 #### func WithTLSConfig
 

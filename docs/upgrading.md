@@ -7,6 +7,26 @@ The library stays on v1. Changes that contain what one peer or one callback can 
 are in minor releases, and have no option to restore the behaviour before unless the
 section names one.
 
+## To v1.27.0
+
+What a custom `Transport`, a connection authorizer or an observer that does not return
+can hold is bounded in the places that were left, and security events no longer share a
+queue with log records or raw PDUs. No option restores the behaviour before.
+
+| Change | Who notices | What to do |
+|---|---|---|
+| At most 128 connections of an `iso.Listener` are handshaking or lingering together. Beyond it a connection is closed when it is accepted, counted in `ListenerStats.RefusedLingering`. Before, only a peer's share of 8 bounded the lingering ones | Listeners whose connection authorizer or `tls.Config` callback does not return: after 128 such calls no connection is accepted until one returns | Honour the callback's `ctx`; watch `Lingering` and `RefusedLingering` |
+| The log records and the security events of an `iso.Listener` have a queue and a goroutine each | Programs whose `slog.Handler` and `WithSecurityEvents` function share state without a lock, or rely on the order between a record and an event | Guard what they share |
+| The client's `ConnectionClosed` observation waits for the observations queued before it at most 1 s (half of `DrainTimeout` when that is less), with a `RawHook` counted from the end of the release that `Close` makes, on a goroutine of its own. At the bound of `Close` or `Abort` it is delivered, for which they may take 100 ms longer | Programs whose `RawHook` or log handler is that far behind when the association ends: `ConnectionClosed` is then not the last call, and can overlap the others. Programs that treat it as "no more calls" | Guard what a `Metrics` shares with a `RawHook`; use `FlushObservations` or `Close` to know that everything was delivered |
+| `ListenAndServe` waits for a `Transport`'s `Close` at most 1 s after it started; one that has not returned holds a place of `MaxAssociations`. While they hold every place no connection is accepted | Servers on a custom `Transport` whose `Close` blocks | Make `Close` return; watch `AbandonedRunning` |
+| A `Receive` that waits for the association request and returns for neither its context nor `Close` is counted 1 s after `AssociationTimeout` and holds a place; with every place held a connection is refused before it is read (`ErrLimitReached`) | Servers on such a custom `Transport` | Make `Receive` return when the transport is closed |
+| `ListenAndServe` keeps at most `MaxAssociations` and 16 to 128 more connections open; at the bound it accepts nothing until one ends. One source has at most `MaxAssociationsPerSource` and 8 more connections waiting for their association request; a further one is closed without being read | Servers whose clients open many connections at once or hold them open without associating | Raise `MaxAssociations`, and for many waiting connections from one source `MaxAssociationsPerSource` as well |
+| With every place of `MaxAssociations` held by `Authorizer` or `Transport` calls that do not return, a further connection is closed with nothing read or sent, instead of being refused with an AARE | Servers whose `Authorizer` or `Transport` does not return | Make the call honour its context |
+| `Close` of an `iso` transport under TLS takes at most about 500 ms; before, up to 5 s when the peer read nothing | A peer that stopped reading: its connection ends or is reset without the close_notify alert | None |
+| `ListenAndServe` waits for its listener's `Close` at most `ServeJoinTimeout`, then counts it | Servers whose listener takes longer than 5 s to close, such as an `iso.Listener` with a log handler that blocks: `ListenAndServe` returns before | Raise `ServeJoinTimeout`, or watch `AbandonedRunning` |
+| `NewClient` returns within 100 ms of its context's end although the `Transport`'s `Receive` does not return, and waits 1 s for its `Close` when the association failed | Clients on a custom `Transport` that blocks | Make `Receive` and `Close` return |
+| A panic of a custom `Transport` ends its association with an error matching `ErrCallbackFailed`. Before, it ended the process on a goroutine of the library, and reached the caller of `Serve` or `NewClient` on theirs | Programs that recover such a panic around `Serve` or `NewClient` | Check for `ErrCallbackFailed` |
+
 ## To v1.26.0
 
 The server closes a custom `Transport` on a goroutine of its own and waits for its

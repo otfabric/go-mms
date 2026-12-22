@@ -184,6 +184,26 @@ type Server struct {
 	// still run and hold a place of maxAssociations (abandonWork);
 	// guarded by connsMu.
 	held int
+	// heldReceives is the number of Serve calls whose custom Transport's
+	// Receive had not returned a second after the association timeout
+	// closed the transport (abandonReceive); each holds a place of
+	// maxAssociations until its Receive returns. heldCloses is the part of
+	// held that are Transport Close calls: while it reaches
+	// maxAssociations, ListenAndServe accepts nothing (waitRoom), nor while
+	// open, the connections it accepted that are still open (connPlace),
+	// is maxOpen; closesChanged, when not nil, is closed when either goes
+	// down or Shutdown starts. receiving counts the connections waiting for
+	// their association request by source, at most maxReceiving each.
+	// Guarded by connsMu.
+	heldReceives  int
+	heldCloses    int
+	closesChanged chan struct{}
+	open, maxOpen int
+	receiving     map[sourceKey]int
+	maxReceiving  int
+	// listenerCloses is the number of abandoned listener Close calls that
+	// have not returned yet (listenerClose).
+	listenerCloses atomic.Int64
 	// authorizeTimeout is ServerOptions.AuthorizeTimeout resolved; the
 	// auth counters are AuthorizerStats.
 	authorizeTimeout        time.Duration
@@ -232,6 +252,11 @@ type ServerConn struct {
 	// abandonedServe is set when the server stopped waiting for this
 	// Serve while it ran (abandonServe); set and read under connsMu.
 	abandonedServe bool
+	// receiving is set while Serve waits for the AARQ in the transport's
+	// Receive; heldReceive when abandonReceive gave that wait up. Both
+	// under connsMu.
+	receiving   bool
+	heldReceive bool
 	// endService cancels the context of the association's handlers, with
 	// its cause; set before the association is registered.
 	endService context.CancelCauseFunc
@@ -298,10 +323,13 @@ func NewServer(opts ServerOptions) *Server {
 		},
 		conns:        make(map[*ServerConn]struct{}),
 		perSource:    make(map[sourceKey]int),
+		receiving:    make(map[sourceKey]int),
 		maxPerSource: perSourceOrDefault(opts.MaxAssociationsPerSource, limitOrDefault(opts.MaxAssociations, defaultMaxAssociations)),
 		listeners:    make(map[TransportListener]struct{}),
 		serving:      make(map[*ServerConn]context.CancelCauseFunc),
 	}
+	s.maxOpen = max(0, s.maxAssociations) + openHeadroom(s.maxAssociations)
+	s.maxReceiving = receivingPerSource(s.maxAssociations, s.maxPerSource)
 	s.invalid = opts.Validate()
 	if opts.Logger != nil {
 		s.logger = slog.New(lane.NewHandler(logger.Handler(), &s.logs))
@@ -461,13 +489,50 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 	if s.invalid != nil {
 		return s.invalid
 	}
-	remote := remoteAddrOf(conn)
+	sc, logger := s.newServerConn(conn, nil)
+	return s.serveConn(ctx, conn, sc, logger)
+}
+
+// newServerConn returns the ServerConn of a connection to serve and its
+// logger. A panic of a custom Transport's RemoteAddr is recovered: the
+// connection then has no remote address. place is the one ListenAndServe
+// took for conn, nil without.
+func (s *Server) newServerConn(conn Transport, place *connPlace) (*ServerConn, *slog.Logger) {
+	returned := false
+	defer func() {
+		if !returned {
+			// A method of the transport called runtime.Goexit: the
+			// connection is closed as at the end of an association.
+			_ = serverconn.New(conn, s.logger, nil, serverconn.MMSOptions{Abandon: s.abandonWork, AbandonClose: s.abandonClose(place)}).Close()
+		}
+	}()
+	var remote string
+	_ = guard(s.logger, "Transport.RemoteAddr", func() { remote = remoteAddrOf(conn) })
 	logger := s.logger
 	if remote != "" {
 		logger = logger.With("remote_addr", remote)
 	}
 	sc := &ServerConn{busy: make(chan struct{}, 1), remote: remote, source: sourceKeyOf(remote), frsmTable: newFRSMTable(), id: associationIDs.Add(1)}
+	connOpts := s.assocOpts
+	connOpts.MaxPDUSize = s.mmsOpts.MaxPDUSize
+	_ = guard(logger, "Transport.MaxMMSPDU", func() { connOpts.MaxPDUSize = transportPDULimit(conn, s.mmsOpts.MaxPDUSize) })
+	connOpts.MaxOutstandingCalling = s.mmsOpts.MaxOutstandingCalling
+	connOpts.MaxOutstandingCalled = s.mmsOpts.MaxOutstandingCalled
+	connOpts.DataStructureNestingLevel = s.mmsOpts.DataStructureNestingLevel
+	connOpts.Responded = s.responded(sc, logger)
+	connOpts.Rejected = s.rejected(sc)
+	connOpts.Abandon = s.abandonWork
+	connOpts.AbandonClose = s.abandonClose(place)
+	connOpts.Panicked = func(method string, value any) error {
+		return callbackFailed(logger, "Transport."+method, value)
+	}
+	sc.conn = serverconn.New(conn, logger, s.handler(sc, logger), connOpts)
+	returned = true
+	return sc, logger
+}
 
+// serveConn serves conn, whose ServerConn is sc.
+func (s *Server) serveConn(ctx context.Context, conn Transport, sc *ServerConn, logger *slog.Logger) error {
 	// A callback on this goroutine that calls runtime.Goexit ends it
 	// without Serve returning: the deferred functions of serve release
 	// the slot and the association, and callbackExited closes the
@@ -475,7 +540,7 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 	returned := false
 	defer func() {
 		if !returned {
-			s.callbackExited(sc, conn, logger)
+			s.callbackExited(sc, logger)
 		}
 	}()
 	err := s.serve(ctx, conn, sc, logger)
@@ -495,19 +560,10 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 	defer s.untrackServe(sc)
 	defer s.releaseSlot(sc)
 
-	connOpts := s.assocOpts
-	connOpts.MaxPDUSize = transportPDULimit(conn, s.mmsOpts.MaxPDUSize)
-	connOpts.MaxOutstandingCalling = s.mmsOpts.MaxOutstandingCalling
-	connOpts.MaxOutstandingCalled = s.mmsOpts.MaxOutstandingCalled
-	connOpts.DataStructureNestingLevel = s.mmsOpts.DataStructureNestingLevel
-	connOpts.Responded = s.responded(sc, logger)
-	connOpts.Rejected = s.rejected(sc)
-	connOpts.Abandon = s.abandonWork
-	c := serverconn.New(conn, logger, s.handler(sc, logger), connOpts)
-	sc.conn = c
+	c := sc.conn
 
 	// Cancelling ctx closes the transport so a blocked Receive returns.
-	stopOnCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stopOnCancel := context.AfterFunc(ctx, c.StartClose)
 	defer stopOnCancel()
 
 	authToken, err := s.associate(ctx, conn, sc, logger)
@@ -583,10 +639,15 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 	c := sc.conn
 	actx, cancel := context.WithTimeout(ctx, s.assocTimeout)
 	defer cancel()
-	stop := context.AfterFunc(actx, func() { _ = conn.Close() })
+	stop := context.AfterFunc(actx, c.StartClose)
 	defer stop()
 
-	authInfo, err := c.ReceiveAssociation(actx)
+	if n, held := s.placesHeld(); held {
+		logger.Warn("mms: limit reached", "limit", "MaxAssociations", "max", s.maxAssociations, "held_calls", n)
+		limErr := fmt.Errorf("mms: association refused: %d calls of application code that did not return hold every place of ServerOptions.MaxAssociations (%d)", n, s.maxAssociations)
+		return nil, classify(limErr, ErrAssociationFailed, ErrLimitReached)
+	}
+	authInfo, err := s.receiveAssociation(actx, sc, logger)
 	if err != nil {
 		if deadlinePassed(actx) && !errors.Is(err, context.DeadlineExceeded) {
 			err = errors.Join(context.DeadlineExceeded, err)
@@ -600,7 +661,13 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 		return nil, classify(errors.Join(limErr, c.RejectAssociationLimit(actx)), ErrAssociationFailed, ErrLimitReached)
 	}
 
-	authCtx := s.buildAuthContext(conn, authInfo, calledApplication(c))
+	var authCtx *AuthContext
+	if cbErr := guard(logger, "Transport.TLSConnectionState or RemoteAddr", func() { authCtx = s.buildAuthContext(conn, authInfo, calledApplication(c)) }); cbErr != nil {
+		// What the peer proved is unknown: refused.
+		s.releaseSlot(sc)
+		_ = c.RejectAssociation(actx, authRejectDiagnostic(authInfo))
+		return nil, classify(cbErr, ErrAssociationFailed)
+	}
 	var authToken any
 	if s.authenticator != nil {
 		var result AuthResult
@@ -613,16 +680,23 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 				logger.Warn("mms: authenticator did not return within the association timeout", "association_timeout", s.assocTimeout)
 			}
 		})
-		cbErr := guard(logger, "Authenticator", func() { result, authErr = s.authenticator(actx, authCtx) })
+		// The error is rendered inside the guard: its Error method is
+		// application code too, and panics for a typed nil pointer.
+		var authText string
+		cbErr := guard(logger, "Authenticator", func() {
+			if result, authErr = s.authenticator(actx, authCtx); authErr != nil {
+				authText = authErr.Error()
+			}
+		})
 		stopMiss()
 		if cbErr != nil {
-			authErr = cbErr
+			authErr, authText = cbErr, cbErr.Error()
 		}
 		var reason error
 		switch {
 		case authErr != nil:
-			logger.Warn("mms: authenticator error", "error", authErr)
-			reason = classify(&AuthenticationError{Reason: authErr.Error()}, kindsOf(cbErr)...)
+			logger.Warn("mms: authenticator error", "error", authText)
+			reason = classify(&AuthenticationError{Reason: authText}, kindsOf(cbErr)...)
 		case !result.Accept:
 			logger.Warn("mms: authentication rejected")
 			reason = &AuthenticationError{Reason: "authenticator rejected"}
@@ -679,10 +753,9 @@ func (s *Server) handler(sc *ServerConn, logger *slog.Logger) serverconn.Service
 			sc.pending.err = err
 			return 0, false, nil, err
 		}
-		respTag, constructed, payload, err := s.dispatchGuarded(ctx, logger, svc, invokeID, serviceTag, body)
-		err = toWireServiceError(err)
+		respTag, constructed, payload, answer, err := s.dispatchGuarded(ctx, logger, svc, invokeID, serviceTag, body)
 		sc.pending.err = err
-		return respTag, constructed, payload, err
+		return respTag, constructed, payload, answer
 	}
 }
 
@@ -705,15 +778,43 @@ func requestEnded(ctx context.Context) error {
 // dispatchGuarded runs dispatch. A handler, callback or provider that does
 // not return normally is logged with its stack, and the request is
 // answered with ServiceError vmd-state vmd-operational-problem (ISO 9506-2
-// clause 7.4.1); the error matches ErrCallbackFailed.
-func (s *Server) dispatchGuarded(ctx context.Context, logger *slog.Logger, svc Service, invokeID codec.InvokeID, serviceTag int, body []byte) (respTag int, constructed bool, payload []byte, err error) {
+// clause 7.4.1); the error matches ErrCallbackFailed. answer is what
+// serverconn answers for err: nil without one, otherwise an error of the
+// library, so that nothing calls the methods of the handler's error on the
+// association's goroutine after the recover ended.
+func (s *Server) dispatchGuarded(ctx context.Context, logger *slog.Logger, svc Service, invokeID codec.InvokeID, serviceTag int, body []byte) (respTag int, constructed bool, payload []byte, answer, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			cbErr := callbackFailed(logger, "handler of "+svc.String(), r, "service", svc.String(), "invoke_id", invokeID)
-			respTag, constructed, payload, err = 0, false, nil, fmt.Errorf("%w: %w", cbErr, errOperationalProblem)
+			respTag, constructed, payload = 0, false, nil
+			answer, err = errOperationalProblem, fmt.Errorf("%w: %w", cbErr, errOperationalProblem)
 		}
 	}()
-	return s.dispatch(ctx, invokeID, serviceTag, body)
+	respTag, constructed, payload, err = s.dispatch(ctx, invokeID, serviceTag, body)
+	// Under the recover: looking for a ServiceError in the handler's error
+	// calls its Unwrap and As methods, application code.
+	err = toWireServiceError(err)
+	return respTag, constructed, payload, wireAnswer(err), err
+}
+
+// errObjectAccessUnsupported answers a request whose handler returned an
+// error that says nothing of the answer: ServiceError access
+// object-access-unsupported.
+var errObjectAccessUnsupported = &serverconn.ServiceError{ErrorClass: 7, ErrorCode: 1}
+
+// wireAnswer returns the error of serverconn that err, a result of
+// toWireServiceError, holds, on its own.
+func wireAnswer(err error) error {
+	if err == nil {
+		return nil
+	}
+	if e, ok := errors.AsType[*serverconn.RejectError](err); ok {
+		return e
+	}
+	if e, ok := errors.AsType[*serverconn.ServiceError](err); ok {
+		return e
+	}
+	return errObjectAccessUnsupported
 }
 
 // kindsOf returns the sentinel kinds of a callback error to add to an
@@ -733,6 +834,9 @@ func toWireServiceError(err error) error {
 		return nil
 	}
 	if _, ok := errors.AsType[*serverconn.ServiceError](err); ok {
+		return err
+	}
+	if _, ok := errors.AsType[*serverconn.RejectError](err); ok {
 		return err
 	}
 	if se, ok := errors.AsType[*ServiceError](err); ok {
@@ -842,7 +946,7 @@ func (s *Server) registerConn(sc *ServerConn) error {
 func (s *Server) takeSlot(sc *ServerConn) (limit string, value int) {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
-	if s.associations+s.held >= s.maxAssociations {
+	if s.associations+s.held+s.heldReceives >= s.maxAssociations {
 		return "MaxAssociations", s.maxAssociations
 	}
 	if s.perSource[sc.source] >= s.maxPerSource {
@@ -952,6 +1056,7 @@ func (s *Server) untrackServe(sc *ServerConn) {
 	if sc.abandonedServe {
 		s.abandonedServes.Add(-1)
 	}
+	s.endReceiveLocked(sc)
 	if s.servingChanged != nil {
 		close(s.servingChanged)
 		s.servingChanged = nil
@@ -1087,6 +1192,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	defer stop()
 	s.connsMu.Lock()
 	s.shutdown = true
+	s.closesChangedLocked()
 	lns := make([]TransportListener, 0, len(s.listeners))
 	for ln := range s.listeners {
 		lns = append(lns, ln)
@@ -1116,18 +1222,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// A listener's Close can wait for application code (transport/iso
 	// waits for its handshake goroutines): each is closed on its own
 	// goroutine, waited for below only within ctx.
-	lnsClosed := make(chan struct{})
-	if len(lns) == 0 {
-		close(lnsClosed)
-	} else {
-		var lnWG sync.WaitGroup
-		for _, ln := range lns {
-			lnWG.Go(func() { _ = ln.Close() })
-		}
-		go func() {
-			lnWG.Wait()
-			close(lnsClosed)
-		}()
+	lnCloses := make([]*listenerClose, len(lns))
+	for i, ln := range lns {
+		lnCloses[i] = s.closeListener(ln)
 	}
 	// Not associated yet: cancelling the context of Serve closes its
 	// transport, which ends ReceiveAssociation, and registerConn refuses
@@ -1156,13 +1253,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	wg.Wait()
 	s.waitServing(bound, own)
-	select {
-	case <-lnsClosed:
-	default:
-		select {
-		case <-lnsClosed:
-		case <-bound.Done():
-			s.abandoned.Add(1)
+	for _, lc := range lnCloses {
+		if !waitDone(bound, lc.done) && s.abandonListenerClose(lc) {
 			s.logger.Warn("mms: shutdown stopped waiting for a listener to close", "error", bound.Err())
 		}
 	}
@@ -1247,7 +1339,14 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 //     wait for it ended: the bound of Abort or of Shutdown, and at most
 //     1s after the Close started, whether the server waits for it or not
 //     (since v1.26.0, before which such a Close outside the idle abort
-//     was waited for without a bound).
+//     was waited for without a bound); since v1.27.0 also the Close with
+//     which ListenAndServe ends every connection;
+//   - each Serve whose custom Transport's Receive, waiting for the
+//     association request, had not returned 1s after the
+//     AssociationTimeout or the end of its context closed the transport
+//     (since v1.27.0);
+//   - a listener Close that ListenAndServe stopped waiting for at
+//     ServeJoinTimeout (since v1.27.0).
 //
 // Shutdown and the AssociationTimeout count a Serve once between them;
 // the join of ListenAndServe is a wait of its own and counts its
@@ -1258,18 +1357,22 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 // Transport call holds one place of MaxAssociations until it returns,
 // also after its association ended, so new associations are refused
 // while associations and such calls take every place. A Transport call
-// is counted once, however many waits for it end. Before v1.23.0, a
+// is counted once, however many waits for it end. While Transport Close
+// calls alone hold every place, ListenAndServe accepts no connection, and
+// while such Receive calls do, a connection is refused before it is read
+// (since v1.27.0). Before v1.23.0, a
 // Serve outside a request and the calls on the lanes were not counted.
 func (s *Server) Abandoned() uint64 {
 	return s.abandoned.Load()
 }
 
 // AbandonedRunning returns how many of the Serve calls, lane calls,
-// Authorizer calls and Transport calls counted in [Server.Abandoned] are
+// Authorizer calls, Transport calls and (since v1.27.0) listener Close
+// calls counted in [Server.Abandoned] are
 // still running now; it goes down as each one returns. Since v1.23.0;
 // the Authorizer and Transport calls since v1.25.0.
 func (s *Server) AbandonedRunning() int {
-	n := int(s.abandonedServes.Load()) + s.heldWork()
+	n := int(s.abandonedServes.Load()+s.listenerCloses.Load()) + s.heldWork()
 	for _, l := range []*lane.Lane{&s.logs, &s.events, &s.metricsLane} {
 		n += l.Running()
 	}
@@ -1656,7 +1759,18 @@ func infoReportRequestToWire(req *InformationReportRequest) (*pdu.InformationRep
 //   - ListenAndServe takes ownership of the listener and closes it on
 //     return. The caller must not close the listener separately.
 //   - Each accepted transport is closed automatically when its Serve
-//     goroutine finishes (via deferred Close).
+//     goroutine finishes: once, on a goroutine of its own, waited for at
+//     most 1s and then counted ([Server.Abandoned]), holding a place of
+//     [ServerOptions.MaxAssociations] until it returns. While such calls
+//     hold every place, no connection is accepted (since v1.27.0).
+//   - At most MaxAssociations connections and 16 to 128 more (as many as
+//     MaxAssociations within those) are open, from Accept until the
+//     transport's Close returned; at that bound none is accepted until one
+//     ends (since v1.27.0).
+//
+// A panic of a [Transport] method ends that connection, logged, with an
+// error matching [ErrCallbackFailed] (since v1.27.0; before, it ended the
+// process).
 //
 // Each accepted connection is handled by [Server.Serve] in its own
 // goroutine. Connection-level serve errors are logged but do not stop
@@ -1672,7 +1786,8 @@ func infoReportRequestToWire(req *InformationReportRequest) (*pdu.InformationRep
 // returned; after a [Server.Shutdown], when Shutdown has ended them. It
 // waits at most [ServerOptions.ServeJoinTimeout] (5s by default) for a
 // Serve goroutine still inside application code (a handler, Variable or
-// provider that does not return), and then returns without it.
+// provider that does not return) and for the listener's Close (since
+// v1.27.0), and then returns without them, counted.
 //
 // A Server whose options [ServerOptions.Validate] refuses accepts
 // nothing: ListenAndServe closes ln and returns that error at once.
@@ -1680,34 +1795,36 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 	if s.invalid != nil {
 		// Nothing is accepted; ln is closed as when the server is shut
 		// down.
-		_ = ln.Close()
+		s.closeUnserved(ln)
 		return s.invalid
 	}
 	s.connsMu.Lock()
 	if s.shutdown {
 		s.connsMu.Unlock()
-		_ = ln.Close()
+		s.closeUnserved(ln)
 		return ErrServerClosed
 	}
 	s.listeners[ln] = struct{}{}
 	s.connsMu.Unlock()
 
-	// Deferred in this order: the listener is closed first, then the
-	// connection goroutines are waited for.
+	// Deferred in this order: the listener's Close is started first, then
+	// the connection goroutines and that Close are waited for.
 	connCtx, cancelConns := context.WithCancel(ctx)
 	defer cancelConns()
 	var conns serveSet
-	defer s.joinServes(&conns)
+	var lnClose *listenerClose
+	defer func() { s.joinServes(&conns, lnClose) }()
 	defer func() {
 		s.connsMu.Lock()
 		delete(s.listeners, ln)
 		s.connsMu.Unlock()
-		_ = ln.Close()
+		lnClose = s.closeListener(ln)
 	}()
 
 	s.logger.Info("mms: server listening", "addr", ln.Addr().String())
 	var retry acceptRetry
 	for {
+		s.waitRoom(ctx)
 		conn, err := ln.Accept(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1727,10 +1844,15 @@ func (s *Server) ListenAndServe(ctx context.Context, ln TransportListener) error
 		}
 		retry.reset()
 
+		place := s.openConn()
 		conns.start(func() {
-			defer func() { _ = conn.Close() }()
-			// Serve logs and reports the outcome itself.
-			_ = s.Serve(connCtx, conn)
+			defer s.leave(place)
+			sc, logger := s.newServerConn(conn, place)
+			// Waited for at most a second, then counted, holding a place
+			// of MaxAssociations until it returns.
+			defer func() { _ = sc.conn.Close() }()
+			// serveConn logs and reports the outcome itself.
+			_ = s.serveConn(connCtx, conn, sc, logger)
 		})
 	}
 }
@@ -1832,14 +1954,20 @@ func serveJoinTimeout(d time.Duration) time.Duration {
 // accept loop has stopped, at most ServerOptions.ServeJoinTimeout, and
 // then it counts and logs the goroutines that still run (they are inside
 // application code: each keeps its association's MaxAssociations slot
-// until it returns).
-func (s *Server) joinServes(w *serveSet) {
+// until it returns). Within the same bound it waits for the listener's
+// Close, counted and logged when it has not returned.
+func (s *Server) joinServes(w *serveSet, lc *listenerClose) {
 	done, _ := w.stop()
-	t := time.NewTimer(s.serveJoinTimeout)
-	defer t.Stop()
+	bound, cancel := context.WithTimeout(context.Background(), s.serveJoinTimeout)
+	defer cancel()
+	defer func() {
+		if lc != nil && !waitDone(bound, lc.done) && s.abandonListenerClose(lc) {
+			s.logger.Warn("mms: ListenAndServe stopped waiting for its listener to close", "timeout", s.serveJoinTimeout)
+		}
+	}()
 	select {
 	case <-done:
-	case <-t.C:
+	case <-bound.Done():
 		w.mu.Lock()
 		n := w.running
 		w.mu.Unlock()

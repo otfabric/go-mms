@@ -116,8 +116,11 @@ type SecurityEvent struct {
 // [SecurityEventKind] to f. f is called on a goroutine of the listener's
 // own, in order, after the connection was closed and its handshake place
 // given back: an f that blocks holds no handshake place and no other
-// connection. At most 256 events wait; one beyond is dropped and counted
-// in [ListenerStats.DroppedEvents]. A panic in f is logged (with
+// connection. The events have a queue and a goroutine apart from the log
+// records of [WithLogger] (since v1.27.0): a log handler that blocks, or
+// any number of records, neither delays nor drops one. At most 256 events
+// wait; one beyond is dropped and counted in
+// [ListenerStats.DroppedSecurityEvents]. A panic in f is logged (with
 // [WithLogger]) and changes nothing; the event is a copy. Ignored by
 // [Dial] and [DialTCP]. Since v1.13.0; before v1.20.0 f was called on the
 // handshake goroutine and held the handshake place.

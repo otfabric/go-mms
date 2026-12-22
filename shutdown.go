@@ -24,8 +24,10 @@ type CloseStats struct {
 	// Abort stopped waiting for while they still ran: an application
 	// callback on a delivery goroutine, the reader in a [Transport]'s
 	// Receive that had not returned, or a Transport's Close that had not
-	// returned; and the Transport's Send calls that had not returned at
-	// [DialOptions.SendTimeout], also before Close or Abort was called.
+	// returned; the Transport's Send calls that had not returned at
+	// [DialOptions.SendTimeout], also before Close or Abort was called; and
+	// the Receive of Close's release that had not returned at its bound
+	// (since v1.27.0).
 	Abandoned uint64
 
 	// Running is the number of the abandoned goroutines that still run
@@ -38,12 +40,16 @@ type CloseStats struct {
 // [DialOptions.SendTimeout].
 func (c *Client) CloseStats() CloseStats {
 	st := CloseStats{DiscardedReports: c.reports.shutdownDiscarded.Load()}
-	st.Abandoned += c.shutdown.sends.Load()
-	st.Running += int(c.shutdown.sendsRunning.Load())
+	st.Abandoned += c.shutdown.calls.Load()
+	st.Running += int(c.shutdown.callsRunning.Load())
 	if q := c.obs; q != nil {
 		st.DiscardedObservations = q.discarded.Load()
 		st.Abandoned += q.app.abandoned.Load()
 		if q.app.holdsAbandoned() {
+			st.Running++
+		}
+		st.Abandoned += q.closedApp.abandoned.Load()
+		if q.closedApp.holdsAbandoned() {
 			st.Running++
 		}
 	}
@@ -75,8 +81,8 @@ func (c *Client) CloseStats() CloseStats {
 type shutdownAccount struct {
 	reader         atomic.Bool   // the reader had not ended
 	transportClose atomic.Bool   // the Transport's Close had not returned
-	sends          atomic.Uint64 // Send calls abandoned at SendTimeout or ctx
-	sendsRunning   atomic.Int64  // of those, the ones that have not returned
+	calls          atomic.Uint64 // Send calls abandoned at SendTimeout or ctx, and receiveBounded's
+	callsRunning   atomic.Int64  // of those, the ones that have not returned
 }
 
 func (a *shutdownAccount) abandonReader()         { a.reader.Store(true) }

@@ -223,40 +223,55 @@ func TestListener_LingeringKeepsThePeerShare(t *testing.T) {
 	})
 }
 
-// C5: a lingering goroutine keeps no handshake place. With 64 openings
-// lingering past their deadline, 64 more that reach theirs give their
-// places back too, and a new connection is served. Before v1.20.0 at most
-// 64 lingered: the second openings kept their places until their
-// goroutines returned, and every new connection was refused.
-func TestListener_LingeringKeepsNoHandshakePlace(t *testing.T) {
+// C5, C6: a lingering goroutine keeps no handshake place, and at most
+// maxOpen connections handshake or linger together, however many deadlines
+// pass and however many peers connect: beyond it a connection is closed
+// when it is accepted, counted, and one is served again as soon as a
+// callback returns. Before v1.27.0 only a peer's share bounded the
+// lingering goroutines: 20 deadlines of 64 peers left 1280.
+func TestListener_LingeringIsBoundedOverall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const n = 2 * maxPendingHandshakes
 		release := make(chan struct{})
 		var asked atomic.Int32
 		auth := func(context.Context, ConnectionRequest) error {
-			if asked.Add(1) <= n {
+			if asked.Add(1) <= maxOpen {
 				<-release
 			}
 			return nil
 		}
-		pl := newPipeListener(n + 1)
+		pl := newPipeListener(maxPendingHandshakes + 1)
 		l := NewListener(pl, WithHandshakeTimeout(openingTimeout), WithConnectionAuthorizer(auth))
 		startAcceptLoop(l)
-		for range 2 {
-			for range maxPendingHandshakes {
-				opening(t, pl, nil)
+		round := func(r, n int) {
+			t.Helper()
+			for i := range n {
+				opening(t, pl, peerAt(fmt.Sprintf("2001:db8:%x:%x::1", r, i)))
 			}
 			synctest.Wait()
 			time.Sleep(openingTimeout)
 			synctest.Wait()
 		}
-		if st := l.Stats(); st.Handshaking != 0 || lingeringOf(l) != n || timedOutOf(l) != n {
-			t.Fatalf("%+v, lingering %d, timed out %d; want no place held, %d lingering", st, lingeringOf(l), timedOutOf(l), n)
+		round(0, maxPendingHandshakes)
+		round(1, maxPendingHandshakes-1)
+		if st := l.Stats(); st.Handshaking != 0 || st.Lingering != maxOpen-1 || st.TimedOut != maxOpen-1 || st.RefusedLingering != 0 {
+			t.Fatalf("%+v; want no place held, %d lingering, none refused", st, maxOpen-1)
 		}
-		served := opening(t, pl, nil)
+		// The last place, then 18 more rounds of new peers.
+		round(2, 1)
+		for r := range 18 {
+			round(3+r, maxPendingHandshakes)
+		}
+		if st := l.Stats(); st.Lingering != maxOpen || int(asked.Load()) != maxOpen || st.RefusedLingering != 18*maxPendingHandshakes || st.RefusedCapacity != 0 {
+			t.Fatalf("%+v, %d authorizer calls; want %d lingering and every other connection refused, counted", st, asked.Load(), maxOpen)
+		}
+
+		// One callback returns: one more connection opens.
+		release <- struct{}{}
 		synctest.Wait()
-		if err := <-served; err != nil || l.Stats().RefusedCapacity != 0 {
-			t.Errorf("new connection: %v, %+v; want it served", err, l.Stats())
+		served := opening(t, pl, peerAt("2001:db8:ffff::1"))
+		synctest.Wait()
+		if err := <-served; err != nil {
+			t.Errorf("new connection after a callback returned: %v, %+v; want it served", err, l.Stats())
 		}
 
 		closed := make(chan error, 1)
@@ -272,8 +287,8 @@ func TestListener_LingeringKeepsNoHandshakePlace(t *testing.T) {
 		}
 		close(release)
 		synctest.Wait()
-		if lingeringOf(l) != 0 {
-			t.Errorf("lingering %d after every authorizer returned", lingeringOf(l))
+		if n := l.Stats().Lingering; n != 0 {
+			t.Errorf("lingering %d after every authorizer returned", n)
 		}
 	})
 }

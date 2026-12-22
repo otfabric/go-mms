@@ -465,14 +465,10 @@ func (s *Server) rejected(sc *ServerConn) func(codec.InvokeID, bool, int, int) {
 // Serve returning: an application callback called runtime.Goexit. The
 // deferred functions of Serve have released the slot and the association;
 // this closes the transport and reports the end.
-func (s *Server) callbackExited(sc *ServerConn, conn Transport, logger *slog.Logger) {
-	if sc.conn != nil {
-		// On a goroutine of its own, waited for at most a second and
-		// counted when it has not returned then.
-		_ = sc.conn.Close()
-	} else {
-		_ = conn.Close()
-	}
+func (s *Server) callbackExited(sc *ServerConn, logger *slog.Logger) {
+	// On a goroutine of its own, waited for at most a second and counted
+	// when it has not returned then.
+	_ = sc.conn.Close()
 	err := classify(fmt.Errorf("mms: serve: %w", errCallbackExited), ErrClosed)
 	logger.Error("mms: a callback called runtime.Goexit; association ended", "error", err)
 	p := sc.endRequest()
