@@ -860,8 +860,10 @@ type AuthorizerStats struct {
 	Abandoned uint64
 	// Running is the number of the calls counted in Abandoned that have
 	// not returned yet; each is also counted in [Server.AbandonedRunning]
-	// and holds one place of [ServerOptions.MaxAssociations] until it
-	// returns.
+	// and keeps its association's place of
+	// [ServerOptions.MaxAssociations] and of its source's
+	// MaxAssociationsPerSource until it returns, also after the
+	// association ended.
 	Running int
 	// Late counts the abandoned calls that have returned since: their
 	// decision was discarded.
@@ -3396,11 +3398,13 @@ type Server struct {
 	// servingChanged is closed, and cleared, when a Serve returns; a
 	// waiter makes it.
 
-	// associations counts the Serve calls that hold an association slot;
-	// maxAssociations is ServerOptions.MaxAssociations resolved (< 0
+	// associations counts the places of ServerOptions.MaxAssociations that
+	// are taken: one per connection that holds an association slot or for
+	// which an abandoned call of application code still runs, however many
+	// (ServerConn.placed). maxAssociations is the option resolved (< 0
 	// refuses every association).
 
-	// perSource counts the slots held per source (ServerConn.source);
+	// perSource counts those places per source (ServerConn.source);
 	// maxPerSource is ServerOptions.MaxAssociationsPerSource resolved
 	// (always positive).
 
@@ -3410,14 +3414,13 @@ type Server struct {
 	// Serve, ServerConn.abandonedServe).
 
 	// held is the number of abandoned calls of application code that
-	// still run and hold a place of maxAssociations (abandonWork);
-	// guarded by connsMu.
+	// still run (abandonWork); each keeps the place of its connection.
+	// stuck is the number of connections with such a call other than the
+	// transport's Close; stuckBy counts, per source, those with such a
+	// Receive or Send. Guarded by connsMu.
 
-	// heldReceives is the number of Serve calls whose custom Transport's
-	// Receive had not returned a second after the association timeout
-	// closed the transport (abandonReceive); each holds a place of
-	// maxAssociations until its Receive returns. heldCloses is the part of
-	// held that are Transport Close calls: while it reaches
+	// heldCloses is the part of held that are Transport Close calls: while
+	// it reaches
 	// maxAssociations, ListenAndServe accepts nothing (waitRoom), nor while
 	// open, the connections it accepted that are still open (connPlace),
 	// is maxOpen; closesChanged, when not nil, is closed when either goes
@@ -3481,7 +3484,7 @@ Abandoned returns how many waits for application code the server gave up so far.
   - each Serve whose custom Transport's Receive, waiting for the association request, had not returned 1s after the AssociationTimeout or the end of its context closed the transport (since v1.27.0);
   - a listener Close that ListenAndServe stopped waiting for at ServeJoinTimeout (since v1.27.0).
 
-Shutdown and the AssociationTimeout count a Serve once between them; the join of ListenAndServe is a wait of its own and counts its goroutines again, and a Serve that Shutdown stopped waiting for while it waited for an Authorizer is counted again when the Authorizer call is abandoned. Each abandoned Serve keeps its association's MaxAssociations slot until it returns; each abandoned Authorizer or Transport call holds one place of MaxAssociations until it returns, also after its association ended, so new associations are refused while associations and such calls take every place. A Transport call is counted once, however many waits for it end. While Transport Close calls alone hold every place, ListenAndServe accepts no connection, and while such Receive calls do, a connection is refused before it is read (since v1.27.0). Before v1.23.0, a Serve outside a request and the calls on the lanes were not counted.
+Shutdown and the AssociationTimeout count a Serve once between them; the join of ListenAndServe is a wait of its own and counts its goroutines again, and a Serve that Shutdown stopped waiting for while it waited for an Authorizer is counted again when the Authorizer call is abandoned. Each abandoned Serve keeps its association's MaxAssociations slot until it returns. While an abandoned Authorizer or Transport call runs, its connection keeps one place of MaxAssociations and of its source's MaxAssociationsPerSource, also after its association ended (since v1.28.0; before, each such call held a place of MaxAssociations beside its association's, charged to no source). A Transport call is counted once, however many waits for it end. While Transport Close calls alone hold every place, ListenAndServe accepts no connection, and while connections with another such call hold every place, a connection is refused before it is read (since v1.27.0); so is one of a source whose share is held by connections with a Receive or Send that did not return (since v1.28.0). Before v1.23.0, a Serve outside a request and the calls on the lanes were not counted.
 
 #### func (Server) AbandonedRunning
 
@@ -3656,8 +3659,14 @@ type ServerConn struct {
 
 	// held while a confirmed request is handled
 
-	// holds one of the MaxAssociations slots; owned by Serve
 	// the source sc is counted against
+
+	// slot is set while the association holds its MaxAssociations slot,
+	// placed while the connection holds a place: as long as slot is set or
+	// one of its calls, the abandoned calls for it that still run, remains.
+	// decisions and transfers are the part of calls that are calls of the
+	// Authorizer, and of the transport's Receive or Send. Guarded by
+	// Server.connsMu.
 
 	// ID(): the number of this Serve call
 	// what the Authenticator saw, without the password

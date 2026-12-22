@@ -464,7 +464,8 @@ v1.25.0 it runs on a goroutine of its own and the association waits for it at mo
 `ServerOptions.AuthorizeTimeout` (zero → `DefaultAuthorizeTimeout`, 5 s; negative or
 above `MaxAuthorizeTimeout`, 1 minute, refused by `ServerOptions.Validate`). A call that
 has not returned then is abandoned: the request is refused with a reason matching
-`ErrDecisionTimedOut`, the call holds one place of `MaxAssociations` until it returns,
+`ErrDecisionTimedOut`, the call keeps the association's place of `MaxAssociations` and of
+its source's share until it returns, also after the association ended (since v1.28.0),
 and the association's next requests are refused without a call while it runs.
 `Server.AuthorizerStats` counts them; before, it ran on the association's Serve
 goroutine without a bound.
@@ -476,7 +477,7 @@ var ErrDecisionTimedOut error                   // since v1.25.0
 
 type AuthorizerStats struct { // since v1.25.0
     Abandoned uint64 // calls not returned within their bound; also in Server.Abandoned
-    Running   int    // of those, not returned yet; each holds a MaxAssociations place
+    Running   int    // of those, not returned yet; each keeps its association's place
     Late      uint64 // abandoned calls that returned since; their decision discarded
     NotCalled uint64 // requests refused without a call while an abandoned one ran
 }
@@ -1252,8 +1253,8 @@ The AARQ beyond `MaxAssociations` is answered with AARE rejected-transient and a
 Initiate-ErrorPDU resource capability-unavailable (ISO 9506-2 clause 7.4.1), before the
 `Authenticator` runs; it is logged at Warn level, and the error `Serve` returns for it
 matches `ErrLimitReached` and `ErrAssociationFailed`. The slot is given back when `Serve`
-returns. Abandoned `Authorizer` calls and server `Send`s (since v1.25.0) each hold a place
-too, until they return. A value above `MaxAssociationsLimit` (65535) is refused by
+returns, or when the last abandoned `Authorizer` or `Transport` call for the association
+returns, if that is later; it counts for the source until then (since v1.28.0). A value above `MaxAssociationsLimit` (65535) is refused by
 `ServerOptions.Validate` (since v1.25.0): no value removes the limit.
 `MaxAssociationsPerSource` (since v1.21.0) refuses one more association from a source
 (an IPv4 address, or an IPv6 /64) that holds that many, the same way. When

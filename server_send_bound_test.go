@@ -73,10 +73,11 @@ func associatesFrom(t *testing.T, srv *Server, host string, port int) bool {
 // TestServer_IdleAbortWithSendIgnoringCancellation: with IdleTimeout, an
 // idle association whose transport Send ignores its context and Close
 // ends all the same: Serve returns within IdleTimeout and the bounds of
-// the ABRT, the association's slot and its source's share are given
-// back, the Send is counted in Abandoned and AbandonedRunning, and it
-// holds a place of MaxAssociations until it returns. Before v1.25.0 Serve
-// waited for the Send without a bound and kept the slot.
+// the ABRT, the Send is counted in Abandoned and AbandonedRunning, and
+// the association's one place, of MaxAssociations and of its source's
+// share, is given back when it returns. Before v1.25.0 Serve waited for
+// the Send without a bound; before v1.28.0 the Send held a place that no
+// source was charged for.
 func TestServer_IdleAbortWithSendIgnoringCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := NewServer(ServerOptions{IdleTimeout: time.Second, MaxAssociations: 3})
@@ -97,13 +98,14 @@ func TestServer_IdleAbortWithSendIgnoringCancellation(t *testing.T) {
 		default:
 			t.Fatal("an hour after IdleTimeout Serve still waits for the transport's Send")
 		}
-		if n := srv.associations; n != 0 {
-			t.Errorf("%d association slots held after Serve returned, want 0", n)
+		src := sourceKeyOf("192.0.2.1:1000")
+		if n, m := srv.associations, srv.perSource[src]; n != 1 || m != 1 {
+			t.Errorf("%d places held after Serve returned, %d of the source; want 1, 1 for the Send", n, m)
 		}
 		if a, r := srv.Abandoned(), srv.AbandonedRunning(); a != 1 || r != 1 {
 			t.Errorf("Abandoned %d, AbandonedRunning %d; want 1, 1", a, r)
 		}
-		// The abandoned Send holds one place: 2 of 3 remain.
+		// The abandoned Send holds one place of the source's share of 2.
 		if !associatesFrom(t, srv, "192.0.2.1", 1000) {
 			t.Error("the source of the ended association was refused")
 		}
@@ -114,6 +116,9 @@ func TestServer_IdleAbortWithSendIgnoringCancellation(t *testing.T) {
 		}
 		if a := srv.Abandoned(); a != 1 {
 			t.Errorf("Abandoned %d after the Send returned, want 1 (cumulative)", a)
+		}
+		if n, m := srv.associations, srv.perSource[src]; n != 0 || m != 0 {
+			t.Errorf("%d places held after the Send returned, %d of the source; want none", n, m)
 		}
 	})
 }

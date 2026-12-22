@@ -151,8 +151,10 @@ func TestListenAndServe_TransportCloseHeldBounded(t *testing.T) {
 			cl, sv := loopbackPair()
 			h := newCloseHeldTransport(sv)
 			h.armed.Store(true)
+			// Each from a source of its own: the total is the bound.
+			from := &net.TCPAddr{IP: net.IPv4(192, 0, 2, byte(1+len(held))), Port: 1000}
 			select {
-			case ln.ch <- h:
+			case ln.ch <- sourceTransport{h, from}:
 			case <-time.After(time.Hour):
 				return false, nil
 			}
@@ -258,8 +260,10 @@ func TestServe_ReceiveHeldBeforeAssociationBounded(t *testing.T) {
 		srv := NewServer(ServerOptions{MaxAssociations: limit, AssociationTimeout: time.Second})
 		d := &deafTransport{hold: make(chan struct{})}
 		var wg sync.WaitGroup
-		for range limit {
-			wg.Go(func() { _ = srv.Serve(context.Background(), d) })
+		// Each from a source of its own: the total is the bound.
+		for i := range limit {
+			from := &net.TCPAddr{IP: net.IPv4(192, 0, 2, byte(1+i)), Port: 1000}
+			wg.Go(func() { _ = srv.Serve(context.Background(), sourceTransport{d, from}) })
 			time.Sleep(3 * time.Second)
 		}
 		for range 10 {

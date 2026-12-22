@@ -64,7 +64,7 @@ func (s *Server) abandonReceive(sc *ServerConn) bool {
 		return false
 	}
 	sc.heldReceive = true
-	s.heldReceives++
+	s.callLocked(sc, 1, heldTransfer)
 	return true
 }
 
@@ -79,22 +79,30 @@ func (s *Server) endReceiveLocked(sc *ServerConn) {
 	sc.receiving = false
 	if sc.heldReceive {
 		sc.heldReceive = false
-		s.heldReceives--
+		s.callLocked(sc, -1, heldTransfer)
 	}
 }
 
-// placesHeld returns the number of abandoned calls that still run, of
-// abandonReceive and abandonWork except the transports' Closes, and
-// whether they alone take every place of MaxAssociations: a further
-// connection is then refused before anything is read from it or sent to
-// it, so that neither its Receive nor the Send of its refusal is one more.
-// The Closes are bounded by waitRoom, and a refusal is still sent while
-// they hold the places.
-func (s *Server) placesHeld() (n int, all bool) {
+// placesHeld returns the option, and its value, whose places connections
+// with an abandoned call that still runs take alone: MaxAssociations, by
+// calls of any kind but the transports' Closes (stuck), or
+// MaxAssociationsPerSource for the source src, by Receives and Sends
+// (stuckBy; the refusal of a source with slow decisions is still sent, as
+// its transports work); "" for none. A further
+// connection, or one of that source, is then refused before anything is
+// read from it or sent to it, so that neither its Receive nor the Send of
+// its refusal is one more. The Closes are bounded by waitRoom, and a
+// refusal is still sent while they hold the places.
+func (s *Server) placesHeld(src sourceKey) (limit string, value int) {
 	s.connsMu.RLock()
 	defer s.connsMu.RUnlock()
-	n = s.held - s.heldCloses + s.heldReceives
-	return n, n > 0 && n >= s.maxAssociations
+	if s.stuck > 0 && s.stuck >= s.maxAssociations {
+		return "MaxAssociations", s.maxAssociations
+	}
+	if s.stuckBy[src] >= s.maxPerSource {
+		return "MaxAssociationsPerSource", s.maxPerSource
+	}
+	return "", 0
 }
 
 // connPlace is the place that a connection ListenAndServe accepted holds
@@ -145,10 +153,10 @@ func (s *Server) leave(p *connPlace) {
 }
 
 // abandonClose returns what serverconn calls when it stops waiting for the
-// Close of the transport whose place is p (nil outside ListenAndServe):
+// Close of sc's transport, whose place is p (nil outside ListenAndServe):
 // abandonWork, counted also in heldCloses, that keeps p until the Close
 // returns.
-func (s *Server) abandonClose(p *connPlace) func() (returned func()) {
+func (s *Server) abandonClose(sc *ServerConn, p *connPlace) func() (returned func()) {
 	return func() (returned func()) {
 		s.connsMu.Lock()
 		s.heldCloses++
@@ -156,7 +164,7 @@ func (s *Server) abandonClose(p *connPlace) func() (returned func()) {
 			p.refs++
 		}
 		s.connsMu.Unlock()
-		release := s.abandonWork()
+		release := s.abandonWork(sc, heldClose)
 		return func() {
 			release()
 			s.connsMu.Lock()

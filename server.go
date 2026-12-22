@@ -163,12 +163,14 @@ type Server struct {
 	// servingChanged is closed, and cleared, when a Serve returns; a
 	// waiter makes it.
 	servingChanged chan struct{}
-	// associations counts the Serve calls that hold an association slot;
-	// maxAssociations is ServerOptions.MaxAssociations resolved (< 0
+	// associations counts the places of ServerOptions.MaxAssociations that
+	// are taken: one per connection that holds an association slot or for
+	// which an abandoned call of application code still runs, however many
+	// (ServerConn.placed). maxAssociations is the option resolved (< 0
 	// refuses every association).
 	associations    int
 	maxAssociations int
-	// perSource counts the slots held per source (ServerConn.source);
+	// perSource counts those places per source (ServerConn.source);
 	// maxPerSource is ServerOptions.MaxAssociationsPerSource resolved
 	// (always positive).
 	perSource    map[sourceKey]int
@@ -181,21 +183,21 @@ type Server struct {
 	abandoned       atomic.Uint64
 	abandonedServes atomic.Int64
 	// held is the number of abandoned calls of application code that
-	// still run and hold a place of maxAssociations (abandonWork);
-	// guarded by connsMu.
-	held int
-	// heldReceives is the number of Serve calls whose custom Transport's
-	// Receive had not returned a second after the association timeout
-	// closed the transport (abandonReceive); each holds a place of
-	// maxAssociations until its Receive returns. heldCloses is the part of
-	// held that are Transport Close calls: while it reaches
+	// still run (abandonWork); each keeps the place of its connection.
+	// stuck is the number of connections with such a call other than the
+	// transport's Close; stuckBy counts, per source, those with such a
+	// Receive or Send. Guarded by connsMu.
+	held    int
+	stuck   int
+	stuckBy map[sourceKey]int
+	// heldCloses is the part of held that are Transport Close calls: while
+	// it reaches
 	// maxAssociations, ListenAndServe accepts nothing (waitRoom), nor while
 	// open, the connections it accepted that are still open (connPlace),
 	// is maxOpen; closesChanged, when not nil, is closed when either goes
 	// down or Shutdown starts. receiving counts the connections waiting for
 	// their association request by source, at most maxReceiving each.
 	// Guarded by connsMu.
-	heldReceives  int
 	heldCloses    int
 	closesChanged chan struct{}
 	open, maxOpen int
@@ -243,8 +245,16 @@ type ServerConn struct {
 	conn      *serverconn.Conn
 	authToken any
 	frsmTable *frsmTable
-	slot      bool      // holds one of the MaxAssociations slots; owned by Serve
 	source    sourceKey // the source sc is counted against
+
+	// slot is set while the association holds its MaxAssociations slot,
+	// placed while the connection holds a place: as long as slot is set or
+	// one of its calls, the abandoned calls for it that still run, remains.
+	// decisions and transfers are the part of calls that are calls of the
+	// Authorizer, and of the transport's Receive or Send. Guarded by
+	// Server.connsMu.
+	slot, placed                bool
+	calls, decisions, transfers int
 
 	id      uint64       // ID(): the number of this Serve call
 	authCtx *AuthContext // what the Authenticator saw, without the password
@@ -323,6 +333,7 @@ func NewServer(opts ServerOptions) *Server {
 		},
 		conns:        make(map[*ServerConn]struct{}),
 		perSource:    make(map[sourceKey]int),
+		stuckBy:      make(map[sourceKey]int),
 		receiving:    make(map[sourceKey]int),
 		maxPerSource: perSourceOrDefault(opts.MaxAssociationsPerSource, limitOrDefault(opts.MaxAssociations, defaultMaxAssociations)),
 		listeners:    make(map[TransportListener]struct{}),
@@ -499,14 +510,15 @@ func (s *Server) Serve(ctx context.Context, conn Transport) error {
 // took for conn, nil without.
 func (s *Server) newServerConn(conn Transport, place *connPlace) (*ServerConn, *slog.Logger) {
 	returned := false
+	var remote string
 	defer func() {
 		if !returned {
 			// A method of the transport called runtime.Goexit: the
 			// connection is closed as at the end of an association.
-			_ = serverconn.New(conn, s.logger, nil, serverconn.MMSOptions{Abandon: s.abandonWork, AbandonClose: s.abandonClose(place)}).Close()
+			gone := &ServerConn{source: sourceKeyOf(remote)}
+			_ = serverconn.New(conn, s.logger, nil, serverconn.MMSOptions{Abandon: s.abandonCall(gone), AbandonClose: s.abandonClose(gone, place)}).Close()
 		}
 	}()
-	var remote string
 	_ = guard(s.logger, "Transport.RemoteAddr", func() { remote = remoteAddrOf(conn) })
 	logger := s.logger
 	if remote != "" {
@@ -521,8 +533,8 @@ func (s *Server) newServerConn(conn Transport, place *connPlace) (*ServerConn, *
 	connOpts.DataStructureNestingLevel = s.mmsOpts.DataStructureNestingLevel
 	connOpts.Responded = s.responded(sc, logger)
 	connOpts.Rejected = s.rejected(sc)
-	connOpts.Abandon = s.abandonWork
-	connOpts.AbandonClose = s.abandonClose(place)
+	connOpts.Abandon = s.abandonCall(sc)
+	connOpts.AbandonClose = s.abandonClose(sc, place)
 	connOpts.Panicked = func(method string, value any) error {
 		return callbackFailed(logger, "Transport."+method, value)
 	}
@@ -606,9 +618,13 @@ func (s *Server) serve(ctx context.Context, conn Transport, sc *ServerConn, logg
 	}
 
 	err = c.Serve(svcCtx)
-	// The association has ended: its slot is given back before the
-	// application is told (log, Metrics, SecurityEvents, the
-	// FileProvider's Close of its handles).
+	// The association has ended. The FileProvider closes its handles in
+	// its place, so that a source whose handles close slowly stays within
+	// its share; the place is given back before the application is told
+	// (log, Metrics, SecurityEvents).
+	if s.fileProvider != nil {
+		sc.frsmTable.closeAll(logger, s.fileProvider)
+	}
 	s.releaseSlot(sc)
 	if err != nil {
 		err = classify(fmt.Errorf("mms: serve: %w", err), ErrClosed)
@@ -642,9 +658,9 @@ func (s *Server) associate(ctx context.Context, conn Transport, sc *ServerConn, 
 	stop := context.AfterFunc(actx, c.StartClose)
 	defer stop()
 
-	if n, held := s.placesHeld(); held {
-		logger.Warn("mms: limit reached", "limit", "MaxAssociations", "max", s.maxAssociations, "held_calls", n)
-		limErr := fmt.Errorf("mms: association refused: %d calls of application code that did not return hold every place of ServerOptions.MaxAssociations (%d)", n, s.maxAssociations)
+	if limit, value := s.placesHeld(sc.source); limit != "" {
+		logger.Warn("mms: limit reached", "limit", limit, "max", value, "held_calls", s.heldWork())
+		limErr := fmt.Errorf("mms: association refused: calls of application code that did not return hold every place of ServerOptions.%s (%d)", limit, value)
 		return nil, classify(limErr, ErrAssociationFailed, ErrLimitReached)
 	}
 	authInfo, err := s.receiveAssociation(actx, sc, logger)
@@ -942,20 +958,69 @@ func (s *Server) registerConn(sc *ServerConn) error {
 // also counted for its source. When it cannot, it returns the name of the
 // option that refuses it and its value: MaxAssociations when they are all
 // taken (always for a negative limit), MaxAssociationsPerSource when its
-// source holds that many.
+// source holds that many. An association that ended keeps its place, for
+// its source too, while an abandoned call for it runs.
 func (s *Server) takeSlot(sc *ServerConn) (limit string, value int) {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
-	if s.associations+s.held+s.heldReceives >= s.maxAssociations {
+	if s.associations >= s.maxAssociations {
 		return "MaxAssociations", s.maxAssociations
 	}
 	if s.perSource[sc.source] >= s.maxPerSource {
 		return "MaxAssociationsPerSource", s.maxPerSource
 	}
-	s.associations++
-	s.perSource[sc.source]++
 	sc.slot = true
+	s.placeLocked(sc)
 	return "", 0
+}
+
+// placeLocked settles the place of sc after a change of its slot or its
+// calls: it is taken with the first of them and given back with the last.
+func (s *Server) placeLocked(sc *ServerConn) {
+	switch holds := sc.slot || sc.calls > 0; {
+	case holds && !sc.placed:
+		sc.placed = true
+		s.associations++
+		s.perSource[sc.source]++
+	case !holds && sc.placed:
+		sc.placed = false
+		s.associations--
+		if s.perSource[sc.source]--; s.perSource[sc.source] == 0 {
+			delete(s.perSource, sc.source)
+		}
+	}
+}
+
+// heldCall is the kind of an abandoned call of application code.
+type heldCall int
+
+const (
+	heldDecision heldCall = iota // the Authorizer
+	heldTransfer                 // the transport's Receive or Send
+	heldClose                    // the transport's Close
+)
+
+// callLocked adds n (1 or -1) to the abandoned calls of kind k that run
+// for sc.
+func (s *Server) callLocked(sc *ServerConn, n int, k heldCall) {
+	stuck, transfers := sc.decisions+sc.transfers > 0, sc.transfers > 0
+	sc.calls += n
+	switch k {
+	case heldDecision:
+		sc.decisions += n
+	case heldTransfer:
+		sc.transfers += n
+	case heldClose: // keeps the place only
+	}
+	if (sc.decisions+sc.transfers > 0) != stuck {
+		s.stuck += n
+	}
+	if (sc.transfers > 0) != transfers {
+		if s.stuckBy[sc.source] += n; s.stuckBy[sc.source] == 0 {
+			delete(s.stuckBy, sc.source)
+		}
+	}
+	s.placeLocked(sc)
 }
 
 // sourceKey keys Server.perSource. Every connection is counted against a
@@ -1018,18 +1083,13 @@ func perSourceOrDefault(v, total int) int {
 	return min(defaultMaxAssociationsPerSource, total-1)
 }
 
-// releaseSlot gives back the slot sc took, if any.
+// releaseSlot gives back the slot sc took, if any. Its place goes with it
+// unless an abandoned call for sc still runs.
 func (s *Server) releaseSlot(sc *ServerConn) {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
-	if !sc.slot {
-		return
-	}
-	s.associations--
-	if s.perSource[sc.source]--; s.perSource[sc.source] <= 0 {
-		delete(s.perSource, sc.source)
-	}
 	sc.slot = false
+	s.placeLocked(sc)
 }
 
 func (s *Server) isShutdown() bool {
@@ -1353,14 +1413,17 @@ func (s *Server) unregisterConn(sc *ServerConn) {
 // goroutines again, and a Serve that Shutdown stopped waiting for while
 // it waited for an Authorizer is counted again when the Authorizer call
 // is abandoned. Each abandoned Serve keeps its association's
-// MaxAssociations slot until it returns; each abandoned Authorizer or
-// Transport call holds one place of MaxAssociations until it returns,
-// also after its association ended, so new associations are refused
-// while associations and such calls take every place. A Transport call
-// is counted once, however many waits for it end. While Transport Close
-// calls alone hold every place, ListenAndServe accepts no connection, and
-// while such Receive calls do, a connection is refused before it is read
-// (since v1.27.0). Before v1.23.0, a
+// MaxAssociations slot until it returns. While an abandoned Authorizer or
+// Transport call runs, its connection keeps one place of MaxAssociations
+// and of its source's MaxAssociationsPerSource, also after its association
+// ended (since v1.28.0; before, each such call held a place of
+// MaxAssociations beside its association's, charged to no source). A
+// Transport call is counted once, however many waits for it end. While
+// Transport Close calls alone hold every place, ListenAndServe accepts no
+// connection, and while connections with another such call hold every
+// place, a connection is refused before it is read (since v1.27.0); so is
+// one of a source whose share is held by connections with a Receive or
+// Send that did not return (since v1.28.0). Before v1.23.0, a
 // Serve outside a request and the calls on the lanes were not counted.
 func (s *Server) Abandoned() uint64 {
 	return s.abandoned.Load()

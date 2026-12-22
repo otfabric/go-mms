@@ -37,8 +37,10 @@ type AuthorizerStats struct {
 	Abandoned uint64
 	// Running is the number of the calls counted in Abandoned that have
 	// not returned yet; each is also counted in [Server.AbandonedRunning]
-	// and holds one place of [ServerOptions.MaxAssociations] until it
-	// returns.
+	// and keeps its association's place of
+	// [ServerOptions.MaxAssociations] and of its source's
+	// MaxAssociationsPerSource until it returns, also after the
+	// association ended.
 	Running int
 	// Late counts the abandoned calls that have returned since: their
 	// decision was discarded.
@@ -106,8 +108,8 @@ type decisionCall struct {
 
 // callAuthorizer asks the Authorizer about req on a goroutine of its own
 // and waits for it until ctx ends or s.authorizeTimeout has passed. A
-// call that has not returned by then is abandoned: counted, holding a
-// place of MaxAssociations until it returns (abandonWork), recorded on sc
+// call that has not returned by then is abandoned: counted, keeping the
+// place of sc until it returns (abandonWork), recorded on sc
 // so that the association's next requests are refused without calling it
 // again, and its decision discarded when it comes. The reason is then an
 // error matching ErrDecisionTimedOut at the bound, ErrDecisionEnded when
@@ -144,7 +146,7 @@ func (s *Server) callAuthorizer(ctx context.Context, sc *ServerConn, req Authori
 		if call.state.CompareAndSwap(decisionRunning, decisionAbandoned) {
 			s.authAbandoned.Add(1)
 			s.authRunning.Add(1)
-			call.release = s.abandonWork()
+			call.release = s.abandonWork(sc, heldDecision)
 			close(call.recorded)
 			if sc != nil {
 				sc.authPending = call.done
@@ -188,27 +190,38 @@ var testHookAuthorizeBound func()
 
 // abandonWork records application code the server stopped waiting for
 // that still runs (an Authorizer call, a call of a custom Transport): it
-// is counted in Abandoned and AbandonedRunning, and holds one place of
-// MaxAssociations, so that new associations are refused while as many
-// associations and abandoned calls as MaxAssociations remain. The
-// returned function, called once the code has returned, gives the place
-// back.
-func (s *Server) abandonWork() (returned func()) {
+// is counted in Abandoned and AbandonedRunning, and keeps the place of sc
+// (nil: a connection without a source), its source's share included, also
+// after its association ended. A connection that holds no place, because
+// it was refused, takes one, even beyond the limits: the call runs
+// already. The returned function is called once the code has returned.
+func (s *Server) abandonWork(sc *ServerConn, k heldCall) (returned func()) {
+	if sc == nil {
+		sc = &ServerConn{source: sourceKeyOf("")}
+	}
 	s.abandoned.Add(1)
 	s.connsMu.Lock()
 	s.held++
+	s.callLocked(sc, 1, k)
 	s.connsMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			s.connsMu.Lock()
 			s.held--
+			s.callLocked(sc, -1, k)
 			s.connsMu.Unlock()
 		})
 	}
 }
 
-// heldWork returns the number of abandoned calls that still hold a place.
+// abandonCall is abandonWork as serverconn calls it for a call of sc's
+// transport other than its Close.
+func (s *Server) abandonCall(sc *ServerConn) func() (returned func()) {
+	return func() func() { return s.abandonWork(sc, heldTransfer) }
+}
+
+// heldWork returns the number of abandoned calls that still run.
 func (s *Server) heldWork() int {
 	s.connsMu.RLock()
 	defer s.connsMu.RUnlock()
