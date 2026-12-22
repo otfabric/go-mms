@@ -7,6 +7,14 @@ The library stays on v1. Changes that contain what one peer or one callback can 
 are in minor releases, and have no option to restore the behaviour before unless the
 section names one.
 
+## To v1.28.0
+
+| Change | Who notices | What to do |
+|---|---|---|
+| An `Authorizer` or custom `Transport` call that the server stopped waiting for keeps its association's place of `MaxAssociations`, and of its source's `MaxAssociationsPerSource`, until it returns, also after the association ended. Before, it held a further place that no source was charged for | Servers whose `Authorizer` takes longer than `AuthorizeTimeout`: a source that associates again while such calls run is refused at its share. Other sources keep their places | Make the `Authorizer` return in time; watch `AuthorizerStats.Running` |
+| A connection is closed with nothing read or sent when connections of its source with a `Receive` or `Send` that did not return hold the source's share | Servers on a custom `Transport` that blocks | Make the calls return when the transport is closed |
+| An association keeps its place, and its source's share, until `FileProvider.Close` has closed the files it left open; its end is logged and reported after that | Servers whose `FileProvider.Close` is slow: a source that associates again meanwhile is refused at its share, and the end is reported late | Make `Close` return when its context ends (10 s) |
+
 ## To v1.27.0
 
 What a custom `Transport`, a connection authorizer or an observer that does not return

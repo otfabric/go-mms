@@ -1,5 +1,29 @@
 # go-mms Releases
 
+## v1.28.0
+
+**Date:** 2026-12-22
+**Previous release:** v1.27.0
+
+An `Authorizer` or custom `Transport` call that the server stopped waiting for is charged to the source of its association, so what one source leaves behind stays within its share of `MaxAssociations`. No exported identifier is added, removed or changed. Minor: see Breaking. No option restores the behaviour before.
+
+### Breaking
+
+- **An abandoned call keeps the place of its association, and of its source's share.** Before: a call of the `Authorizer` that had not returned at `AuthorizeTimeout`, or of a custom `Transport` past its bound, held a place of `MaxAssociations` beside its association's, charged to no source, and the source's share was free again when the association ended. One source whose requests are decided slowly could therefore take every place. Now: an association holds one place, of `MaxAssociations` and of `MaxAssociationsPerSource`, until it has ended and every such call for it has returned. Who notices: a source that associates again while calls of its ended associations run is refused (`MaxAssociationsPerSource`) once they and its associations are its share; other sources, and associations that stay open beside such a call, find more places. Migration: make the `Authorizer` return within `AuthorizeTimeout`; watch `AuthorizerStats.Running`.
+- **A connection is closed unread when its source's share is held by connections with a `Receive` or `Send` that did not return** (`ErrLimitReached`). Before: only when such calls held every place of `MaxAssociations`. Who notices: servers on a custom `Transport` that blocks. Migration: make the calls return.
+- **An association keeps its place while `FileProvider.Close` closes the files it left open.** Before: its place and its source's share were given back first, so one source that opened a file, disconnected and repeated could, with a slow `Close`, hold every connection `ListenAndServe` keeps open. Now: they are given back when the handles are closed, and the end of the association is logged and reported (`ConnectionClosed`, `SecurityAssociationClosed`) after that instead of before. Who notices: servers whose `FileProvider.Close` is slow: a source that associates again meanwhile is refused at its share, and the end is reported late, or not at all when `Close` never returns. Migration: make `Close` return when its context ends (10 s).
+
+### Fixed
+
+- A slow `FileProvider.Close` at the end of the associations of one source kept other sources out. `TestServer_FileCloseAtTheEndStaysInTheShare`.
+- Abandoned `Authorizer` calls of one source kept other sources out. `TestAuthorizer_AbandonedCallsStayInTheirSourcesShare`, `TestServer_PlaceOfAConnection`, `TestServe_SourceWithStuckTransfersRefusedUnread`.
+
+### Docs
+
+- API.md, LIMITS.md, TIMEOUT_AND_CLOSE.md, KNOWN_LIMITATIONS.md (a custom `Transport` whose `Close` blocks), docs/upgrading.md.
+
+---
+
 ## v1.27.0
 
 **Date:** 2026-12-22
