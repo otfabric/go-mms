@@ -456,7 +456,7 @@ type TypeSpec struct {
 	Elements []TypeSpecElement // for Structure
 	Count    int               // for Array: element count
 	Element  *TypeSpec         // for Array: element type
-	Size     int               // for Integer/Unsigned: bit width; for BitString/OctetString/VisibleString/MmsString: size
+	Size     int               // for Integer/Unsigned: bit width; for BitString/OctetString/VisibleString/MmsString: size; for BinaryTime: 6 (with date, default when 0) or 4 (time of day only)
 
 	// Float-specific fields (only valid when Type is ValueTypeFloat).
 	FormatWidth   int // total float format width in bits (e.g. 32, 64)
