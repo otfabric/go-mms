@@ -627,13 +627,15 @@ const closedGrace = 100 * time.Millisecond
 // discarded and the callback running now abandoned, both counted. The
 // ConnectionClosed observation waits for the others no longer and is
 // delivered now: when it was not running yet, giveUp waits closedGrace for
-// it, and then it is abandoned, counted.
+// it, and then it is abandoned, counted. Whether it was running is read
+// before haltOrdinary, which starts it.
 func (q *obsQueue) giveUp() {
+	running := q.closedApp.mark() != 0
 	q.haltOrdinary()
 	q.mu.Lock()
 	pending := q.closedStarted && !q.closedSettled
 	q.mu.Unlock()
-	if pending && q.closedApp.mark() == 0 {
+	if pending && !running {
 		t := time.NewTimer(closedGrace)
 		select {
 		case <-q.closedDone:
