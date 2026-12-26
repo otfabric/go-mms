@@ -189,6 +189,13 @@ func TestClose_BlockedRawHookDeliversConnectionClosed(t *testing.T) {
 				if took := time.Since(start); took > d+receiveGraceRaw+closedGrace {
 					t.Errorf("Close took %v with a bound of %v", took, d)
 				}
+				if d == closedOrderWait {
+					// Both timers fire at the same instant. When the
+					// order's fires first, the observation is already
+					// running at the bound: Close does not wait for it,
+					// and it is delivered all the same.
+					synctest.Wait()
+				}
 				if st := c.ObservationStats(); st.DroppedConnectionClosed != 0 || len(m.at) != 1 {
 					t.Errorf("%+v, %d delivered; want ConnectionClosed delivered", st, len(m.at))
 				}

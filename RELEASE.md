@@ -1,5 +1,21 @@
 # go-mms Releases
 
+## v1.28.2
+
+**Date:** 2026-12-26
+**Previous release:** v1.28.1
+
+### Fixed
+
+- `Close` and `Abort` whose bound ends while another callback blocks wait, as documented, up to 100 ms for the `ConnectionClosed` observation they start then. When that callback began quickly enough, it was taken for one that already ran at the bound: `Close` returned just before the observation was delivered, and counted it in `CloseStats.Abandoned`. The observation itself was not lost. `TestClose_BlockedRawHookDeliversConnectionClosed` failed in about 0.7 % of its runs under the race detector.
+
+### Documentation
+
+- [PROTOCOL.md](PROTOCOL.md) introduces MMS to readers who do not know it.
+- The engineering policy pin is 1.12.
+
+---
+
 ## v1.28.1
 
 **Date:** 2026-12-22

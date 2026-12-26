@@ -12,6 +12,8 @@ A pure-Go implementation of the MMS (Manufacturing Message Specification)
 protocol, ISO 9506-1/2, designed as the base transport layer for industrial
 automation systems including IEC 61850.
 
+New to MMS? Start with [PROTOCOL.md](PROTOCOL.md).
+
 ## Table of Contents
 
 - [What is go-mms](#what-is-go-mms)
@@ -272,6 +274,7 @@ remaining API-compatible.
 ## Documentation
 
 - [`examples/`](examples/) — runnable client and server examples
+- [`PROTOCOL.md`](PROTOCOL.md) — MMS explained for newcomers
 - [`API.md`](API.md) — complete public API reference (types, methods, constants)
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — layers, goroutines and ownership
 - [`ERRORS.md`](ERRORS.md) — error taxonomy and handling guide
